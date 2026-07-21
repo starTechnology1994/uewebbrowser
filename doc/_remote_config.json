@@ -1,0 +1,13 @@
+{
+    "host": "172.16.13.124",
+    "port": 22,
+    "username": "haier",
+    "password": "hello222",
+    "ssh_key": {
+        "local_private_key": "~/.ssh/id_ed25519",
+        "local_public_key": "~/.ssh/id_ed25519.pub",
+        "remote_authorized_keys": "~/.ssh/authorized_keys",
+        "login_command": "ssh haier@172.16.13.124",
+        "windows_ssh_path": "C:\\Program Files\\Git\\usr\\bin\\ssh.exe"
+    }
+}

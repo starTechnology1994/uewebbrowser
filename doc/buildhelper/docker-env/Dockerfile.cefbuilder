@@ -1,0 +1,818 @@
+# =============================================================================
+# Dockerfile.cefbuilder
+# CEF 138 / Chromium 144.0.7559.255 编译环境基础镜像
+#
+# 构建方法:
+#   docker build -t fa-cef-linux-env:7559 -f Dockerfile.cefbuilder .
+#
+# 这个镜像包含 OS + 所有系统级依赖(约 4.6GB)。
+# 源码和编译产物由 setup_cef_build_env.sh 在容器内拉取,放在 named volume 里。
+#
+# 依赖来源: 从当前运行容器 fa-cef-build-v3 的 dpkg --get-selections 完整导出
+# =============================================================================
+FROM ubuntu:22.04
+
+# 避免交互式安装卡住
+ENV DEBIAN_FRONTEND=noninteractive
+ENV TZ=Asia/Shanghai
+
+# -----------------------------------------------------------------------------
+# 1. 系统基础工具(与当前容器一致)
+# -----------------------------------------------------------------------------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        curl \
+        wget \
+        git \
+        unzip \
+        tar \
+        bzip2 \
+        xz-utils \
+        file \
+        pkg-config \
+        lsb-release \
+        sudo \
+        vim \
+        less \
+        make \
+        m4 \
+        flex \
+        bison \
+        g++ \
+        gcc \
+        cpp \
+        autoconf \
+        automake \
+        autopoint \
+        autotools-dev \
+        libtool \
+        dh-autoreconf \
+        cmake \
+        ninja-build \
+        patch \
+        patchutils \
+        diffstat \
+        devscripts \
+        debhelper \
+        cdbs \
+        fakeroot \
+        debugedit \
+        dwz \
+        gettext \
+        groff-base \
+        intltool \
+        intltool-debian \
+        po-debconf \
+        dh-strip-nondeterminism \
+        dh-translations \
+        dh-elpa-helper \
+        distro-info-data \
+        dput \
+        libalgorithm-diff-perl \
+        libalgorithm-diff-xs-perl \
+        libalgorithm-merge-perl \
+        libapt-pkg-perl \
+        libarchive-cpio-perl \
+        libarchive-zip-perl \
+        libb-hooks-endofscope-perl \
+        libb-hooks-op-check-perl \
+        libclass-data-inheritable-perl \
+        libclass-method-modifiers-perl \
+        libclass-xsaccessor-perl \
+        libclone-perl \
+        libconfig-tiny-perl \
+        libconst-fast-perl \
+        libcontextual-return-perl \
+        libcpanel-json-xs-perl \
+        libdata-dpath-perl \
+        libdata-dump-perl \
+        libdata-messagepack-perl \
+        libdata-optlist-perl \
+        libdata-validate-domain-perl \
+        libdata-validate-ip-perl \
+        libdata-validate-uri-perl \
+        libdevel-callchecker-perl \
+        libdevel-size-perl \
+        libdevel-stacktrace-perl \
+        libdynaloader-functions-perl \
+        libemail-address-xs-perl \
+        libencode-locale-perl \
+        libexporter-tiny-perl \
+        libfile-basedir-perl \
+        libfile-chdir-perl \
+        libfile-dirlist-perl \
+        libfile-fcntllock-perl \
+        libfile-find-rule-perl \
+        libfile-homedir-perl \
+        libfile-listing-perl \
+        libfile-stripnondeterminism-perl \
+        libfile-touch-perl \
+        libfile-which-perl \
+        libfont-afm-perl \
+        libfont-ttf-perl \
+        libhtml-form-perl \
+        libhtml-format-perl \
+        libhtml-html5-entities-perl \
+        libhtml-parser-perl \
+        libhtml-tagset-perl \
+        libhtml-tree-perl \
+        libhttp-cookies-perl \
+        libhttp-daemon-perl \
+        libhttp-date-perl \
+        libhttp-message-perl \
+        libhttp-negotiate-perl \
+        libhttp-tiny-multipart-perl \
+        libimport-into-perl \
+        libio-html-perl \
+        libio-interactive-perl \
+        libio-prompt-tiny-perl \
+        libio-prompter-perl \
+        libio-pty-perl \
+        libio-socket-ssl-perl \
+        libio-string-perl \
+        libipc-run-perl \
+        libipc-run3-perl \
+        libipc-system-simple-perl \
+        liblist-compare-perl \
+        liblist-moreutils-perl \
+        liblist-moreutils-xs-perl \
+        liblist-someutils-perl \
+        liblist-someutils-xs-perl \
+        liblist-utilsby-perl \
+        liblog-any-adapter-screen-perl \
+        liblog-any-perl \
+        liblwp-mediatypes-perl \
+        liblwp-protocol-https-perl \
+        libmail-sendmail-perl \
+        libmailtools-perl \
+        libmodule-implementation-perl \
+        libmodule-runtime-perl \
+        libmoo-perl \
+        libmoox-aliases-perl \
+        libmoox-struct-perl \
+        libmouse-perl \
+        libnamespace-autoclean-perl \
+        libnamespace-clean-perl \
+        libnet-domain-tld-perl \
+        libnet-http-perl \
+        libnet-ipv6addr-perl \
+        libnet-netmask-perl \
+        libnet-smtp-ssl-perl \
+        libnet-ssleay-perl \
+        libnetaddr-ip-perl \
+        libnumber-compare-perl \
+        libobject-id-perl \
+        libpackage-stash-perl \
+        libpackage-stash-xs-perl \
+        libparams-classify-perl \
+        libparams-util-perl \
+        libpath-iterator-rule-perl \
+        libpath-tiny-perl \
+        libpod-constants-perl \
+        libpod-parser-perl \
+        librole-tiny-perl \
+        libsocket6-perl \
+        libsort-versions-perl \
+        libstring-copyright-perl \
+        libstring-escape-perl \
+        libstring-shellquote-perl \
+        libsub-exporter-perl \
+        libsub-exporter-progressive-perl \
+        libsub-identify-perl \
+        libsub-install-perl \
+        libsub-name-perl \
+        libsub-override-perl \
+        libsub-quote-perl \
+        libsyntax-keyword-try-perl \
+        libsys-hostname-long-perl \
+        libterm-readkey-perl \
+        libtext-glob-perl \
+        libtext-levenshteinxs-perl \
+        libtext-markdown-discount-perl \
+        libtext-xslate-perl \
+        libtime-duration-perl \
+        libtime-moment-perl \
+        libtimedate-perl \
+        libtry-tiny-perl \
+        libtype-tiny-perl \
+        libtype-tiny-xs-perl \
+        libtypes-serialiser-perl \
+        libunicode-utf8-perl \
+        liburi-perl \
+        libwant-perl \
+        libwww-perl \
+        libwww-robotrules-perl \
+        libxml-libxml-perl \
+        libxml-namespacesupport-perl \
+        libxml-parser-perl \
+        libxml-sax-base-perl \
+        libxml-sax-expat-perl \
+        libxml-sax-perl \
+        libxs-parse-keyword-perl \
+        licensecheck \
+        lintian \
+        lto-disabled-list \
+        lzip \
+        lzop \
+        ripgrep \
+        jq \
+        strace \
+        p7zip \
+        zip \
+        zstd \
+    && rm -rf /var/lib/apt/lists/*
+
+# -----------------------------------------------------------------------------
+# 2. Python 3 (与当前容器一致)
+# -----------------------------------------------------------------------------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 \
+        python3-dev \
+        python3-distutils \
+        python3-pip \
+        python3-setuptools \
+        python3-pkg-resources \
+        python3-apt \
+        python3-certifi \
+        python3-chardet \
+        python3-dbus \
+        python3-debian \
+        python3-gi \
+        python3-gpg \
+        python3-idna \
+        python3-lib2to3 \
+        python3-magic \
+        python3-requests \
+        python3-scour \
+        python3-six \
+        python3-unidiff \
+        python3-urllib3 \
+        python3-xdg \
+        python3.10 \
+        python3.10-dev \
+        python3.10-minimal \
+        libpython3-dev \
+        libpython3-stdlib \
+        libpython3.10 \
+        libpython3.10-dev \
+        libpython3.10-minimal \
+        libpython3.10-stdlib \
+    && rm -rf /var/lib/apt/lists/*
+
+# -----------------------------------------------------------------------------
+# 3. Chromium 构建依赖: GPU/图形/X11/Wayland(与当前容器完全一致)
+# -----------------------------------------------------------------------------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libnss3 \
+        libnss3-dev \
+        libnspr4 \
+        libnspr4-dev \
+        libatk1.0-0 \
+        libatk1.0-data \
+        libatk1.0-dev \
+        libatk-bridge2.0-0 \
+        libatk-bridge2.0-dev \
+        libatspi2.0-0 \
+        libatspi2.0-dev \
+        at-spi2-core \
+        libcups2 \
+        libcups2-dev \
+        libcupsimage2 \
+        libcupsimage2-dev \
+        libcupsfilters1 \
+        libcupsfilters-dev \
+        libdrm2 \
+        libdrm-dev \
+        libdrm-amdgpu1 \
+        libdrm-intel1 \
+        libdrm-nouveau2 \
+        libdrm-radeon1 \
+        libdrm-common \
+        libgbm1 \
+        libgbm-dev \
+        libegl1 \
+        libegl-dev \
+        libegl-mesa0 \
+        libegl1-mesa-dev \
+        libgl1 \
+        libgl1-mesa-dri \
+        libgl1-amber-dri \
+        libgl-dev \
+        libglx-dev \
+        libglx-mesa0 \
+        libglx0 \
+        libglapi-mesa \
+        libglvnd0 \
+        libglvnd-core-dev \
+        libglvnd-dev \
+        libgles-dev \
+        libgles1 \
+        libgles2 \
+        libglu1-mesa \
+        libglu1-mesa-dev \
+        libopengl-dev \
+        libopengl0 \
+        mesa-common-dev \
+        mesa-va-drivers \
+        mesa-vulkan-drivers \
+        libx11-6 \
+        libx11-dev \
+        libx11-data \
+        libx11-xcb1 \
+        libx11-xcb-dev \
+        libxau6 \
+        libxau-dev \
+        libxcb1 \
+        libxcb1-dev \
+        libxcb-dri2-0 \
+        libxcb-dri3-0 \
+        libxcb-glx0 \
+        libxcb-present0 \
+        libxcb-randr0 \
+        libxcb-render0 \
+        libxcb-render0-dev \
+        libxcb-shape0 \
+        libxcb-shm0 \
+        libxcb-shm0-dev \
+        libxcb-sync1 \
+        libxcb-util1 \
+        libxcb-xfixes0 \
+        libxcomposite1 \
+        libxcomposite-dev \
+        libxcursor1 \
+        libxcursor-dev \
+        libxdamage1 \
+        libxdamage-dev \
+        libxdmcp6 \
+        libxdmcp-dev \
+        libxext6 \
+        libxext-dev \
+        libxfixes3 \
+        libxfixes-dev \
+        libxft2 \
+        libxft-dev \
+        libxi6 \
+        libxi-dev \
+        libxinerama1 \
+        libxinerama-dev \
+        libxkbcommon0 \
+        libxkbcommon-dev \
+        libxkbfile1 \
+        libxrandr2 \
+        libxrandr-dev \
+        libxrender1 \
+        libxrender-dev \
+        libxshmfence1 \
+        libxshmfence-dev \
+        libxss1 \
+        libxss-dev \
+        libxt6 \
+        libxt-dev \
+        libxtst6 \
+        libxtst-dev \
+        libxv1 \
+        libxxf86vm1 \
+        libxxf86dga1 \
+        libxmu6 \
+        libxmuu1 \
+        libxpm4 \
+        libxaw7 \
+        libxfont2 \
+        libxcvt0 \
+        libice6 \
+        libice-dev \
+        libsm6 \
+        libsm-dev \
+        libwayland-client0 \
+        libwayland-cursor0 \
+        libwayland-egl1 \
+        libwayland-server0 \
+        libwayland-dev \
+        libwayland-bin \
+        wayland-protocols \
+        libvulkan1 \
+        libvulkan-dev \
+        libxshmfence-dev \
+        libxxf86vm-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# -----------------------------------------------------------------------------
+# 4. 字体/UI/GTK(与当前容器一致)
+# -----------------------------------------------------------------------------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libfontconfig1 \
+        libfontconfig-dev \
+        libfontconfig1-dev \
+        libfreetype6 \
+        libfreetype-dev \
+        libfreetype6-dev \
+        libpango-1.0-0 \
+        libpango1.0-dev \
+        libpangocairo-1.0-0 \
+        libpangoft2-1.0-0 \
+        libpangoxft-1.0-0 \
+        pango1.0-tools \
+        libcairo2 \
+        libcairo2-dev \
+        libcairo-gobject2 \
+        libcairo-script-interpreter2 \
+        libgdk-pixbuf-2.0-0 \
+        libgdk-pixbuf-2.0-dev \
+        libgdk-pixbuf2.0-bin \
+        libgdk-pixbuf2.0-common \
+        libgtk-3-0 \
+        libgtk-3-dev \
+        libgtk-3-bin \
+        libgtk-3-common \
+        libglib2.0-0 \
+        libglib2.0-dev \
+        libglib2.0-dev-bin \
+        libglib2.0-bin \
+        libglib2.0-data \
+        libgirepository-1.0-1 \
+        libgudev-1.0-0 \
+        libgudev-1.0-dev \
+        libharfbuzz0b \
+        libharfbuzz-dev \
+        libharfbuzz-gobject0 \
+        libharfbuzz-icu0 \
+        libgraphite2-3 \
+        libgraphite2-dev \
+        libfribidi0 \
+        libfribidi-dev \
+        libdatrie1 \
+        libdatrie-dev \
+        libthai0 \
+        libthai-dev \
+        libthai-data \
+        libpixman-1-0 \
+        libpixman-1-dev \
+        libepoxy0 \
+        libepoxy-dev \
+        libxslt1.1 \
+        libxslt1-dev \
+        libxml2 \
+        libxml2-dev \
+        libicu70 \
+        libicu-dev \
+        icu-devtools \
+        libexpat1 \
+        libexpat1-dev \
+        libpng16-16 \
+        libpng-dev \
+        libpng-tools \
+        libjpeg-turbo8 \
+        libjpeg-turbo8-dev \
+        libjpeg8 \
+        libjpeg8-dev \
+        libjpeg-dev \
+        libtiff5 \
+        libtiff-dev \
+        libtiffxx5 \
+        libwebp7 \
+        liblcms2-2 \
+        libjbig0 \
+        libjbig-dev \
+        libdeflate0 \
+        libdeflate-dev \
+        libbz2-1.0 \
+        libbz2-dev \
+        zlib1g \
+        zlib1g-dev \
+        liblzma5 \
+        liblzma-dev \
+        libzstd1 \
+        libsqlite3-0 \
+        libsqlite3-dev \
+        libpcre3 \
+        libpcre3-dev \
+        libpcre2-8-0 \
+        libpcre2-dev \
+        libssl3 \
+        libssl-dev \
+        libcurl4 \
+        libcurl4-gnutls-dev \
+        libcurl3-gnutls \
+        libldap-2.5-0 \
+        libldap-common \
+        libsasl2-2 \
+        libsasl2-modules \
+        libsasl2-modules-db \
+        libnghttp2-14 \
+        libpsl5 \
+        librtmp1 \
+        libssh-4 \
+        libgnutls30 \
+        libnettle8 \
+        libhogweed6 \
+        libunistring2 \
+        libidn2-0 \
+        libp11-kit0 \
+        libtasn1-6 \
+        libffi8 \
+        libffi-dev \
+        libblkid1 \
+        libblkid-dev \
+        libmount1 \
+        libmount-dev \
+        libselinux1 \
+        libselinux1-dev \
+        libsepol2 \
+        libsepol-dev \
+        libpcre2-16-0 \
+        libpcre2-32-0 \
+        libpcre2-posix3 \
+        libpcre16-3 \
+        libpcre32-3 \
+        libpcrecpp0v5 \
+        libuuid1 \
+        uuid-dev \
+        libsystemd0 \
+        libsystemd-dev \
+        libudev1 \
+        libudev-dev \
+        libdbus-1-3 \
+        libdbus-1-dev \
+        dbus \
+        dbus-x11 \
+        libdconf1 \
+        dconf-service \
+        dconf-gsettings-backend \
+        libgsettings-desktop-schemas \
+        gsettings-desktop-schemas \
+        libcolord2 \
+        libgraphene-1.0-0 \
+        adwaita-icon-theme \
+        hicolor-icon-theme \
+        humanity-icon-theme \
+        ubuntu-mono \
+        gtk-update-icon-cache \
+        shared-mime-info \
+        fontconfig \
+        fontconfig-config \
+        fonts-dejavu-core \
+        fonts-lato \
+        libfontenc1 \
+        xfonts-base \
+        xfonts-encodings \
+        xfonts-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+# -----------------------------------------------------------------------------
+# 5. ALSA/音频/PulseAudio(Chromium 媒体依赖)
+# -----------------------------------------------------------------------------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libasound2 \
+        libasound2-data \
+        libasound2-dev \
+        alsa-topology-conf \
+        alsa-ucm-conf \
+        libpulse0 \
+        libpulse-dev \
+        libpulse-mainloop-glib0 \
+        libasyncns0 \
+        libogg0 \
+        libvorbis0a \
+        libvorbisenc2 \
+        libsndfile1 \
+        libflac8 \
+        libopus0 \
+        libspeechd2 \
+        libspeechd-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# -----------------------------------------------------------------------------
+# 6. VA-API 视频加速(Chromium 硬件解码依赖)
+#    注意: Ubuntu 22.04 自带 libva 2.14, 当前容器用的就是这个版本,
+#    不是旧指南里说的 2.22.0。头文件需要打补丁(见 setup_cef_build_env.sh)
+# -----------------------------------------------------------------------------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libva2 \
+        libva-dev \
+        libva-drm2 \
+        libva-glx2 \
+        libva-wayland2 \
+        libva-x11-2 \
+        va-driver-all \
+        i965-va-driver \
+        intel-media-va-driver \
+    && rm -rf /var/lib/apt/lists/*
+
+# -----------------------------------------------------------------------------
+# 7. PCI/DRM/输入设备
+# -----------------------------------------------------------------------------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libpci3 \
+        libpci-dev \
+        libpciaccess0 \
+        libpciaccess-dev \
+        libevdev2 \
+        libevdev-dev \
+        libmtdev1 \
+        libmtdev-dev \
+        libwacom9 \
+        libwacom-dev \
+        libwacom-bin \
+        libwacom-common \
+        libinput10 \
+        libinput-dev \
+        libinput-bin \
+        libstartup-notification0 \
+        libbrlapi0.8 \
+        libbrlapi-dev \
+        libbluetooth3 \
+        libbluetooth-dev \
+        libsensors5 \
+        libsensors-config \
+        libsctp1 \
+        libsctp-dev \
+        comerr-dev \
+        libkrb5-3 \
+        libkrb5-dev \
+        libkrb5support0 \
+        libk5crypto3 \
+        libgssapi-krb5-2 \
+        libgssrpc4 \
+        libkadm5clnt-mit12 \
+        libkadm5srv-mit12 \
+        libkdb5-10 \
+        libkeyutils1 \
+        libasn1-8-heimdal \
+        libgpgme11 \
+        libhfsp0 \
+        librhash0 \
+        libksba8 \
+        libnpth0 \
+        libassuan0 \
+        libreadline8 \
+        libedit2 \
+    && rm -rf /var/lib/apt/lists/*
+
+# -----------------------------------------------------------------------------
+# 8. 交叉编译工具链(arm64)
+# -----------------------------------------------------------------------------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        gcc-11-aarch64-linux-gnu \
+        g++-11-aarch64-linux-gnu \
+        gcc-aarch64-linux-gnu \
+        g++-aarch64-linux-gnu \
+        cpp-11-aarch64-linux-gnu \
+        cpp-aarch64-linux-gnu \
+        gcc-11-cross-base \
+        gcc-12-cross-base \
+        gcc-11-aarch64-linux-gnu-base \
+        binutils-aarch64-linux-gnu \
+        binutils-arm-linux-gnueabihf \
+        binutils-mips64el-linux-gnuabi64 \
+        binutils-mipsel-linux-gnu \
+        libc6-arm64-cross \
+        libc6-dev-arm64-cross \
+        linux-libc-dev-arm64-cross \
+        libstdc++-11-dev-arm64-cross \
+        libstdc++6-arm64-cross \
+        libgcc-11-dev-arm64-cross \
+        libgcc-s1-arm64-cross \
+        libgomp1-arm64-cross \
+        libatomic1-arm64-cross \
+        libasan6-arm64-cross \
+        libubsan1-arm64-cross \
+        liblsan0-arm64-cross \
+        libtsan0-arm64-cross \
+        libitm1-arm64-cross \
+        libhwasan0-arm64-cross \
+    && rm -rf /var/lib/apt/lists/*
+
+# -----------------------------------------------------------------------------
+# 9. X11/Xorg 虚拟显示(用于 headless 运行 CEF 测试)
+# -----------------------------------------------------------------------------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        xserver-xorg-core \
+        xserver-common \
+        xserver-xorg-video-dummy \
+        xvfb \
+        x11-common \
+        x11-utils \
+        x11-xkb-utils \
+        x11-xserver-utils \
+        xauth \
+        xcompmgr \
+        xdg-user-dirs \
+        xkb-data \
+        xorg-sgml-doctools \
+        xtrans-dev \
+        x11proto-dev \
+        openbox \
+        obconf \
+        libobrender32v5 \
+        libobt2v5 \
+        scrot \
+        xcvt \
+        lighttpd \
+        lighttpd-mod-deflate \
+        lighttpd-mod-openssl \
+        spawn-fcgi \
+    && rm -rf /var/lib/apt/lists/*
+
+# -----------------------------------------------------------------------------
+# 10. 其他运行时库(与当前容器一致)
+# -----------------------------------------------------------------------------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libarchive13 \
+        libjsoncpp25 \
+        libjq1 \
+        libonig5 \
+        libre2-9 \
+        libimlib2 \
+        libid3tag0 \
+        libgd3 \
+        libgif7 \
+        librsvg2-2 \
+        librsvg2-common \
+        libigdgmm12 \
+        libxres1 \
+        libfsverity0 \
+        libfuse2 \
+        libpopt0 \
+        libsrtp0 \
+        libstartup-notification0 \
+        libcbor0.8 \
+        libfido2-1 \
+        libcap2 \
+        libcap-dev \
+        libcap-ng0 \
+        libapparmor1 \
+        libaudit1 \
+        libaudit-common \
+        libseccomp2 \
+        libkmod2 \
+        libsmartcols1 \
+        libprocps8 \
+        libltdl7 \
+        libltdl-dev \
+        libuchardet0 \
+        libunwind8 \
+        libuv1 \
+        libxxhash0 \
+        libyaml-0-2 \
+        libmagic1 \
+        libmagic-mgc \
+        liblz4-1 \
+        liblzo2-2 \
+        libmpdec3 \
+        libmpfr6 \
+        libmpc3 \
+        libisl23 \
+        libgmp10 \
+        libfdisk1 \
+        libfdisk-dev \
+        libext2fs2 \
+        libargon2-1 \
+        libdmsetup \
+        libdevmapper1.02.1 \
+        libcryptsetup12 \
+        libcrypt1 \
+        libcrypt-dev \
+        libnsl2 \
+        libnsl-dev \
+        libtirpc3 \
+        libtirpc-dev \
+        libtirpc-common \
+        libtinfo6 \
+        libncurses6 \
+        libncursesw6 \
+        libreadline8 \
+        libelf1 \
+        libelf-dev \
+        libdw1 \
+        libbz2-dev \
+        liblzma-dev \
+        libdeflate-dev \
+        libjbig-dev \
+        libbrotli1 \
+        libbrotli-dev \
+        libpython3.10 \
+        libpython3.10-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# -----------------------------------------------------------------------------
+# 11. 创建工作目录
+# -----------------------------------------------------------------------------
+RUN mkdir -p /work/cefbuild /work/depot_tools
+WORKDIR /work
+
+# -----------------------------------------------------------------------------
+# 12. 拉取 depot_tools(指定 commit,与当前环境一致)
+#     depot_tools commit: c46c2e905741fa94ce6870f9c95978117b8a7917
+# -----------------------------------------------------------------------------
+RUN git clone https://chromium.googlesource.com/chromium/tools/depot_tools.git /work/depot_tools \
+    && cd /work/depot_tools \
+    && git checkout c46c2e905741fa94ce6870f9c95978117b8a7917
+
+ENV PATH="/work/depot_tools:${PATH}"
+ENV DEPOT_TOOLS_UPDATE=0
+
+# -----------------------------------------------------------------------------
+# 13. 容器默认命令
+# -----------------------------------------------------------------------------
+CMD ["/bin/bash"]
