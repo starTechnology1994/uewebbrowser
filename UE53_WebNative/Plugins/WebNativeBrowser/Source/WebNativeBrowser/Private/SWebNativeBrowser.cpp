@@ -1,0 +1,7115 @@
+#include "SWebNativeBrowser.h"
+#include "WebNativeVersionCompatibility.h"
+#include "LicenseManager.h"
+
+#include "RHI.h"
+#include "DynamicRHI.h"
+#include "RenderingThread.h"
+
+#include "Async/Async.h"
+#include "Containers/Ticker.h"
+#include "WebNativeBrowserModule.h"
+#include "WebNativeLog.h"
+#include "Dom/JsonObject.h"
+#include "Dom/JsonValue.h"
+#include "Engine/Engine.h"
+#include "Engine/GameViewportClient.h"
+#include "Engine/Texture2D.h"
+#include "Framework/Application/IInputProcessor.h"
+#include "Framework/Application/SlateApplication.h"
+#include "GenericPlatform/GenericPlatformInput.h"
+#include "GenericPlatform/ITextInputMethodSystem.h"
+#include "HAL/FileManager.h"
+#include "HAL/PlatformProcess.h"
+#include "HttpModule.h"
+#include "Interfaces/IHttpRequest.h"
+#include "Interfaces/IHttpResponse.h"
+#include "HAL/PlatformMemory.h"
+#include "HAL/PlatformTime.h"
+#include "InputCoreTypes.h"
+#include "Fonts/SlateFontInfo.h"
+#include "Rendering/DrawElements.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
+#include "Styling/CoreStyle.h"
+#include "Slate/SlateTextures.h"
+#include "Widgets/Layout/SBox.h"
+#include "Widgets/SViewport.h"
+#include "Widgets/SWindow.h"
+#include "Widgets/Input/SEditableTextBox.h"
+#include "Widgets/Input/SButton.h"
+#include "Widgets/Text/STextBlock.h"
+#include "Widgets/SOverlay.h"
+#include "Widgets/SBoxPanel.h"
+#include "Widgets/Layout/SBox.h"
+#include "Widgets/Layout/SBorder.h"
+#if HAS_DESKTOP_PLATFORM
+#include "DesktopPlatformModule.h"
+#endif
+#include "Framework/Application/SlateApplication.h"
+#include "Misc/MessageDialog.h"
+
+#if PLATFORM_LINUX
+#include <unistd.h>  // dup(), close()
+#endif
+
+#if WITH_WN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
+THIRD_PARTY_INCLUDES_START
+#include "cef_browser.h"
+#include "cef_client.h"
+#include "cef_context_menu_handler.h"
+#include "cef_display_handler.h"
+#include "cef_drag_handler.h"
+#include "cef_dialog_handler.h"
+#include "cef_download_handler.h"
+#include "cef_life_span_handler.h"
+#include "cef_load_handler.h"
+#include "cef_permission_handler.h"
+#include "cef_task.h"
+#include "cef_process_message.h"
+#include "cef_shared_process_message_builder.h"
+#include "cef_render_handler.h"
+#include "cef_values.h"
+THIRD_PARTY_INCLUDES_END
+#ifdef UpdateResource
+#undef UpdateResource
+#endif
+#endif
+
+#include "WebNativeBrowserRHIHelper.h"
+
+#if WITH_WN
+namespace
+{
+constexpr char WNNativeMessageJsToUE[] = "WN::JS_TO_UE";
+constexpr char WNNativeMessageJsToUEShared[] = "WN::JS_TO_UE_SHARED";
+constexpr char WNNativeMessageUEToJs[] = "WN::UE_TO_JS";
+constexpr char WNNativeMessageUEToJsBatch[] = "WN::UE_TO_JS_BATCH";
+constexpr uint32 WNSharedBatchMagic = 0x42464346; // FACB
+constexpr uint32 WNSharedBatchVersion = 1;
+constexpr uint32 WNUEToJSBatchMagic = 0x4A534255; // UBJS
+constexpr uint32 WNUEToJSBatchVersion = 1;
+constexpr size_t WNUEToJSMaxBatchBytes = 64ull * 1024ull * 1024ull;
+constexpr int32 FAMaxPartialUploadRects = 64;
+constexpr double FAMaxPartialUploadAreaRatio = 0.65;
+constexpr double FADragDropMinSettleSeconds = 1.0 / 120.0;
+	constexpr double FADragDropCursorUpdateTimeoutSeconds = 1.0 / 30.0;
+	constexpr int64 FAMaxDragImageBytes = 64ll * 1024ll * 1024ll;
+
+	// CEF 138's CefFileDialogCallbackImpl posts a raw `this` pointer when
+	// Continue/Cancel is called off the CEF UI thread. Keep the callback alive
+	// ourselves and invoke it only on CEF UI, so the renderer-initiated file
+	// chooser can reliably reach Chromium's normal GrantReadFile path.
+	class FWebNativeFileDialogCompletionTask final : public CefTask
+	{
+	public:
+		FWebNativeFileDialogCompletionTask(CefRefPtr<CefFileDialogCallback> InCallback,
+			std::vector<CefString> InFiles,
+			bool bInContinue)
+			: Callback(std::move(InCallback))
+			, Files(std::move(InFiles))
+			, bContinue(bInContinue)
+		{
+		}
+
+		void Execute() override
+		{
+			if (bContinue)
+			{
+				Callback->Continue(Files);
+			}
+			else
+			{
+				Callback->Cancel();
+			}
+		}
+
+	private:
+		CefRefPtr<CefFileDialogCallback> Callback;
+		std::vector<CefString> Files;
+		bool bContinue = false;
+
+		IMPLEMENT_REFCOUNTING(FWebNativeFileDialogCompletionTask);
+	};
+
+	static FString GetRemoteDebuggingBaseURL()
+{
+	return FString::Printf(TEXT("http://127.0.0.1:%d"), FWebNativeBrowserModule::Get().GetRemoteDebuggingPort());
+}
+TWeakPtr<SWebNativeBrowser> GActiveWebView;
+TSharedPtr<IInputProcessor> GInputPreProcessor;
+
+// UE失去焦点时通知CEF网页清空按键状态
+// 优先直接调用 window.clearAllInputState(), 同时派发blur/focusout作为兜底
+static const TCHAR* GResetInputJS = TEXT(
+	"if(window.clearAllInputState)window.clearAllInputState();"
+	"window.dispatchEvent(new Event('blur'));"
+	"document.dispatchEvent(new Event('focusout'));"
+);
+
+enum class EWebNativePermissionPolicy : uint8
+{
+	Default,
+	Allow,
+	Deny
+};
+
+EWebNativePermissionPolicy ParsePermissionPolicy(const FString& Policy)
+{
+	if (Policy.Equals(TEXT("allow"), ESearchCase::IgnoreCase))
+	{
+		return EWebNativePermissionPolicy::Allow;
+	}
+	if (Policy.Equals(TEXT("deny"), ESearchCase::IgnoreCase))
+	{
+		return EWebNativePermissionPolicy::Deny;
+	}
+	return EWebNativePermissionPolicy::Default;
+}
+
+uint32 GetAllowedMediaPermissions(const FWebNativeBrowserRuntimeOptions& Options)
+{
+	uint32 AllowedPermissions = CEF_MEDIA_PERMISSION_NONE;
+	if (Options.bAllowMicrophone)
+	{
+		AllowedPermissions |= CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE;
+	}
+	if (Options.bAllowCamera)
+	{
+		AllowedPermissions |= CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE;
+	}
+	if (Options.bAllowDesktopCapture)
+	{
+		AllowedPermissions |= CEF_MEDIA_PERMISSION_DESKTOP_AUDIO_CAPTURE;
+		AllowedPermissions |= CEF_MEDIA_PERMISSION_DESKTOP_VIDEO_CAPTURE;
+	}
+	return AllowedPermissions;
+}
+
+uint32 GetAllowedPromptPermissions(const FWebNativeBrowserRuntimeOptions& Options)
+{
+	uint32 AllowedPermissions = CEF_PERMISSION_TYPE_NONE;
+	if (Options.bAllowCamera)
+	{
+		AllowedPermissions |= CEF_PERMISSION_TYPE_CAMERA_STREAM;
+		AllowedPermissions |= CEF_PERMISSION_TYPE_CAMERA_PAN_TILT_ZOOM;
+	}
+	if (Options.bAllowMicrophone)
+	{
+		AllowedPermissions |= CEF_PERMISSION_TYPE_MIC_STREAM;
+	}
+	if (Options.bAllowDesktopCapture)
+	{
+		AllowedPermissions |= CEF_PERMISSION_TYPE_CAPTURED_SURFACE_CONTROL;
+	}
+	if (Options.bAllowClipboard)
+	{
+		AllowedPermissions |= CEF_PERMISSION_TYPE_CLIPBOARD;
+	}
+	if (Options.bAllowGeolocation)
+	{
+		AllowedPermissions |= CEF_PERMISSION_TYPE_GEOLOCATION;
+	}
+	if (Options.bAllowNotifications)
+	{
+		AllowedPermissions |= CEF_PERMISSION_TYPE_NOTIFICATIONS;
+	}
+	if (Options.bAllowFileSystemAccess)
+	{
+		AllowedPermissions |= CEF_PERMISSION_TYPE_FILE_SYSTEM_ACCESS;
+		AllowedPermissions |= CEF_PERMISSION_TYPE_DISK_QUOTA;
+	}
+	if (Options.bAllowPointerLock)
+	{
+		AllowedPermissions |= CEF_PERMISSION_TYPE_POINTER_LOCK;
+	}
+	if (Options.bAllowKeyboardLock)
+	{
+		AllowedPermissions |= CEF_PERMISSION_TYPE_KEYBOARD_LOCK;
+	}
+	if (Options.bAllowStorageAccess)
+	{
+		AllowedPermissions |= CEF_PERMISSION_TYPE_TOP_LEVEL_STORAGE_ACCESS;
+		AllowedPermissions |= CEF_PERMISSION_TYPE_STORAGE_ACCESS;
+	}
+	if (Options.bAllowProtectedMedia)
+	{
+		AllowedPermissions |= CEF_PERMISSION_TYPE_PROTECTED_MEDIA_IDENTIFIER;
+	}
+	if (Options.bAllowLocalFonts)
+	{
+		AllowedPermissions |= CEF_PERMISSION_TYPE_LOCAL_FONTS;
+	}
+	if (Options.bAllowMidiSysex)
+	{
+		AllowedPermissions |= CEF_PERMISSION_TYPE_MIDI_SYSEX;
+	}
+	if (Options.bAllowMultipleDownloads)
+	{
+		AllowedPermissions |= CEF_PERMISSION_TYPE_MULTIPLE_DOWNLOADS;
+	}
+	if (Options.bAllowWindowManagement)
+	{
+		AllowedPermissions |= CEF_PERMISSION_TYPE_WINDOW_MANAGEMENT;
+	}
+	if (Options.bAllowExtendedReality)
+	{
+		AllowedPermissions |= CEF_PERMISSION_TYPE_AR_SESSION;
+		AllowedPermissions |= CEF_PERMISSION_TYPE_VR_SESSION;
+		AllowedPermissions |= CEF_PERMISSION_TYPE_HAND_TRACKING;
+	}
+#if CEF_API_ADDED(13600)
+	if (Options.bAllowLocalNetworkAccess)
+	{
+		AllowedPermissions |= CEF_PERMISSION_TYPE_LOCAL_NETWORK_ACCESS;
+	}
+#endif
+	return AllowedPermissions;
+}
+
+bool AreRequestedPermissionsAllowed(uint32 RequestedPermissions, uint32 AllowedPermissions, bool bAllowOtherPermissions)
+{
+	return bAllowOtherPermissions || (RequestedPermissions & ~AllowedPermissions) == 0;
+}
+
+FString MakeRemoteDevToolsURL(const FString& DevToolsFrontendURL)
+{
+	const FString InspectorPath(TEXT("/inspector.html"));
+	const int32 InspectorPathIndex = DevToolsFrontendURL.Find(InspectorPath, ESearchCase::IgnoreCase);
+	if (InspectorPathIndex != INDEX_NONE)
+	{
+		const FString InspectorSuffix = DevToolsFrontendURL.Mid(InspectorPathIndex + InspectorPath.Len());
+		if (InspectorSuffix.StartsWith(TEXT("?")))
+		{
+			return GetRemoteDebuggingBaseURL() + TEXT("/devtools/inspector.html") + InspectorSuffix;
+		}
+	}
+
+	if (DevToolsFrontendURL.StartsWith(TEXT("http://"), ESearchCase::IgnoreCase) ||
+		DevToolsFrontendURL.StartsWith(TEXT("https://"), ESearchCase::IgnoreCase))
+	{
+		return DevToolsFrontendURL;
+	}
+
+	if (DevToolsFrontendURL.StartsWith(TEXT("/")))
+	{
+		return GetRemoteDebuggingBaseURL() + DevToolsFrontendURL;
+	}
+
+	return FString::Printf(TEXT("%s/%s"), *GetRemoteDebuggingBaseURL(), *DevToolsFrontendURL);
+}
+
+bool IsDevToolsTargetURL(const FString& PageURL)
+{
+	return PageURL.StartsWith(TEXT("devtools://"), ESearchCase::IgnoreCase) ||
+		PageURL.Contains(TEXT("/devtools/inspector.html"), ESearchCase::IgnoreCase);
+}
+
+bool FindDevToolsFrontendURL(const FString& TargetListJson, const FString& PreferredPageURL, FString& OutDevToolsURL)
+{
+	TArray<TSharedPtr<FJsonValue>> Targets;
+	const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(TargetListJson);
+	if (!FJsonSerializer::Deserialize(Reader, Targets))
+	{
+		return false;
+	}
+
+	FString FirstPageDevToolsURL;
+	FString FuzzyMatchedDevToolsURL;
+	for (const TSharedPtr<FJsonValue>& TargetValue : Targets)
+	{
+		const TSharedPtr<FJsonObject> TargetObject = TargetValue.IsValid() ? TargetValue->AsObject() : nullptr;
+		if (!TargetObject.IsValid())
+		{
+			continue;
+		}
+
+		FString TargetType;
+		TargetObject->TryGetStringField(TEXT("type"), TargetType);
+		if (!TargetType.Equals(TEXT("page"), ESearchCase::IgnoreCase))
+		{
+			continue;
+		}
+
+		FString DevToolsFrontendURL;
+		if (!TargetObject->TryGetStringField(TEXT("devtoolsFrontendUrl"), DevToolsFrontendURL) || DevToolsFrontendURL.IsEmpty())
+		{
+			continue;
+		}
+
+		FString PageURL;
+		TargetObject->TryGetStringField(TEXT("url"), PageURL);
+		if (IsDevToolsTargetURL(PageURL))
+		{
+			continue;
+		}
+
+		if (FirstPageDevToolsURL.IsEmpty())
+		{
+			FirstPageDevToolsURL = DevToolsFrontendURL;
+		}
+
+		if (!PreferredPageURL.IsEmpty() && PageURL.Equals(PreferredPageURL, ESearchCase::IgnoreCase))
+		{
+			OutDevToolsURL = MakeRemoteDevToolsURL(DevToolsFrontendURL);
+			return true;
+		}
+
+		if (FuzzyMatchedDevToolsURL.IsEmpty() && !PreferredPageURL.IsEmpty() &&
+			(PageURL.StartsWith(PreferredPageURL, ESearchCase::IgnoreCase) ||
+			 PreferredPageURL.StartsWith(PageURL, ESearchCase::IgnoreCase)))
+		{
+			FuzzyMatchedDevToolsURL = DevToolsFrontendURL;
+		}
+	}
+
+	if (!FuzzyMatchedDevToolsURL.IsEmpty())
+	{
+		OutDevToolsURL = MakeRemoteDevToolsURL(FuzzyMatchedDevToolsURL);
+		return true;
+	}
+
+	if (!FirstPageDevToolsURL.IsEmpty())
+	{
+		OutDevToolsURL = MakeRemoteDevToolsURL(FirstPageDevToolsURL);
+		return true;
+	}
+
+	return false;
+}
+
+void LaunchURLOnGameThread(FString URL)
+{
+	AsyncTask(ENamedThreads::GameThread, [URL = MoveTemp(URL)]()
+	{
+		FPlatformProcess::LaunchURL(*URL, nullptr, nullptr);
+	});
+}
+
+int32 GetMouseModifiers(const FPointerEvent& MouseEvent);
+int32 GetKeyboardModifiers(const FInputEvent& InputEvent, FKey EventKey = EKeys::Invalid);
+void GetKeyAndCharacterCodes(const FKey& Key, uint32& OutKeyCode, uint32& OutCharacterCode);
+#if PLATFORM_LINUX
+void PopulateLinuxCefKeyEvent(const FKeyEvent& KeyEvent, CefKeyEvent& OutEvent, bool bKeyUp);
+void PopulateLinuxCefCharEvent(uint32 CharacterCode, int32 Modifiers, CefKeyEvent& OutEvent);
+#endif
+
+class SWebNativeDevToolsView final : public SLeafWidget
+{
+public:
+	SLATE_BEGIN_ARGS(SWebNativeDevToolsView)
+		: _ViewSize(FIntPoint(1500, 950))
+	{
+	}
+		SLATE_ARGUMENT(FIntPoint, ViewSize)
+	SLATE_END_ARGS()
+
+	void Construct(const FArguments& InArgs)
+	{
+		SetCanTick(true);
+		ViewSize.X = FMath::Max(1, InArgs._ViewSize.X);
+		ViewSize.Y = FMath::Max(1, InArgs._ViewSize.Y);
+		Brush.ImageSize = FVector2D(ViewSize);
+	}
+
+	virtual ~SWebNativeDevToolsView() override
+	{
+		CloseBrowser();
+		ReleaseTexture();
+	}
+
+	void AttachBrowser(CefRefPtr<CefBrowser> InBrowser)
+	{
+		FScopeLock Lock(&BrowserLock);
+		Browser = InBrowser;
+	}
+
+	void DetachBrowser(CefRefPtr<CefBrowser> InBrowser)
+	{
+		FScopeLock Lock(&BrowserLock);
+		if (!InBrowser || (Browser && Browser->IsSame(InBrowser)))
+		{
+			Browser = nullptr;
+		}
+	}
+
+	void CloseBrowser()
+	{
+		CefRefPtr<CefBrowser> BrowserSnapshot;
+		{
+			FScopeLock Lock(&BrowserLock);
+			BrowserSnapshot = Browser;
+			Browser = nullptr;
+		}
+
+		if (BrowserSnapshot)
+		{
+			BrowserSnapshot->GetHost()->CloseBrowser(true);
+		}
+	}
+
+	CefRefPtr<CefBrowser> GetBrowserSnapshot() const
+	{
+		FScopeLock Lock(&BrowserLock);
+		return Browser;
+	}
+
+	void QueueFrame(TArray<uint8>&& FrameData, int32 InWidth, int32 InHeight)
+	{
+		if (FrameData.Num() != InWidth * InHeight * 4 || InWidth <= 0 || InHeight <= 0)
+		{
+			return;
+		}
+
+		FScopeLock Lock(&PendingFrameLock);
+		PendingFrame = MoveTemp(FrameData);
+		PendingFrameWidth = InWidth;
+		PendingFrameHeight = InHeight;
+		bHasPendingFrame = true;
+	}
+
+	void GetCefViewRect(CefRect& OutRect) const
+	{
+		FScopeLock Lock(&GeometryLock);
+		OutRect = CefRect(0, 0, FMath::Max(1, ViewSize.X), FMath::Max(1, ViewSize.Y));
+	}
+
+	bool GetCefScreenPoint(int ViewX, int ViewY, int& OutScreenX, int& OutScreenY) const
+	{
+		FScopeLock Lock(&GeometryLock);
+		OutScreenX = FMath::RoundToInt(ScreenPosition.X + ViewX);
+		OutScreenY = FMath::RoundToInt(ScreenPosition.Y + ViewY);
+		return true;
+	}
+
+	bool GetCefScreenInfo(CefScreenInfo& OutScreenInfo) const
+	{
+		CefRect Rect;
+		GetCefViewRect(Rect);
+		OutScreenInfo.device_scale_factor = 1.0f;
+		OutScreenInfo.rect = Rect;
+		OutScreenInfo.available_rect = Rect;
+		return true;
+	}
+
+	virtual bool SupportsKeyboardFocus() const override
+	{
+		return true;
+	}
+
+	virtual FReply OnFocusReceived(const FGeometry& MyGeometry, const FFocusEvent& InFocusEvent) override
+	{
+		if (CefRefPtr<CefBrowser> BrowserSnapshot = GetBrowserSnapshot())
+		{
+			BrowserSnapshot->GetHost()->SetFocus(true);
+		}
+		return FReply::Handled();
+	}
+
+	virtual void OnFocusLost(const FFocusEvent& InFocusEvent) override
+	{
+		if (CefRefPtr<CefBrowser> BrowserSnapshot = GetBrowserSnapshot())
+		{
+			BrowserSnapshot->GetHost()->SetFocus(false);
+		}
+	}
+
+	virtual int32 OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements, int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const override
+	{
+		if (Texture)
+		{
+			FSlateDrawElement::MakeBox(
+				OutDrawElements,
+				LayerId,
+				AllottedGeometry.ToPaintGeometry(),
+				&Brush,
+				ESlateDrawEffect::None,
+				FLinearColor::White);
+			return LayerId + 1;
+		}
+
+		return LayerId;
+	}
+
+	virtual FVector2D ComputeDesiredSize(float LayoutScaleMultiplier) const override
+	{
+		return FVector2D(ViewSize);
+	}
+
+	virtual void Tick(const FGeometry& AllottedGeometry, const double InCurrentTime, const float InDeltaTime) override
+	{
+		SLeafWidget::Tick(AllottedGeometry, InCurrentTime, InDeltaTime);
+
+		const FIntPoint NewSize(
+			FMath::Max(1, FMath::RoundToInt(AllottedGeometry.GetLocalSize().X)),
+			FMath::Max(1, FMath::RoundToInt(AllottedGeometry.GetLocalSize().Y)));
+
+		{
+			FScopeLock Lock(&GeometryLock);
+			ScreenPosition = AllottedGeometry.GetAccumulatedRenderTransform().GetTranslation();
+			if (ViewSize != NewSize)
+			{
+				ViewSize = NewSize;
+				Brush.ImageSize = FVector2D(ViewSize);
+				if (CefRefPtr<CefBrowser> BrowserSnapshot = GetBrowserSnapshot())
+				{
+					BrowserSnapshot->GetHost()->WasResized();
+					
+				}
+			}
+		}
+
+		TArray<uint8> FrameData;
+		int32 FrameWidth = 0;
+		int32 FrameHeight = 0;
+		{
+			FScopeLock Lock(&PendingFrameLock);
+			if (bHasPendingFrame)
+			{
+				FrameData = MoveTemp(PendingFrame);
+				FrameWidth = PendingFrameWidth;
+				FrameHeight = PendingFrameHeight;
+				PendingFrameWidth = 0;
+				PendingFrameHeight = 0;
+				bHasPendingFrame = false;
+			}
+		}
+
+		if (FrameData.Num() > 0)
+		{
+			UpdateTexture(MoveTemp(FrameData), FrameWidth, FrameHeight);
+			Invalidate(EInvalidateWidgetReason::Paint);
+		}
+	}
+
+	virtual FReply OnMouseButtonDown(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent) override
+	{
+		if (CefRefPtr<CefBrowser> BrowserSnapshot = GetBrowserSnapshot())
+		{
+			BrowserSnapshot->GetHost()->SetFocus(true);
+			SendMouseClick(BrowserSnapshot, MyGeometry, MouseEvent, false, 1);
+		}
+
+		return FReply::Handled()
+			.CaptureMouse(AsShared())
+			.SetUserFocus(AsShared(), EFocusCause::Mouse);
+	}
+
+	virtual FReply OnMouseButtonDoubleClick(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent) override
+	{
+		if (CefRefPtr<CefBrowser> BrowserSnapshot = GetBrowserSnapshot())
+		{
+			SendMouseClick(BrowserSnapshot, MyGeometry, MouseEvent, false, 2);
+		}
+		return FReply::Handled().CaptureMouse(AsShared());
+	}
+
+	virtual FReply OnMouseButtonUp(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent) override
+	{
+		if (CefRefPtr<CefBrowser> BrowserSnapshot = GetBrowserSnapshot())
+		{
+			SendMouseClick(BrowserSnapshot, MyGeometry, MouseEvent, true, 1);
+		}
+		return FReply::Handled().ReleaseMouseCapture();
+	}
+
+	virtual FReply OnMouseMove(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent) override
+	{
+		if (CefRefPtr<CefBrowser> BrowserSnapshot = GetBrowserSnapshot())
+		{
+			const FIntPoint Position = GetBrowserPoint(MyGeometry, MouseEvent.GetScreenSpacePosition());
+			CefMouseEvent Event = {};
+			Event.x = Position.X;
+			Event.y = Position.Y;
+			Event.modifiers = GetMouseModifiers(MouseEvent);
+			BrowserSnapshot->GetHost()->SendMouseMoveEvent(Event, false);
+		}
+		return FReply::Handled();
+	}
+
+	virtual void OnMouseLeave(const FPointerEvent& MouseEvent) override
+	{
+		if (CefRefPtr<CefBrowser> BrowserSnapshot = GetBrowserSnapshot())
+		{
+			CefMouseEvent Event = {};
+			Event.x = -1;
+			Event.y = -1;
+			Event.modifiers = GetMouseModifiers(MouseEvent);
+			BrowserSnapshot->GetHost()->SendMouseMoveEvent(Event, true);
+		}
+		SLeafWidget::OnMouseLeave(MouseEvent);
+	}
+
+	virtual FReply OnMouseWheel(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent) override
+	{
+		if (CefRefPtr<CefBrowser> BrowserSnapshot = GetBrowserSnapshot())
+		{
+			const FIntPoint Position = GetBrowserPoint(MyGeometry, MouseEvent.GetScreenSpacePosition());
+			CefMouseEvent Event = {};
+			Event.x = Position.X;
+			Event.y = Position.Y;
+			Event.modifiers = GetMouseModifiers(MouseEvent);
+			BrowserSnapshot->GetHost()->SendMouseWheelEvent(Event, 0, FMath::RoundToInt(MouseEvent.GetWheelDelta() * 120.0f));
+		}
+		return FReply::Handled();
+	}
+
+	virtual FReply OnKeyDown(const FGeometry& MyGeometry, const FKeyEvent& InKeyEvent) override
+	{
+		SendKey(InKeyEvent, false);
+		return FReply::Handled();
+	}
+
+	virtual FReply OnKeyUp(const FGeometry& MyGeometry, const FKeyEvent& InKeyEvent) override
+	{
+		SendKey(InKeyEvent, true);
+		return FReply::Handled();
+	}
+
+	virtual FReply OnKeyChar(const FGeometry& MyGeometry, const FCharacterEvent& InCharacterEvent) override
+	{
+		if (CefRefPtr<CefBrowser> BrowserSnapshot = GetBrowserSnapshot())
+		{
+			CefKeyEvent Event = {};
+#if PLATFORM_LINUX
+			PopulateLinuxCefCharEvent(InCharacterEvent.GetCharacter(), GetKeyboardModifiers(InCharacterEvent), Event);
+#else
+			Event.type = KEYEVENT_CHAR;
+			Event.windows_key_code = static_cast<int>(InCharacterEvent.GetCharacter());
+			Event.native_key_code = static_cast<int>(InCharacterEvent.GetCharacter());
+			Event.character = static_cast<char16_t>(InCharacterEvent.GetCharacter());
+			Event.unmodified_character = static_cast<char16_t>(InCharacterEvent.GetCharacter());
+			Event.modifiers = GetKeyboardModifiers(InCharacterEvent);
+#endif
+			BrowserSnapshot->GetHost()->SendKeyEvent(Event);
+		}
+		return FReply::Handled();
+	}
+
+private:
+	void ReleaseTexture()
+	{
+		if (Texture)
+		{
+			Texture->RemoveFromRoot();
+			Texture = nullptr;
+			TextureSize = FIntPoint::ZeroValue;
+			Brush.SetResourceObject(nullptr);
+		}
+	}
+
+	void CreateTexture(int32 InWidth, int32 InHeight)
+	{
+		ReleaseTexture();
+
+		Texture = UTexture2D::CreateTransient(InWidth, InHeight, PF_B8G8R8A8);
+		Texture->NeverStream = true;
+		Texture->SRGB = true;
+		Texture->AddToRoot();
+		Texture->UpdateResource();
+
+		TextureSize = FIntPoint(InWidth, InHeight);
+		Brush.SetResourceObject(Texture);
+		Brush.ImageSize = FVector2D(TextureSize);
+	}
+
+	void UpdateTexture(TArray<uint8>&& FrameData, int32 InWidth, int32 InHeight)
+	{
+		if (FrameData.Num() != InWidth * InHeight * 4 || InWidth <= 0 || InHeight <= 0)
+		{
+			return;
+		}
+
+		if (!Texture || TextureSize.X != InWidth || TextureSize.Y != InHeight)
+		{
+			CreateTexture(InWidth, InHeight);
+		}
+
+		uint8* UploadData = static_cast<uint8*>(FMemory::Malloc(FrameData.Num()));
+		FMemory::Memcpy(UploadData, FrameData.GetData(), FrameData.Num());
+
+		FUpdateTextureRegion2D* Region = new FUpdateTextureRegion2D(0, 0, 0, 0, InWidth, InHeight);
+		Texture->UpdateTextureRegions(
+			0,
+			1,
+			Region,
+			InWidth * 4,
+			4,
+			UploadData,
+			[](uint8* SrcData, const FUpdateTextureRegion2D* Regions)
+			{
+				FMemory::Free(SrcData);
+				delete Regions;
+			});
+	}
+
+	FIntPoint GetBrowserPoint(const FGeometry& MyGeometry, const FVector2D& ScreenPositionValue) const
+	{
+		const FVector2D LocalPosition = MyGeometry.AbsoluteToLocal(ScreenPositionValue);
+		return FIntPoint(
+			FMath::Clamp(FMath::RoundToInt(LocalPosition.X), 0, FMath::Max(0, ViewSize.X - 1)),
+			FMath::Clamp(FMath::RoundToInt(LocalPosition.Y), 0, FMath::Max(0, ViewSize.Y - 1)));
+	}
+
+	void SendMouseClick(CefRefPtr<CefBrowser> BrowserSnapshot, const FGeometry& MyGeometry, const FPointerEvent& MouseEvent, bool bMouseUp, int32 ClickCount)
+	{
+		CefBrowserHost::MouseButtonType ButtonType = MBT_LEFT;
+		if (MouseEvent.GetEffectingButton() == EKeys::RightMouseButton)
+		{
+			ButtonType = MBT_RIGHT;
+		}
+		else if (MouseEvent.GetEffectingButton() == EKeys::MiddleMouseButton)
+		{
+			ButtonType = MBT_MIDDLE;
+		}
+
+		const FIntPoint Position = GetBrowserPoint(MyGeometry, MouseEvent.GetScreenSpacePosition());
+		CefMouseEvent Event = {};
+		Event.x = Position.X;
+		Event.y = Position.Y;
+		Event.modifiers = GetMouseModifiers(MouseEvent);
+		BrowserSnapshot->GetHost()->SendMouseClickEvent(Event, ButtonType, bMouseUp, FMath::Max(1, ClickCount));
+	}
+
+	void SendKey(const FKeyEvent& KeyEvent, bool bKeyUp)
+	{
+		if (CefRefPtr<CefBrowser> BrowserSnapshot = GetBrowserSnapshot())
+		{
+			CefKeyEvent Event = {};
+#if PLATFORM_LINUX
+			PopulateLinuxCefKeyEvent(KeyEvent, Event, bKeyUp);
+#else
+			uint32 MappedKeyCode = 0;
+			uint32 MappedCharacterCode = 0;
+			GetKeyAndCharacterCodes(KeyEvent.GetKey(), MappedKeyCode, MappedCharacterCode);
+
+			const uint32 KeyCode = KeyEvent.GetKeyCode() != 0 ? KeyEvent.GetKeyCode() : MappedKeyCode;
+			const uint32 CharacterCode = KeyEvent.GetCharacter() != 0 ? KeyEvent.GetCharacter() : MappedCharacterCode;
+
+			Event.type = bKeyUp ? KEYEVENT_KEYUP : KEYEVENT_RAWKEYDOWN;
+			Event.windows_key_code = static_cast<int>(KeyCode != 0 ? KeyCode : CharacterCode);
+			Event.native_key_code = static_cast<int>(KeyCode != 0 ? KeyCode : CharacterCode);
+			Event.modifiers = GetKeyboardModifiers(KeyEvent, KeyEvent.GetKey());
+			Event.is_system_key = KeyEvent.IsAltDown() ? 1 : 0;
+#endif
+			BrowserSnapshot->GetHost()->SendKeyEvent(Event);
+		}
+	}
+
+	mutable FSlateBrush Brush;
+	UTexture2D* Texture = nullptr;
+	FIntPoint TextureSize = FIntPoint::ZeroValue;
+	mutable FCriticalSection BrowserLock;
+	mutable FCriticalSection GeometryLock;
+	FCriticalSection PendingFrameLock;
+	CefRefPtr<CefBrowser> Browser;
+	TArray<uint8> PendingFrame;
+	int32 PendingFrameWidth = 0;
+	int32 PendingFrameHeight = 0;
+	bool bHasPendingFrame = false;
+	FIntPoint ViewSize = FIntPoint(1500, 950);
+	FVector2D ScreenPosition = FVector2D::ZeroVector;
+};
+
+class FWebNativeDevToolsClient final
+	: public CefClient
+	, public CefRenderHandler
+	, public CefLifeSpanHandler
+	, public CefDisplayHandler
+{
+public:
+	explicit FWebNativeDevToolsClient(SWebNativeDevToolsView* InOwner)
+		: Owner(InOwner)
+	{
+	}
+
+	void DetachOwner()
+	{
+		FScopeLock Lock(&OwnerLock);
+		Owner = nullptr;
+	}
+
+	void SetOnTitleChanged(TFunction<void(FString)> InOnTitleChanged)
+	{
+		OnTitleChanged = MoveTemp(InOnTitleChanged);
+	}
+
+	virtual CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
+	virtual CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+	virtual CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
+
+	virtual void GetViewRect(CefRefPtr<CefBrowser> InBrowser, CefRect& Rect) override
+	{
+		FScopeLock Lock(&OwnerLock);
+		if (Owner)
+		{
+			Owner->GetCefViewRect(Rect);
+		}
+		else
+		{
+			Rect = CefRect(0, 0, 1500, 950);
+		}
+	}
+
+	virtual bool GetScreenPoint(CefRefPtr<CefBrowser> InBrowser, int ViewX, int ViewY, int& ScreenX, int& ScreenY) override
+	{
+		FScopeLock Lock(&OwnerLock);
+		return Owner ? Owner->GetCefScreenPoint(ViewX, ViewY, ScreenX, ScreenY) : false;
+	}
+
+	virtual bool GetScreenInfo(CefRefPtr<CefBrowser> InBrowser, CefScreenInfo& ScreenInfo) override
+	{
+		FScopeLock Lock(&OwnerLock);
+		return Owner ? Owner->GetCefScreenInfo(ScreenInfo) : false;
+	}
+
+	virtual void OnPaint(CefRefPtr<CefBrowser> InBrowser, PaintElementType Type, const RectList& DirtyRects, const void* Buffer, int Width, int Height) override
+	{
+		if (Type != PET_VIEW || !Buffer || Width <= 0 || Height <= 0)
+		{
+			return;
+		}
+
+		TArray<uint8> FrameData;
+		FrameData.AddUninitialized(Width * Height * 4);
+		FMemory::Memcpy(FrameData.GetData(), Buffer, FrameData.Num());
+
+		FScopeLock Lock(&OwnerLock);
+		if (Owner)
+		{
+			Owner->QueueFrame(MoveTemp(FrameData), Width, Height);
+		}
+	}
+
+	virtual void OnAfterCreated(CefRefPtr<CefBrowser> InBrowser) override
+	{
+		FScopeLock Lock(&OwnerLock);
+		if (Owner)
+		{
+			Owner->AttachBrowser(InBrowser);
+		}
+	}
+
+	virtual void OnBeforeClose(CefRefPtr<CefBrowser> InBrowser) override
+	{
+		FScopeLock Lock(&OwnerLock);
+		if (Owner)
+		{
+			Owner->DetachBrowser(InBrowser);
+		}
+	}
+
+	virtual void OnTitleChange(CefRefPtr<CefBrowser> InBrowser, const CefString& Title) override
+	{
+		if (!OnTitleChanged)
+		{
+			return;
+		}
+
+		const std::string TitleUtf8 = Title.ToString();
+		FString TitleText(UTF8_TO_TCHAR(TitleUtf8.c_str()));
+		AsyncTask(ENamedThreads::GameThread, [Callback = OnTitleChanged, TitleText = MoveTemp(TitleText)]() mutable
+		{
+			Callback(MoveTemp(TitleText));
+		});
+	}
+
+private:
+	FCriticalSection OwnerLock;
+	SWebNativeDevToolsView* Owner = nullptr;
+	TFunction<void(FString)> OnTitleChanged;
+
+	IMPLEMENT_REFCOUNTING(FWebNativeDevToolsClient);
+};
+
+class SWebNativeDevToolsHost final : public SLeafWidget
+{
+public:
+	SLATE_BEGIN_ARGS(SWebNativeDevToolsHost)
+		: _ViewSize(FIntPoint(1500, 950))
+	{
+	}
+		SLATE_ARGUMENT(FIntPoint, ViewSize)
+	SLATE_END_ARGS()
+
+	void Construct(const FArguments& InArgs)
+	{
+		SetCanTick(true);
+		ViewSize.X = FMath::Max(1, InArgs._ViewSize.X);
+		ViewSize.Y = FMath::Max(1, InArgs._ViewSize.Y);
+	}
+
+	void SetNativeWindow(CefWindowHandle InNativeWindow)
+	{
+		NativeWindow = InNativeWindow;
+		ResizeNativeWindow();
+	}
+
+	virtual int32 OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements, int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const override
+	{
+		return LayerId;
+	}
+
+	virtual FVector2D ComputeDesiredSize(float LayoutScaleMultiplier) const override
+	{
+		return FVector2D(ViewSize);
+	}
+
+	virtual void Tick(const FGeometry& AllottedGeometry, const double InCurrentTime, const float InDeltaTime) override
+	{
+		SLeafWidget::Tick(AllottedGeometry, InCurrentTime, InDeltaTime);
+
+		const FIntPoint NewSize(
+			FMath::Max(1, FMath::RoundToInt(AllottedGeometry.GetLocalSize().X)),
+			FMath::Max(1, FMath::RoundToInt(AllottedGeometry.GetLocalSize().Y)));
+		if (ViewSize != NewSize)
+		{
+			ViewSize = NewSize;
+			ResizeNativeWindow();
+		}
+	}
+
+private:
+	void ResizeNativeWindow()
+	{
+#if PLATFORM_WINDOWS
+		if (NativeWindow)
+		{
+			::SetWindowPos(
+				NativeWindow,
+				nullptr,
+				0,
+				0,
+				FMath::Max(1, ViewSize.X),
+				FMath::Max(1, ViewSize.Y),
+				SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+		}
+#endif
+	}
+
+	CefWindowHandle NativeWindow = CefWindowHandle();
+	FIntPoint ViewSize = FIntPoint(1500, 950);
+};
+
+class FWebNativeWindowedDevToolsClient final
+	: public CefClient
+	, public CefLifeSpanHandler
+	, public CefDisplayHandler
+{
+public:
+	explicit FWebNativeWindowedDevToolsClient(TWeakPtr<SWebNativeDevToolsHost> InHost)
+		: Host(MoveTemp(InHost))
+	{
+	}
+
+	void SetOnTitleChanged(TFunction<void(FString)> InOnTitleChanged)
+	{
+		OnTitleChanged = MoveTemp(InOnTitleChanged);
+	}
+
+	void CloseBrowser()
+	{
+		CefRefPtr<CefBrowser> BrowserSnapshot;
+		{
+			FScopeLock Lock(&BrowserLock);
+			BrowserSnapshot = Browser;
+			Browser = nullptr;
+		}
+
+		if (BrowserSnapshot)
+		{
+			BrowserSnapshot->GetHost()->CloseBrowser(true);
+		}
+	}
+
+	virtual CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+	virtual CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
+
+	virtual void OnAfterCreated(CefRefPtr<CefBrowser> InBrowser) override
+	{
+		{
+			FScopeLock Lock(&BrowserLock);
+			Browser = InBrowser;
+		}
+
+		const CefWindowHandle NativeWindow = InBrowser ? InBrowser->GetHost()->GetWindowHandle() : CefWindowHandle();
+		const TWeakPtr<SWebNativeDevToolsHost> WeakHost = Host;
+		AsyncTask(ENamedThreads::GameThread, [WeakHost, NativeWindow]()
+		{
+			if (TSharedPtr<SWebNativeDevToolsHost> HostWidget = WeakHost.Pin())
+			{
+				HostWidget->SetNativeWindow(NativeWindow);
+			}
+		});
+	}
+
+	virtual void OnBeforeClose(CefRefPtr<CefBrowser> InBrowser) override
+	{
+		{
+			FScopeLock Lock(&BrowserLock);
+			if (Browser && Browser->IsSame(InBrowser))
+			{
+				Browser = nullptr;
+			}
+		}
+
+		const TWeakPtr<SWebNativeDevToolsHost> WeakHost = Host;
+		AsyncTask(ENamedThreads::GameThread, [WeakHost]()
+		{
+			if (TSharedPtr<SWebNativeDevToolsHost> HostWidget = WeakHost.Pin())
+			{
+				HostWidget->SetNativeWindow(CefWindowHandle());
+			}
+		});
+	}
+
+	virtual void OnTitleChange(CefRefPtr<CefBrowser> InBrowser, const CefString& Title) override
+	{
+		if (!OnTitleChanged)
+		{
+			return;
+		}
+
+		const std::string TitleUtf8 = Title.ToString();
+		FString TitleText(UTF8_TO_TCHAR(TitleUtf8.c_str()));
+		AsyncTask(ENamedThreads::GameThread, [Callback = OnTitleChanged, TitleText = MoveTemp(TitleText)]() mutable
+		{
+			Callback(MoveTemp(TitleText));
+		});
+	}
+
+private:
+	TWeakPtr<SWebNativeDevToolsHost> Host;
+	FCriticalSection BrowserLock;
+	CefRefPtr<CefBrowser> Browser;
+	TFunction<void(FString)> OnTitleChanged;
+
+	IMPLEMENT_REFCOUNTING(FWebNativeWindowedDevToolsClient);
+};
+
+struct FWebNativeDevToolsWindow final : public TSharedFromThis<FWebNativeDevToolsWindow>
+{
+	void Open(CefRefPtr<CefBrowser> InSourceBrowser, const FString& Title)
+	{
+		if (!InSourceBrowser || !FSlateApplication::IsInitialized())
+		{
+			return;
+		}
+
+		SourceBrowser = InSourceBrowser;
+
+		TSharedPtr<SWindow> ExistingWindow = Window.Pin();
+		if (ExistingWindow.IsValid())
+		{
+			ExistingWindow->BringToFront(true);
+			if (InSourceBrowser->GetHost()->HasDevTools())
+			{
+				return;
+			}
+		}
+
+		if (!ExistingWindow.IsValid())
+		{
+			TSharedRef<SWindow> NewWindow = SNew(SWindow)
+				.Title(FText::FromString(Title))
+				.ClientSize(FVector2D(1500.0f, 950.0f))
+				.SupportsMaximize(true)
+				.SupportsMinimize(true)
+				.SizingRule(ESizingRule::UserSized)
+				.AutoCenter(EAutoCenter::PreferredWorkArea);
+
+			TSharedRef<SWebNativeDevToolsHost> NewHost = SNew(SWebNativeDevToolsHost)
+				.ViewSize(FIntPoint(1500, 950));
+
+			NativeHost = NewHost;
+			Window = NewWindow;
+			NativeClient = new FWebNativeWindowedDevToolsClient(NewHost);
+
+			const TWeakPtr<FWebNativeDevToolsWindow> WeakSelf = AsShared();
+			NativeClient->SetOnTitleChanged([WeakSelf](FString InTitle)
+			{
+				if (TSharedPtr<FWebNativeDevToolsWindow> State = WeakSelf.Pin())
+				{
+					if (TSharedPtr<SWindow> Existing = State->Window.Pin())
+					{
+						Existing->SetTitle(FText::FromString(FString::Printf(TEXT("WebNative DevTools - %s"), *InTitle)));
+					}
+				}
+			});
+
+			NewWindow->SetOnWindowClosed(FOnWindowClosed::CreateLambda(
+				[WeakSelf](const TSharedRef<SWindow>& ClosedWindow)
+				{
+					if (TSharedPtr<FWebNativeDevToolsWindow> State = WeakSelf.Pin())
+					{
+						State->Close(false);
+					}
+				}));
+
+			NewWindow->SetContent(NewHost);
+			FSlateApplication::Get().AddWindow(NewWindow);
+			FSlateApplication::Get().SetKeyboardFocus(NewHost, EFocusCause::SetDirectly);
+
+			if (TSharedPtr<FGenericWindow> NativeWindow = NewWindow->GetNativeWindow())
+			{
+#if PLATFORM_WINDOWS
+				ParentWindowHandle = static_cast<CefWindowHandle>(NativeWindow->GetOSWindowHandle());
+#else
+				ParentWindowHandle = reinterpret_cast<CefWindowHandle>(NativeWindow->GetOSWindowHandle());
+#endif
+			}
+		}
+
+		CefWindowInfo WindowInfo;
+		CefBrowserSettings Settings;
+		CefRefPtr<CefClient> PopupClient;
+		ConfigurePopup(WindowInfo, PopupClient, Settings, nullptr);
+		InSourceBrowser->GetHost()->ShowDevTools(WindowInfo, PopupClient, Settings, CefPoint());
+	}
+
+	void ConfigurePopup(CefWindowInfo& WindowInfo, CefRefPtr<CefClient>& OutClient, CefBrowserSettings& Settings, bool* bUseDefaultWindow)
+	{
+#if PLATFORM_WINDOWS
+		if (ParentWindowHandle)
+		{
+			WindowInfo.SetAsChild(ParentWindowHandle, CefRect(0, 0, 1500, 950));
+		}
+		else
+		{
+			WindowInfo.SetAsPopup(nullptr, "WebNative DevTools");
+		}
+#else
+		WindowInfo.parent_window = kNullWindowHandle;
+		WindowInfo.bounds = CefRect(0, 0, 1500, 950);
+		CefString(&WindowInfo.window_name) = "WebNative DevTools";
+#endif
+		OutClient = NativeClient;
+		Settings.background_color = CefColorSetARGB(255, 32, 33, 36);
+		if (bUseDefaultWindow)
+		{
+			*bUseDefaultWindow = false;
+		}
+	}
+
+	void Close(bool bRequestWindowDestroy = true)
+	{
+		if (!IsInGameThread())
+		{
+			const TSharedRef<FWebNativeDevToolsWindow> Self = AsShared();
+			AsyncTask(ENamedThreads::GameThread, [Self, bRequestWindowDestroy]()
+			{
+				Self->Close(bRequestWindowDestroy);
+			});
+			return;
+		}
+
+		if (bClosing)
+		{
+			return;
+		}
+		bClosing = true;
+
+		if (SourceBrowser)
+		{
+			SourceBrowser->GetHost()->CloseDevTools();
+			SourceBrowser = nullptr;
+		}
+
+		if (NativeClient)
+		{
+			NativeClient->CloseBrowser();
+		}
+
+		if (NativeHost.IsValid())
+		{
+			NativeHost->SetNativeWindow(CefWindowHandle());
+			NativeHost.Reset();
+		}
+
+		TSharedPtr<SWindow> ExistingWindow = Window.Pin();
+		if (ExistingWindow.IsValid() && bRequestWindowDestroy)
+		{
+			ExistingWindow->SetOnWindowClosed(FOnWindowClosed());
+			ExistingWindow->RequestDestroyWindow();
+		}
+		Window.Reset();
+		NativeClient = nullptr;
+		ParentWindowHandle = CefWindowHandle();
+		bClosing = false;
+	}
+
+	bool IsOpen() const
+	{
+		return Window.IsValid();
+	}
+
+	bool HasClient() const
+	{
+		return NativeClient != nullptr;
+	}
+
+	TWeakPtr<SWindow> Window;
+	TSharedPtr<SWebNativeDevToolsHost> NativeHost;
+	CefRefPtr<FWebNativeWindowedDevToolsClient> NativeClient;
+	CefRefPtr<CefBrowser> SourceBrowser;
+	CefWindowHandle ParentWindowHandle = CefWindowHandle();
+	bool bClosing = false;
+};
+
+bool ReadUInt32FromBytes(const uint8*& Cursor, const uint8* End, uint32& OutValue)
+{
+	if (!Cursor || Cursor + sizeof(uint32) > End)
+	{
+		return false;
+	}
+
+	FMemory::Memcpy(&OutValue, Cursor, sizeof(uint32));
+	Cursor += sizeof(uint32);
+	return true;
+}
+
+void WriteUInt32ToBytes(uint8*& Cursor, uint32 Value)
+{
+	FMemory::Memcpy(Cursor, &Value, sizeof(uint32));
+	Cursor += sizeof(uint32);
+}
+
+FString Utf8BytesToString(const uint8* Data, uint32 NumBytes)
+{
+	if (!Data || NumBytes == 0)
+	{
+		return FString();
+	}
+
+	const std::string Bytes(reinterpret_cast<const char*>(Data), NumBytes);
+	return FString(UTF8_TO_TCHAR(Bytes.c_str()));
+}
+
+int32 GetMouseModifiers(const FPointerEvent& MouseEvent)
+{
+	int32 Modifiers = EVENTFLAG_NONE;
+	if (MouseEvent.IsShiftDown())
+	{
+		Modifiers |= EVENTFLAG_SHIFT_DOWN;
+	}
+	if (MouseEvent.IsControlDown())
+	{
+		Modifiers |= EVENTFLAG_CONTROL_DOWN;
+	}
+	if (MouseEvent.IsAltDown())
+	{
+		Modifiers |= EVENTFLAG_ALT_DOWN;
+	}
+	if (MouseEvent.IsCommandDown())
+	{
+		Modifiers |= EVENTFLAG_COMMAND_DOWN;
+	}
+	if (MouseEvent.IsMouseButtonDown(EKeys::LeftMouseButton))
+	{
+		Modifiers |= EVENTFLAG_LEFT_MOUSE_BUTTON;
+	}
+	if (MouseEvent.IsMouseButtonDown(EKeys::MiddleMouseButton))
+	{
+		Modifiers |= EVENTFLAG_MIDDLE_MOUSE_BUTTON;
+	}
+	if (MouseEvent.IsMouseButtonDown(EKeys::RightMouseButton))
+	{
+		Modifiers |= EVENTFLAG_RIGHT_MOUSE_BUTTON;
+	}
+	return Modifiers;
+}
+
+uint8 GetMouseButtonCaptureMask(const FKey& Button)
+{
+	if (Button == EKeys::LeftMouseButton)
+	{
+		return 1 << 0;
+	}
+	if (Button == EKeys::RightMouseButton)
+	{
+		return 1 << 1;
+	}
+	if (Button == EKeys::MiddleMouseButton)
+	{
+		return 1 << 2;
+	}
+	return 0;
+}
+
+EMouseCursor::Type MapCefCursorTypeToSlateCursor(cef_cursor_type_t CefType)
+{
+	switch (CefType)
+	{
+	case CT_POINTER:  return EMouseCursor::Default;
+	case CT_CROSS:    return EMouseCursor::Crosshairs;
+	case CT_HAND:     return EMouseCursor::Hand;
+	case CT_IBEAM:    return EMouseCursor::TextEditBeam;
+	case CT_WAIT:     return EMouseCursor::Default; // No wait cursor in Slate
+	case CT_HELP:     return EMouseCursor::Default;
+	case CT_EASTRESIZE:       return EMouseCursor::ResizeLeftRight;
+	case CT_NORTHRESIZE:      return EMouseCursor::ResizeUpDown;
+	case CT_NORTHEASTRESIZE:  return EMouseCursor::ResizeSouthEast;
+	case CT_NORTHWESTRESIZE:  return EMouseCursor::ResizeSouthWest;
+	case CT_SOUTHRESIZE:      return EMouseCursor::ResizeUpDown;
+	case CT_SOUTHEASTRESIZE:  return EMouseCursor::ResizeSouthEast;
+	case CT_SOUTHWESTRESIZE:  return EMouseCursor::ResizeSouthWest;
+	case CT_WESTRESIZE:       return EMouseCursor::ResizeLeftRight;
+	case CT_NORTHSOUTHRESIZE: return EMouseCursor::ResizeUpDown;
+	case CT_EASTWESTRESIZE:   return EMouseCursor::ResizeLeftRight;
+	case CT_NORTHEASTSOUTHWESTRESIZE: return EMouseCursor::ResizeSouthWest;
+	case CT_NORTHWESTSOUTHEASTRESIZE: return EMouseCursor::ResizeSouthEast;
+	case CT_COLUMNRESIZE: return EMouseCursor::ResizeLeftRight;
+	case CT_ROWRESIZE:    return EMouseCursor::ResizeUpDown;
+	case CT_MOVE:         return EMouseCursor::CardinalCross;
+	case CT_VERTICALTEXT: return EMouseCursor::TextEditBeam;
+	case CT_CONTEXTMENU:  return EMouseCursor::Default;
+	case CT_PROGRESS:     return EMouseCursor::Default;
+	case CT_NODROP:       return EMouseCursor::SlashedCircle;
+	case CT_NOTALLOWED:   return EMouseCursor::SlashedCircle;
+	case CT_ZOOMIN:       return EMouseCursor::Default;
+	case CT_ZOOMOUT:      return EMouseCursor::Default;
+	case CT_GRAB:         return EMouseCursor::GrabHand;
+	case CT_GRABBING:     return EMouseCursor::GrabHandClosed;
+	case CT_DND_NONE:     return EMouseCursor::SlashedCircle;
+	case CT_DND_MOVE:     return EMouseCursor::GrabHandClosed;
+	case CT_DND_COPY:     return EMouseCursor::GrabHandClosed;
+	case CT_DND_LINK:     return EMouseCursor::GrabHandClosed;
+	case CT_NONE:         return EMouseCursor::None;
+	case CT_CUSTOM:       return EMouseCursor::Default;
+	default:              return EMouseCursor::Default;
+	}
+}
+
+int32 GetKeyboardModifiers(const FInputEvent& InputEvent, FKey EventKey)
+{
+	int32 Modifiers = EVENTFLAG_NONE;
+	if (InputEvent.IsShiftDown())
+	{
+		Modifiers |= EVENTFLAG_SHIFT_DOWN;
+	}
+	if (InputEvent.IsControlDown())
+	{
+		Modifiers |= EVENTFLAG_CONTROL_DOWN;
+	}
+	if (InputEvent.IsAltDown())
+	{
+		Modifiers |= EVENTFLAG_ALT_DOWN;
+	}
+	if (InputEvent.IsCommandDown())
+	{
+		Modifiers |= EVENTFLAG_COMMAND_DOWN;
+	}
+	if (InputEvent.AreCapsLocked())
+	{
+		Modifiers |= EVENTFLAG_CAPS_LOCK_ON;
+	}
+
+	if (EventKey.IsValid())
+	{
+		if (EventKey == EKeys::LeftShift || EventKey == EKeys::LeftControl
+			|| EventKey == EKeys::LeftAlt || EventKey == EKeys::LeftCommand)
+		{
+			Modifiers |= EVENTFLAG_IS_LEFT;
+		}
+		else if (EventKey == EKeys::RightShift || EventKey == EKeys::RightControl
+			|| EventKey == EKeys::RightAlt || EventKey == EKeys::RightCommand)
+		{
+			Modifiers |= EVENTFLAG_IS_RIGHT;
+		}
+
+		if (EventKey == EKeys::NumPadZero || EventKey == EKeys::NumPadOne
+			|| EventKey == EKeys::NumPadTwo || EventKey == EKeys::NumPadThree
+			|| EventKey == EKeys::NumPadFour || EventKey == EKeys::NumPadFive
+			|| EventKey == EKeys::NumPadSix || EventKey == EKeys::NumPadSeven
+			|| EventKey == EKeys::NumPadEight || EventKey == EKeys::NumPadNine
+			|| EventKey == EKeys::Decimal || EventKey == EKeys::Divide
+			|| EventKey == EKeys::Multiply || EventKey == EKeys::Subtract
+			|| EventKey == EKeys::Add)
+		{
+			Modifiers |= EVENTFLAG_IS_KEY_PAD;
+		}
+	}
+	return Modifiers;
+}
+
+void GetKeyAndCharacterCodes(const FKey& Key, uint32& OutKeyCode, uint32& OutCharacterCode)
+{
+	const uint32* KeyCodePtr = nullptr;
+	const uint32* CharacterCodePtr = nullptr;
+	FInputKeyManager::Get().GetCodesFromKey(Key, KeyCodePtr, CharacterCodePtr);
+
+	OutKeyCode = KeyCodePtr ? *KeyCodePtr : 0;
+	OutCharacterCode = CharacterCodePtr ? *CharacterCodePtr : 0;
+
+	if (!CharacterCodePtr)
+	{
+		if (Key == EKeys::Tab)
+		{
+			OutCharacterCode = static_cast<uint32>('\t');
+		}
+		else if (Key == EKeys::BackSpace)
+		{
+			OutCharacterCode = static_cast<uint32>('\b');
+		}
+		else if (Key == EKeys::Enter)
+		{
+			OutCharacterCode = static_cast<uint32>('\n');
+		}
+	}
+}
+
+#if PLATFORM_LINUX
+namespace
+{
+// CEF's windows_key_code is the DOM virtual-key code on every platform. It is
+// not the SDL/ASCII code that UE reports on Linux (for example, 'q' is 113,
+// which CEF interprets as VK_F2). Keep this table explicit so OSR and
+// Pixel Streaming input use the same browser-visible key values as desktop UE.
+struct FWebNativeLinuxKeyCodeMapping
+{
+	const FKey* Key;
+	uint32 WindowsKeyCode;
+	int32 XkbKeyCode;
+};
+
+const FWebNativeLinuxKeyCodeMapping* FindLinuxCefKeyCodeMapping(const FKey& Key)
+{
+	// windows_key_code values come from Chromium keyboard_codes_posix.h. The
+	// XKB codes are the X11 physical key codes CEF's NativeKeycodeToDomCode()
+	// consumes. They are deliberately not UE's SDL KeySym values.
+	static const FWebNativeLinuxKeyCodeMapping KeyMappings[] = {
+		{ &EKeys::BackSpace, 0x08, 22 }, { &EKeys::Tab, 0x09, 23 }, { &EKeys::Enter, 0x0D, 36 },
+		{ &EKeys::Pause, 0x13, 127 }, { &EKeys::CapsLock, 0x14, 66 }, { &EKeys::Escape, 0x1B, 9 },
+		{ &EKeys::SpaceBar, 0x20, 65 }, { &EKeys::PageUp, 0x21, 112 }, { &EKeys::PageDown, 0x22, 117 },
+		{ &EKeys::End, 0x23, 115 }, { &EKeys::Home, 0x24, 110 }, { &EKeys::Left, 0x25, 113 },
+		{ &EKeys::Up, 0x26, 111 }, { &EKeys::Right, 0x27, 114 }, { &EKeys::Down, 0x28, 116 },
+		{ &EKeys::Insert, 0x2D, 118 }, { &EKeys::Delete, 0x2E, 119 },
+
+		{ &EKeys::Zero, 0x30, 19 }, { &EKeys::One, 0x31, 10 }, { &EKeys::Two, 0x32, 11 },
+		{ &EKeys::Three, 0x33, 12 }, { &EKeys::Four, 0x34, 13 }, { &EKeys::Five, 0x35, 14 },
+		{ &EKeys::Six, 0x36, 15 }, { &EKeys::Seven, 0x37, 16 }, { &EKeys::Eight, 0x38, 17 },
+		{ &EKeys::Nine, 0x39, 18 },
+
+		{ &EKeys::A, 0x41, 38 }, { &EKeys::B, 0x42, 56 }, { &EKeys::C, 0x43, 54 },
+		{ &EKeys::D, 0x44, 40 }, { &EKeys::E, 0x45, 26 }, { &EKeys::F, 0x46, 41 },
+		{ &EKeys::G, 0x47, 42 }, { &EKeys::H, 0x48, 43 }, { &EKeys::I, 0x49, 31 },
+		{ &EKeys::J, 0x4A, 44 }, { &EKeys::K, 0x4B, 45 }, { &EKeys::L, 0x4C, 46 },
+		{ &EKeys::M, 0x4D, 58 }, { &EKeys::N, 0x4E, 57 }, { &EKeys::O, 0x4F, 32 },
+		{ &EKeys::P, 0x50, 33 }, { &EKeys::Q, 0x51, 24 }, { &EKeys::R, 0x52, 27 },
+		{ &EKeys::S, 0x53, 39 }, { &EKeys::T, 0x54, 28 }, { &EKeys::U, 0x55, 30 },
+		{ &EKeys::V, 0x56, 55 }, { &EKeys::W, 0x57, 25 }, { &EKeys::X, 0x58, 53 },
+		{ &EKeys::Y, 0x59, 29 }, { &EKeys::Z, 0x5A, 52 },
+
+		{ &EKeys::LeftCommand, 0x5B, 133 }, { &EKeys::RightCommand, 0x5C, 134 },
+		{ &EKeys::NumPadZero, 0x60, 90 }, { &EKeys::NumPadOne, 0x61, 87 }, { &EKeys::NumPadTwo, 0x62, 88 },
+		{ &EKeys::NumPadThree, 0x63, 89 }, { &EKeys::NumPadFour, 0x64, 83 }, { &EKeys::NumPadFive, 0x65, 84 },
+		{ &EKeys::NumPadSix, 0x66, 85 }, { &EKeys::NumPadSeven, 0x67, 79 }, { &EKeys::NumPadEight, 0x68, 80 },
+		{ &EKeys::NumPadNine, 0x69, 81 }, { &EKeys::Multiply, 0x6A, 63 }, { &EKeys::Add, 0x6B, 86 },
+		{ &EKeys::Subtract, 0x6D, 82 }, { &EKeys::Decimal, 0x6E, 91 }, { &EKeys::Divide, 0x6F, 106 },
+
+		{ &EKeys::F1, 0x70, 67 }, { &EKeys::F2, 0x71, 68 }, { &EKeys::F3, 0x72, 69 },
+		{ &EKeys::F4, 0x73, 70 }, { &EKeys::F5, 0x74, 71 }, { &EKeys::F6, 0x75, 72 },
+		{ &EKeys::F7, 0x76, 73 }, { &EKeys::F8, 0x77, 74 }, { &EKeys::F9, 0x78, 75 },
+		{ &EKeys::F10, 0x79, 76 }, { &EKeys::F11, 0x7A, 95 }, { &EKeys::F12, 0x7B, 96 },
+		{ &EKeys::NumLock, 0x90, 77 }, { &EKeys::ScrollLock, 0x91, 78 },
+
+		// DOM keyCode deliberately uses the generic modifier value. The
+		// left/right state is conveyed separately by CEF modifier flags.
+		{ &EKeys::LeftShift, 0x10, 50 }, { &EKeys::RightShift, 0x10, 62 },
+		{ &EKeys::LeftControl, 0x11, 37 }, { &EKeys::RightControl, 0x11, 105 },
+		{ &EKeys::LeftAlt, 0x12, 64 }, { &EKeys::RightAlt, 0x12, 108 },
+
+		{ &EKeys::Semicolon, 0xBA, 47 }, { &EKeys::Equals, 0xBB, 21 }, { &EKeys::Comma, 0xBC, 59 },
+		{ &EKeys::Hyphen, 0xBD, 20 }, { &EKeys::Underscore, 0xBD, 20 }, { &EKeys::Period, 0xBE, 60 },
+		{ &EKeys::Slash, 0xBF, 61 }, { &EKeys::Tilde, 0xC0, 49 }, { &EKeys::LeftBracket, 0xDB, 34 },
+		{ &EKeys::Backslash, 0xDC, 51 }, { &EKeys::RightBracket, 0xDD, 35 },
+		{ &EKeys::Apostrophe, 0xDE, 48 }, { &EKeys::Quote, 0xDE, 48 },
+	};
+
+	for (const FWebNativeLinuxKeyCodeMapping& Mapping : KeyMappings)
+	{
+		if (Key == *Mapping.Key)
+		{
+			return &Mapping;
+		}
+	}
+
+	return nullptr;
+}
+}
+
+void PopulateLinuxCefKeyEvent(const FKeyEvent& KeyEvent, CefKeyEvent& OutEvent, bool bKeyUp)
+{
+	OutEvent.type = bKeyUp ? KEYEVENT_KEYUP : KEYEVENT_RAWKEYDOWN;
+	if (const FWebNativeLinuxKeyCodeMapping* Mapping = FindLinuxCefKeyCodeMapping(KeyEvent.GetKey()))
+	{
+		OutEvent.windows_key_code = static_cast<int>(Mapping->WindowsKeyCode);
+		OutEvent.native_key_code = Mapping->XkbKeyCode;
+	}
+	// Keep both fields at zero for unmapped keys. Passing UE's SDL KeySym here
+	// is invalid for CEF/X11 and can be misread as a different physical key.
+	OutEvent.unmodified_character = static_cast<char16_t>(KeyEvent.GetCharacter());
+	OutEvent.modifiers = GetKeyboardModifiers(KeyEvent, KeyEvent.GetKey());
+	// CEF documents is_system_key as always false on non-Windows platforms.
+	OutEvent.is_system_key = 0;
+}
+
+void PopulateLinuxCefCharEvent(uint32 CharacterCode, int32 Modifiers, CefKeyEvent& OutEvent)
+{
+	OutEvent.type = KEYEVENT_CHAR;
+	OutEvent.windows_key_code = static_cast<int>(CharacterCode);
+	OutEvent.character = static_cast<char16_t>(CharacterCode);
+	OutEvent.modifiers = Modifiers;
+	// native_key_code stays 0. A Unicode character (for example '.') is not an
+	// X11/SDL scancode; passing it as one makes Chromium misclassify symbols.
+}
+#endif
+
+class FWebNativeBrowserTextInputMethodContext final : public ITextInputMethodContext
+{
+public:
+	FWebNativeBrowserTextInputMethodContext(
+		const TSharedRef<SWidget>& InOwnerWidget,
+		TFunction<void(const FString&)> InSetComposition,
+		TFunction<void(const FString&)> InCommitText,
+		TFunction<void()> InCancelComposition)
+		: OwnerWidget(InOwnerWidget)
+		, SetComposition(MoveTemp(InSetComposition))
+		, CommitText(MoveTemp(InCommitText))
+		, CancelComposition(MoveTemp(InCancelComposition))
+	{
+	}
+
+	void SetOwnerWidget(const TSharedRef<SWidget>& InOwnerWidget)
+	{
+		OwnerWidget = InOwnerWidget;
+		CachedSlateWindow.Reset();
+	}
+
+	void AbortComposition()
+	{
+		bIsComposing = false;
+		CancelComposition();
+		ResetComposition();
+	}
+
+	bool HasCachedGeometry() const
+    {
+        return bHasCachedGeometry && CachedGeometry.GetLocalSize().Size() > 0.0f;
+    }
+
+    bool UpdateCachedGeometry(const FGeometry& InGeometry)
+    {
+        const bool bChanged = !bHasCachedGeometry || CachedGeometry != InGeometry;
+        CachedGeometry = InGeometry;
+        bHasCachedGeometry = true;
+        return bChanged;
+    }
+
+	bool UpdateCompositionBounds(const CefRange& InSelectedRange, const CefRenderHandler::RectList& InCharacterBounds)
+	{
+		SelectionRangeBeginIndex = InSelectedRange.from;
+		SelectionRangeLength = InSelectedRange.to >= InSelectedRange.from ? InSelectedRange.to - InSelectedRange.from : 0;
+
+		if (CompositionBounds != InCharacterBounds)
+		{
+			CompositionBounds = InCharacterBounds;
+			return true;
+		}
+
+		return false;
+	}
+
+	void SetFallbackBounds(const CefRect& InBounds)
+	{
+		FallbackBounds = InBounds;
+		bHasFallbackBounds = true;
+	}
+
+	bool UpdateTextSelection(const CefString& SelectedText, const CefRange& InSelectedRange)
+	{
+		SelectionRangeBeginIndex = InSelectedRange.from;
+		SelectionRangeLength = InSelectedRange.to >= InSelectedRange.from ? InSelectedRange.to - InSelectedRange.from : 0;
+		CompositionBeginIndex = SelectionRangeBeginIndex;
+		CompositionSequence.Empty();
+		return bIsComposing;
+	}
+
+	virtual bool IsComposing() override
+	{
+		return bIsComposing;
+	}
+
+	virtual bool IsReadOnly() override
+	{
+		return false;
+	}
+
+	virtual uint32 GetTextLength() override
+	{
+		return CompositionSequence.Len();
+	}
+
+	virtual void GetSelectionRange(uint32& OutBeginIndex, uint32& OutLength, ECaretPosition& OutCaretPosition) override
+	{
+		OutBeginIndex = SelectionRangeBeginIndex >= static_cast<uint32>(CompositionBeginIndex)
+			? SelectionRangeBeginIndex - CompositionBeginIndex
+			: 0;
+		OutLength = SelectionRangeLength;
+		OutCaretPosition = SelectionCaretPosition;
+	}
+
+	virtual void SetSelectionRange(const uint32 InBeginIndex, const uint32 InLength, const ECaretPosition InCaretPosition) override
+	{
+		SelectionRangeBeginIndex = InBeginIndex + CompositionBeginIndex;
+		SelectionRangeLength = InLength;
+		SelectionCaretPosition = InCaretPosition;
+	}
+
+	virtual void GetTextInRange(const uint32 InBeginIndex, const uint32 InLength, FString& OutString) override
+	{
+		OutString = CompositionSequence.Mid(InBeginIndex, InLength);
+	}
+
+	virtual void SetTextInRange(const uint32 InBeginIndex, const uint32 InLength, const FString& InString) override
+	{
+		const int32 BeginIndex = FMath::Clamp<int32>(InBeginIndex, 0, CompositionSequence.Len());
+		const int32 ReplaceLength = FMath::Clamp<int32>(InLength, 0, CompositionSequence.Len() - BeginIndex);
+
+		FString NewCompositionSequence = CompositionSequence.Left(BeginIndex);
+		NewCompositionSequence += InString;
+		NewCompositionSequence += CompositionSequence.Mid(BeginIndex + ReplaceLength);
+
+		CompositionSequence = MoveTemp(NewCompositionSequence);
+		CompositionString = InString;
+		SelectionRangeBeginIndex = CompositionBeginIndex + BeginIndex + InString.Len();
+		SelectionRangeLength = 0;
+		SelectionCaretPosition = ECaretPosition::Ending;
+
+		SetComposition(CompositionString);
+	}
+
+	virtual int32 GetCharacterIndexFromPoint(const FVector2D& InPoint) override
+	{
+		if (!bHasCachedGeometry)
+		{
+			return INDEX_NONE;
+		}
+
+		const FVector2D LocalPoint = CachedGeometry.AbsoluteToLocal(InPoint);
+		const CefPoint CefLocalPoint(FMath::RoundToInt(LocalPoint.X), FMath::RoundToInt(LocalPoint.Y));
+
+		for (uint32 CharacterIndex = 0; CharacterIndex < CompositionBounds.size(); ++CharacterIndex)
+		{
+			if (CompositionBounds[CharacterIndex].Contains(CefLocalPoint))
+			{
+				return static_cast<int32>(CharacterIndex);
+			}
+		}
+
+		return INDEX_NONE;
+	}
+
+	virtual bool GetTextBounds(const uint32 InBeginIndex, const uint32 InLength, FVector2D& OutPosition, FVector2D& OutSize) override
+	{
+		const uint32 BoundsCount = static_cast<uint32>(CompositionBounds.size());
+		UE_LOG(LogWebNative, Verbose, TEXT("GetTextBounds: InBegin=%d InLen=%d boundsCount=%d bComposing=%d fallback=%d"), InBeginIndex, InLength, BoundsCount, bIsComposing ? 1 : 0, bHasFallbackBounds ? 1 : 0);
+		if (!bHasCachedGeometry)
+		{
+			UE_LOG(LogWebNative, Warning, TEXT("GetTextBounds: returning false (no cached geometry)"));
+			return false;
+		}
+
+		FVector2D LocalMin(FLT_MAX, FLT_MAX);
+		FVector2D LocalMax(-FLT_MAX, -FLT_MAX);
+
+		if (BoundsCount > 0)
+		{
+			const uint32 BeginIndex = FMath::Min(InBeginIndex, BoundsCount - 1);
+			const uint32 EndIndex = FMath::Min(BeginIndex + FMath::Max<uint32>(InLength, 1), BoundsCount);
+
+			for (uint32 CharacterIndex = BeginIndex; CharacterIndex < EndIndex; ++CharacterIndex)
+			{
+				const CefRect& Bound = CompositionBounds[CharacterIndex];
+				LocalMin.X = FMath::Min(LocalMin.X, static_cast<float>(Bound.x));
+				LocalMin.Y = FMath::Min(LocalMin.Y, static_cast<float>(Bound.y));
+				LocalMax.X = FMath::Max(LocalMax.X, static_cast<float>(Bound.x + Bound.width));
+				LocalMax.Y = FMath::Max(LocalMax.Y, static_cast<float>(Bound.y + Bound.height));
+			}
+		}
+		else if (bHasFallbackBounds)
+		{
+			UE_LOG(LogWebNative, Verbose, TEXT("GetTextBounds: using fallback bounds (%d,%d %dx%d)"), FallbackBounds.x, FallbackBounds.y, FallbackBounds.width, FallbackBounds.height);
+			LocalMin.X = static_cast<float>(FallbackBounds.x);
+			LocalMin.Y = static_cast<float>(FallbackBounds.y);
+			LocalMax.X = static_cast<float>(FallbackBounds.x + FallbackBounds.width);
+			LocalMax.Y = static_cast<float>(FallbackBounds.y + FallbackBounds.height);
+		}
+		else
+		{
+			UE_LOG(LogWebNative, Warning, TEXT("GetTextBounds: returning false (no bounds and no fallback)"));
+			return false;
+		}
+
+		OutPosition = CachedGeometry.LocalToAbsolute(FVector2D::ZeroVector) + LocalMin;
+		OutSize = LocalMax - LocalMin;
+		return true;
+	}
+
+	virtual void GetScreenBounds(FVector2D& OutPosition, FVector2D& OutSize) override
+	{
+		if (!bHasCachedGeometry)
+		{
+			if (const TSharedPtr<SWidget> Widget = OwnerWidget.Pin())
+			{
+				CachedGeometry = Widget->GetTickSpaceGeometry();
+				bHasCachedGeometry = true;
+			}
+		}
+
+		OutPosition = CachedGeometry.GetAccumulatedRenderTransform().GetTranslation();
+		OutSize = TransformVector(CachedGeometry.GetAccumulatedRenderTransform(), CachedGeometry.GetLocalSize());
+	}
+
+	virtual TSharedPtr<FGenericWindow> GetWindow() override
+	{
+		if (CachedSlateWindow.IsValid())
+		{
+			return CachedSlateWindow.Pin()->GetNativeWindow();
+		}
+
+		if (!FSlateApplication::IsInitialized())
+		{
+			return nullptr;
+		}
+
+		const TSharedPtr<SWidget> Widget = OwnerWidget.Pin();
+		if (!Widget.IsValid())
+		{
+			return nullptr;
+		}
+
+		TSharedPtr<SWindow> SlateWindow = FSlateApplication::Get().FindWidgetWindow(Widget.ToSharedRef());
+		CachedSlateWindow = SlateWindow;
+		return SlateWindow.IsValid() ? SlateWindow->GetNativeWindow() : nullptr;
+	}
+
+	virtual void BeginComposition() override
+	{
+		bIsComposing = true;
+	}
+
+	virtual void UpdateCompositionRange(const int32 InBeginIndex, const uint32 InLength) override
+	{
+		CompositionBeginIndex = InBeginIndex;
+	}
+
+	virtual void EndComposition() override
+	{
+		if (!bIsComposing)
+		{
+			return;
+		}
+
+		bIsComposing = false;
+		if (!CompositionString.IsEmpty())
+		{
+			CommitText(CompositionString);
+		}
+		else
+		{
+			CancelComposition();
+		}
+		ResetComposition();
+	}
+
+private:
+	void ResetComposition()
+	{
+		CompositionString.Empty();
+		CompositionBounds.clear();
+	}
+
+	TWeakPtr<SWidget> OwnerWidget;
+	TWeakPtr<SWindow> CachedSlateWindow;
+	TFunction<void(const FString&)> SetComposition;
+	TFunction<void(const FString&)> CommitText;
+	TFunction<void()> CancelComposition;
+	FGeometry CachedGeometry;
+	bool bHasCachedGeometry = false;
+	bool bIsComposing = false;
+	int32 CompositionBeginIndex = 0;
+	uint32 SelectionRangeBeginIndex = 0;
+	uint32 SelectionRangeLength = 0;
+	ECaretPosition SelectionCaretPosition = ECaretPosition::Ending;
+	CefRenderHandler::RectList CompositionBounds;
+	CefRect FallbackBounds = {0, 0, 0, 0};
+	bool bHasFallbackBounds = false;
+	FString CompositionSequence;
+	FString CompositionString;
+};
+
+// ---------------------------------------------------------------------------
+// UMG overlay detection — determines whether another UMG widget (Button,
+// EditableText, etc.) is layered ON TOP of a webview at a given screen
+// position.  When true, IInputProcessor must let normal Slate hit-testing
+// run so the UMG widget receives the event first.
+//
+// Visibility rules follow Slate's EVisibility exactly:
+//   Visible              → widget + children can receive hits
+//   Collapsed / Hidden   → skip entirely (not in layout)
+//   HitTestInvisible     → skip entire subtree (no hit for widget or children)
+//   SelfHitTestInvisible → children can hit, widget itself cannot
+//
+// All UMG widget types (Button, EditableText, ComboBox, Slider, Image,
+// Border, etc.) are treated uniformly — no type-specific code.
+// ---------------------------------------------------------------------------
+
+/** Recursively walk the widget tree rooted at Widget looking for any
+ *  hit-testable widget that covers ScreenPosition.
+ *  Aligns with Slate's EVisibility hit-test rules exactly.
+ */
+static bool DoesWidgetTreeCoverPosition(TSharedRef<SWidget> Widget, const FVector2D& ScreenPosition)
+{
+	const EVisibility Visibility = Widget->GetVisibility();
+
+	// Collapsed / Hidden: not in layout.
+	// HitTestInvisible: widget and ALL children skip hit-testing.
+	if (Visibility == EVisibility::Collapsed ||
+		Visibility == EVisibility::Hidden ||
+		Visibility == EVisibility::HitTestInvisible)
+	{
+		return false;
+	}
+
+	const FGeometry Geometry = Widget->GetTickSpaceGeometry();
+	if (!Geometry.IsUnderLocation(ScreenPosition))
+	{
+		return false;
+	}
+
+	// Check children first — deeper/more-specific hit wins.
+	FChildren* Children = Widget->GetChildren();
+	if (Children)
+	{
+		for (int32 i = 0; i < Children->Num(); ++i)
+		{
+			if (DoesWidgetTreeCoverPosition(Children->GetChildAt(i), ScreenPosition))
+			{
+				return true;
+			}
+		}
+	}
+
+	// SelfHitTestInvisible: children can receive hits, but the widget
+	// itself acts as transparent — events pass through it.
+	if (Visibility == EVisibility::SelfHitTestInvisible)
+	{
+		return false;
+	}
+
+	// Visible (and only Visible reaches here): widget covers the point.
+	return true;
+}
+
+/**
+ * Check whether any UMG widget painted ON TOP of the webview (i.e. a
+ * sibling with higher Z-order in the same parent panel) covers
+ * ScreenPosition.
+ *
+ * Slate children are painted in array order (index 0 = bottom, highest
+ * index = top), so siblings after the webview are "on top".
+ */
+static bool HasOverlayWidgetAtPosition(TSharedRef<SWebNativeBrowser> WebView, const FVector2D& ScreenPosition)
+{
+	TSharedPtr<SWidget> Parent = WebView->GetParentWidget();
+	if (!Parent.IsValid())
+	{
+		return false;
+	}
+
+	FChildren* Siblings = Parent->GetChildren();
+	if (!Siblings || Siblings->Num() <= 1)
+	{
+		return false;
+	}
+
+	// Walk top-to-bottom in paint order (last child = topmost).
+	for (int32 i = Siblings->Num() - 1; i >= 0; --i)
+	{
+		TSharedRef<SWidget> Child = Siblings->GetChildAt(i);
+
+		if (&Child.Get() == &WebView.Get())
+		{
+			return false; // Reached the webview — nothing above it.
+		}
+
+		if (DoesWidgetTreeCoverPosition(Child, ScreenPosition))
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
+class FWebNativeBrowserInputPreProcessor final : public IInputProcessor
+{
+public:
+	virtual void Tick(const float DeltaTime, FSlateApplication& SlateApp, TSharedRef<ICursor> Cursor) override
+	{
+	}
+
+	// Helper: transfer keyboard focus to the game viewport so WASD and other
+	// keys route to the scene after a pass-through or outer-bounds click.
+	static void TryFocusGameViewport(FSlateApplication& SlateApp, const FPointerEvent& MouseEvent)
+	{
+		if (GEngine && GEngine->GameViewport)
+		{
+			if (TSharedPtr<SViewport> VP = GEngine->GameViewport->GetGameViewportWidget())
+			{
+				SlateApp.SetKeyboardFocus(VP, EFocusCause::SetDirectly);
+				SlateApp.SetUserFocus(MouseEvent.GetUserIndex(), VP, EFocusCause::SetDirectly);
+			}
+		}
+	}
+
+	virtual bool HandleKeyDownEvent(FSlateApplication& SlateApp, const FKeyEvent& InKeyEvent) override
+	{
+		TSharedPtr<SWebNativeBrowser> WebView = GActiveWebView.Pin();
+		return WebView.IsValid() && WebView->ForwardKeyDownFromInputPreProcessor(InKeyEvent);
+	}
+
+	virtual bool HandleKeyUpEvent(FSlateApplication& SlateApp, const FKeyEvent& InKeyEvent) override
+	{
+		TSharedPtr<SWebNativeBrowser> WebView = GActiveWebView.Pin();
+		return WebView.IsValid() && WebView->ForwardKeyUpFromInputPreProcessor(InKeyEvent);
+	}
+
+	virtual bool HandleMouseMoveEvent(FSlateApplication& SlateApp, const FPointerEvent& MouseEvent) override
+	{
+		return false;
+	}
+
+	virtual bool HandleMouseButtonDownEvent(FSlateApplication& SlateApp, const FPointerEvent& MouseEvent) override
+	{
+		TSharedPtr<SWebNativeBrowser> WebView = GActiveWebView.Pin();
+		if (WebView.IsValid())
+		{
+			const bool bInside = WebView->ContainsScreenPosition(MouseEvent.GetScreenSpacePosition());
+			if (bInside)
+			{
+				if (HasOverlayWidgetAtPosition(WebView.ToSharedRef(), MouseEvent.GetScreenSpacePosition()))
+				{
+					GActiveWebView.Reset();
+					SlateApp.ReleaseAllPointerCapture();
+					TryFocusGameViewport(SlateApp, MouseEvent);
+					return false;
+				}
+
+				if (WebView->ShouldMouseEventPassThrough(WebView->GetTickSpaceGeometry(), MouseEvent, true))
+				{
+					GActiveWebView.Reset();
+					SlateApp.ReleaseAllPointerCapture();
+					TryFocusGameViewport(SlateApp, MouseEvent);
+					return false;
+				}
+
+				if (WebView->ForwardMouseButtonDownFromInputPreProcessor(MouseEvent))
+				{
+					return true;
+				}
+
+				GActiveWebView.Reset();
+			}
+			else
+			{
+				GActiveWebView.Reset();
+				SlateApp.ReleaseAllPointerCapture();
+				TryFocusGameViewport(SlateApp, MouseEvent);
+			}
+		}
+		return false;
+	}
+
+	virtual bool HandleMouseButtonUpEvent(FSlateApplication& SlateApp, const FPointerEvent& MouseEvent) override
+	{
+		TSharedPtr<SWebNativeBrowser> WebView = GActiveWebView.Pin();
+		if (WebView.IsValid())
+		{
+			if (WebView->ContainsScreenPosition(MouseEvent.GetScreenSpacePosition()))
+			{
+				if (HasOverlayWidgetAtPosition(WebView.ToSharedRef(), MouseEvent.GetScreenSpacePosition()))
+				{
+					GActiveWebView.Reset();
+					SlateApp.ReleaseAllPointerCapture();
+					TryFocusGameViewport(SlateApp, MouseEvent);
+					return false;
+				}
+
+				if (WebView->ShouldMouseEventPassThrough(WebView->GetTickSpaceGeometry(), MouseEvent, false))
+				{
+					GActiveWebView.Reset();
+					SlateApp.ReleaseAllPointerCapture();
+					TryFocusGameViewport(SlateApp, MouseEvent);
+					return false;
+				}
+
+				if (WebView->ForwardMouseButtonUpFromInputPreProcessor(MouseEvent))
+				{
+					// ForwardMouseButtonUp discards the FReply returned by
+					// OnMouseButtonUp (which may contain ReleaseMouseCapture).
+					// We must release capture here so that subsequent
+					// ShouldMouseEventPassThrough calls are not blocked by
+					// HasMouseCapture() returning true.
+					SlateApp.ReleaseAllPointerCapture();
+					return true;
+				}
+			}
+			else
+			{
+				GActiveWebView.Reset();
+				SlateApp.ReleaseAllPointerCapture();
+				TryFocusGameViewport(SlateApp, MouseEvent);
+			}
+		}
+		return false;
+	}
+
+	virtual const TCHAR* GetDebugName() const override
+	{
+		return TEXT("WebNativeBrowserInput");
+	}
+};
+
+void EnsureInputPreProcessorRegistered()
+{
+	if (!GInputPreProcessor.IsValid() && FSlateApplication::IsInitialized())
+	{
+		GInputPreProcessor = MakeShared<FWebNativeBrowserInputPreProcessor>();
+		FSlateApplication::Get().RegisterInputPreProcessor(GInputPreProcessor);
+	}
+}
+}
+
+struct SWebNativeBrowser::FImpl final
+	: public CefClient
+	, public CefRenderHandler
+	, public CefLifeSpanHandler
+	, public CefLoadHandler
+	, public CefDisplayHandler
+	, public CefDragHandler
+	, public CefContextMenuHandler
+	, public CefPermissionHandler
+	, public CefDialogHandler
+	, public CefDownloadHandler
+	, public CefJSDialogHandler
+{
+	// Resolve DragOperationsMask ambiguity between CefRenderHandler and CefDragHandler
+	using CefRenderHandler::DragOperationsMask;
+	struct FQueuedMessage
+	{
+		FQueuedMessage(FString&& InFunctionName, FString&& InMessageBody)
+			: FunctionName(MoveTemp(InFunctionName))
+			, MessageBody(MoveTemp(InMessageBody))
+		{
+		}
+
+		FString FunctionName;
+		FString MessageBody;
+	};
+
+	FImpl(SWebNativeBrowser* InOwner, FString InInitialURL, FIntPoint InViewSize, int32 InFrameRate, bool bInUseAcceleratedPaint, bool bInAllowCpuRenderFallback, bool bInTransparentBackground, int32 InMessageDispatchBudgetPerFrame, bool bInShowPerformanceMonitor, bool bInShowDownloadNotification, FWebNativeBrowserNativeMessageDelegate InOnMessage, FWebNativeBrowserLoadStateDelegate InOnLoadStateChanged, FWebNativeBrowserUrlChangedDelegate InOnUrlChanged, FWebNativeBrowserBeforePopupDelegate InOnBeforePopup, FWebNativeBrowserLoadEndDelegate InOnLoadEnd)
+		: Owner(InOwner)
+		, InitialURL(MoveTemp(InInitialURL))
+		, ViewSize(InViewSize)
+		, FrameRate(FMath::Clamp(InFrameRate, 1, 120))
+		, bWantsAcceleratedPaint(bInUseAcceleratedPaint)
+		, bAllowCpuRenderFallback(bInAllowCpuRenderFallback)
+		, bTransparentBackground(bInTransparentBackground)
+		, MessageDispatchBudgetPerFrame(FMath::Max(1, InMessageDispatchBudgetPerFrame))
+		, bShowPerformanceMonitor(bInShowPerformanceMonitor)
+		, bShowDownloadNotification(bInShowDownloadNotification)
+		, OnMessage(MoveTemp(InOnMessage))
+		, OnLoadStateChanged(MoveTemp(InOnLoadStateChanged))
+		, OnUrlChanged(MoveTemp(InOnUrlChanged))
+		, OnBeforePopupDelegate(MoveTemp(InOnBeforePopup))
+		, OnLoadEndDelegate(MoveTemp(InOnLoadEnd))
+	{
+		FScopeLock Lock(&URLLock);
+		CurrentPageURL = InitialURL;
+	}
+
+	~FImpl()
+	{
+		CloseDevTools();
+		Close();
+		DestroyTextInputContext();
+	}
+
+	void DetachOwner()
+	{
+		Owner = nullptr;
+		OnMessage.Unbind();
+		DestroyTextInputContext();
+	}
+
+	void CreateBrowser()
+	{
+		FWebNativeBrowserModule& CefModule = FWebNativeBrowserModule::Get();
+		UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: CreateBrowser() called, URL='%s', bExisting=%d, bCefInitialized=%d, accelerated_paint=%d"),
+			*InitialURL,
+			Browser ? 1 : 0,
+			CefModule.EnsureCefInitialized() ? 1 : 0,
+			bAcceleratedPaintEnabled ? 1 : 0);
+		if (Browser || !CefModule.EnsureCefInitialized())
+		{
+			UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: CreateBrowser() early-out: Browser=%p, CefInitialized=%d"),
+				(CefBrowser*)Browser.get(),
+				CefModule.IsCefInitialized() ? 1 : 0);
+			return;
+		}
+
+		CefWindowInfo WindowInfo;
+#if PLATFORM_WINDOWS
+		WindowInfo.SetAsWindowless(GetDesktopWindow());
+#else
+		WindowInfo.SetAsWindowless(kNullWindowHandle);
+#endif
+
+		bAcceleratedPaintEnabled = false;
+		UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: CreateBrowser accelerated-paint check: bWantsAcceleratedPaint=%d, RHI_supported=%d, bAllowCpuFallback=%d"),
+			bWantsAcceleratedPaint ? 1 : 0,
+			FWebNativeBrowserRHIHelper::IsSupported() ? 1 : 0,
+			bAllowCpuRenderFallback ? 1 : 0);
+#if PLATFORM_WINDOWS
+		if (bWantsAcceleratedPaint && FWebNativeBrowserRHIHelper::IsSupported())
+		{
+			WindowInfo.shared_texture_enabled = 1;
+			bAcceleratedPaintEnabled = true;
+		}
+		else if (bWantsAcceleratedPaint && !bAllowCpuRenderFallback)
+		{
+			UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: GPU rendering was requested but the active RHI cannot use CEF shared textures. Creating a CPU-rendered browser anyway."));
+		}
+#elif PLATFORM_LINUX
+		if (bWantsAcceleratedPaint && FWebNativeBrowserRHIHelper::IsSupported())
+		{
+			bAcceleratedPaintEnabled = true;
+			WindowInfo.shared_texture_enabled = 1;
+			WindowInfo.external_begin_frame_enabled = 1;
+			UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: Linux accelerated paint ENABLED"));
+		}
+		else
+		{
+			UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: Linux accelerated paint DISABLED. Reasons: wants=%d, rhi=%d, fallback=%d"),
+				bWantsAcceleratedPaint ? 1 : 0,
+				FWebNativeBrowserRHIHelper::IsSupported() ? 1 : 0,
+				bAllowCpuRenderFallback ? 1 : 0);
+		}
+#endif
+
+		CefBrowserSettings BrowserSettings;
+		BrowserSettings.windowless_frame_rate = FrameRate;
+		BrowserSettings.background_color = bTransparentBackground
+			? CefColorSetARGB(0, 0, 0, 0)
+			: CefColorSetARGB(255, 255, 255, 255);
+
+		CefBrowserHost::CreateBrowser(
+			WindowInfo,
+			this,
+			std::string(TCHAR_TO_UTF8(*NormalizeURL(InitialURL))),
+			BrowserSettings,
+			nullptr,
+			nullptr);
+	}
+
+	void Close()
+	{
+		if (Browser)
+		{
+			Browser->GetHost()->CloseBrowser(true);
+			Browser = nullptr;
+		}
+	}
+
+	// Convert a local file path to a file:// URL if needed.
+	// If the input already has a "://" scheme (http://, file://, etc.) it is returned as-is.
+	static FString NormalizeURL(const FString& URL)
+	{
+		if (URL.IsEmpty() || URL.Contains(TEXT("://")))
+		{
+			return URL;
+		}
+		// Detect local file paths:
+		//   Linux:   /home/user/file.html
+		//   Windows: C:\path\to\file.html or \\server\share\file.html
+		if (URL.StartsWith(TEXT("/")) || URL.StartsWith(TEXT("\\")) ||
+			(URL.Len() >= 2 && FChar::IsAlpha(URL[0]) && URL[1] == ':'))
+		{
+			FString FilePath = URL;
+			FilePath.ReplaceInline(TEXT("\\"), TEXT("/"));
+			return FString::Printf(TEXT("file:///%s"), *FilePath);
+		}
+		// Detect host:port patterns (e.g. 127.0.0.1:8080, localhost:3000)
+		// CEF treats these as search queries without a scheme, so prepend http://
+		// Match: digits/dots/word-chars followed by colon and digits
+		int32 ColonPos = URL.Find(TEXT(":"), ESearchCase::CaseSensitive);
+		if (ColonPos > 0)
+		{
+			FString HostPart = URL.Left(ColonPos);
+			FString PortPart = URL.Mid(ColonPos + 1);
+			// Host must be alphanumeric, dots, or hyphens (IP or hostname)
+			// Port must be all digits
+			bool bValidHost = true;
+			for (int32 i = 0; i < HostPart.Len(); ++i)
+			{
+				TCHAR Ch = HostPart[i];
+				if (!FChar::IsAlnum(Ch) && Ch != '.' && Ch != '-')
+				{
+					bValidHost = false;
+					break;
+				}
+			}
+			bool bValidPort = !PortPart.IsEmpty();
+			for (int32 i = 0; i < PortPart.Len(); ++i)
+			{
+				if (!FChar::IsDigit(PortPart[i]))
+				{
+					bValidPort = false;
+					break;
+				}
+			}
+			if (bValidHost && bValidPort)
+			{
+				return FString::Printf(TEXT("http://%s"), *URL);
+			}
+		}
+		return URL;
+	}
+
+	void LoadURL(const FString& URL)
+	{
+		FString FinalURL = NormalizeURL(URL);
+		UE_LOG(LogWebNative, Log, TEXT("CEF LoadURL: %s"), *FinalURL);
+		SetCurrentPageURL(FinalURL);
+		if (Browser && Browser->GetMainFrame())
+		{
+			Browser->GetMainFrame()->LoadURL(std::string(TCHAR_TO_UTF8(*FinalURL)));
+		}
+		// If the browser hasn't been created yet (async), the URL is stored
+		// in InitialURL and will be applied in OnAfterCreated.
+	}
+
+	void SetCurrentPageURL(const FString& URL)
+	{
+		FScopeLock Lock(&URLLock);
+		InitialURL = URL;
+		CurrentPageURL = URL;
+	}
+
+	FString GetCurrentPageURLSnapshot() const
+	{
+		FScopeLock Lock(&URLLock);
+		return CurrentPageURL.IsEmpty() ? InitialURL : CurrentPageURL;
+	}
+
+	void Reload(bool bIgnoreCache)
+	{
+		if (!Browser)
+		{
+			return;
+		}
+
+		if (bIgnoreCache)
+		{
+			Browser->ReloadIgnoreCache();
+		}
+		else
+		{
+			Browser->Reload();
+		}
+	}
+
+	void GoBack()
+	{
+		if (Browser && Browser->CanGoBack())
+		{
+			Browser->GoBack();
+		}
+	}
+
+	void GoForward()
+	{
+		if (Browser && Browser->CanGoForward())
+		{
+			Browser->GoForward();
+		}
+	}
+
+	void ExecuteJavaScript(const FString& Script)
+	{
+		if (Browser && Browser->GetMainFrame())
+		{
+			Browser->GetMainFrame()->ExecuteJavaScript(
+				std::string(TCHAR_TO_UTF8(*Script)),
+				Browser->GetMainFrame()->GetURL(),
+				0);
+		}
+	}
+
+	void SendMessageToJavaScript(const FString& FunctionName, const FString& MessageBody)
+	{
+		FScopeLock Lock(&OutgoingMessageLock);
+		OutgoingMessages.Emplace(FunctionName, MessageBody);
+	}
+
+	void FlushMessagesToJS()
+	{
+		TArray<TPair<FString, FString>> Messages;
+		{
+			FScopeLock Lock(&OutgoingMessageLock);
+			if (OutgoingMessages.Num() == 0)
+			{
+				return;
+			}
+			Messages = MoveTemp(OutgoingMessages);
+			OutgoingMessages.Reset();
+		}
+
+		if (Messages.Num() == 1)
+		{
+			// 单条消息走简单 IPC，避免共享内存开销
+			// UE_LOG(LogWebNative, Log, TEXT("[UE→JS Flush] Single message: %s"), *Messages[0].Key);
+			if (Browser && Browser->GetMainFrame())
+			{
+				CefRefPtr<CefProcessMessage> Message = CefProcessMessage::Create(WNNativeMessageUEToJs);
+				CefRefPtr<CefListValue> Arguments = Message->GetArgumentList();
+				Arguments->SetString(0, std::string(TCHAR_TO_UTF8(*Messages[0].Key)));
+				Arguments->SetString(1, std::string(TCHAR_TO_UTF8(*Messages[0].Value)));
+				Browser->GetMainFrame()->SendProcessMessage(PID_RENDERER, Message);
+				// UE_LOG(LogWebNative, Log, TEXT("[UE→JS Flush] Single message sent OK"));
+			}
+			// else
+			// {
+			// 	UE_LOG(LogWebNative, Warning, TEXT("[UE→JS Flush] Browser or Frame is null!"));
+			// }
+		}
+		else
+		{
+			// 多条消息走共享内存批量路径
+			// UE_LOG(LogWebNative, Log, TEXT("[UE→JS Flush] Batch: %d messages"), Messages.Num());
+			SendMessageToJavaScriptBatch(Messages);
+		}
+	}
+
+	void SendMessageToJavaScriptBatch(const TArray<TPair<FString, FString>>& Messages)
+	{
+		if (!Browser || !Browser->GetMainFrame() || Messages.Num() == 0)
+		{
+			// UE_LOG(LogWebNative, Warning, TEXT("[UE→JS Batch] Abort: Browser=%s Frame=%s Count=%d"),
+			// 	Browser ? TEXT("OK") : TEXT("null"),
+			// 	(Browser && Browser->GetMainFrame()) ? TEXT("OK") : TEXT("null"),
+			// 	Messages.Num());
+			return;
+		}
+
+		const int32 Count = Messages.Num();
+
+		// 计算总字节数: Magic(4) + Version(4) + Count(4) + 每条[NameLen(4) + BodyLen(4) + Name + Body]
+		size_t TotalBytes = sizeof(uint32) * 3;
+		TArray<std::string> Utf8Names;
+		TArray<std::string> Utf8Bodies;
+		Utf8Names.Reserve(Count);
+		Utf8Bodies.Reserve(Count);
+
+		for (int32 i = 0; i < Count; ++i)
+		{
+			std::string NameUtf8(TCHAR_TO_UTF8(*Messages[i].Key));
+			std::string BodyUtf8(TCHAR_TO_UTF8(*Messages[i].Value));
+			TotalBytes += sizeof(uint32) * 2 + NameUtf8.size() + BodyUtf8.size();
+			if (TotalBytes > WNUEToJSMaxBatchBytes)
+			{
+				return;
+			}
+			Utf8Names.Add(MoveTemp(NameUtf8));
+			Utf8Bodies.Add(MoveTemp(BodyUtf8));
+		}
+
+		CefRefPtr<CefSharedProcessMessageBuilder> Builder =
+			CefSharedProcessMessageBuilder::Create(WNNativeMessageUEToJsBatch, TotalBytes);
+		if (!Builder || !Builder->IsValid() || Builder->Size() != TotalBytes || !Builder->Memory())
+		{
+			return;
+		}
+
+		uint8* DataPtr = static_cast<uint8*>(Builder->Memory());
+		WriteUInt32ToBytes(DataPtr, WNUEToJSBatchMagic);
+		WriteUInt32ToBytes(DataPtr, WNUEToJSBatchVersion);
+		WriteUInt32ToBytes(DataPtr, static_cast<uint32>(Count));
+
+		for (int32 i = 0; i < Count; ++i)
+		{
+			const std::string& Name = Utf8Names[i];
+			const std::string& Body = Utf8Bodies[i];
+			WriteUInt32ToBytes(DataPtr, static_cast<uint32>(Name.size()));
+			WriteUInt32ToBytes(DataPtr, static_cast<uint32>(Body.size()));
+			if (!Name.empty())
+			{
+				FMemory::Memcpy(DataPtr, Name.data(), Name.size());
+				DataPtr += Name.size();
+			}
+			if (!Body.empty())
+			{
+				FMemory::Memcpy(DataPtr, Body.data(), Body.size());
+				DataPtr += Body.size();
+			}
+		}
+
+		CefRefPtr<CefProcessMessage> OutMsg = Builder->Build();
+		if (OutMsg)
+		{
+			Browser->GetMainFrame()->SendProcessMessage(PID_RENDERER, OutMsg);
+			// UE_LOG(LogWebNative, Log, TEXT("[UE→JS Batch] Sent %d messages via shared memory OK"), Count);
+		}
+		// else
+		// {
+		// 	UE_LOG(LogWebNative, Warning, TEXT("[UE→JS Batch] Build() returned null for %d messages"), Count);
+		// }
+	}
+
+	void SendMessageToJavaScriptOnGameThread(FString FunctionName, FString MessageBody)
+	{
+		AddRef();
+		AsyncTask(ENamedThreads::GameThread, [this, FunctionName = MoveTemp(FunctionName), MessageBody = MoveTemp(MessageBody)]() mutable
+		{
+			SendMessageToJavaScript(FunctionName, MessageBody);
+			Release();
+		});
+	}
+
+	int32 GetBrowserIdentifier() const
+	{
+		return Browser ? Browser->GetIdentifier() : -1;
+	}
+
+	void OpenRemoteDevTools()
+	{
+		if (!Browser)
+		{
+			return;
+		}
+
+		const FString PreferredURL = GetCurrentPageURLSnapshot();
+		const FString TargetListURL = GetRemoteDebuggingBaseURL() + TEXT("/json/list");
+		TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Request = FHttpModule::Get().CreateRequest();
+		Request->SetURL(TargetListURL);
+		Request->SetVerb(TEXT("GET"));
+		Request->SetTimeout(2.0f);
+
+		AddRef();
+		Request->OnProcessRequestComplete().BindLambda(
+			[this, PreferredURL](FHttpRequestPtr RequestPtr, FHttpResponsePtr Response, bool bSucceeded)
+			{
+				FString LaunchURL = GetRemoteDebuggingBaseURL();
+				if (bSucceeded && Response.IsValid() && EHttpResponseCodes::IsOk(Response->GetResponseCode()))
+				{
+					FString DevToolsURL;
+					if (FindDevToolsFrontendURL(Response->GetContentAsString(), PreferredURL, DevToolsURL))
+					{
+						LaunchURL = DevToolsURL;
+					}
+				}
+
+				UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: opening DevTools for page=\"%s\" url=\"%s\""), *PreferredURL, *LaunchURL);
+				OpenDevToolsWindowOnGameThread(MoveTemp(LaunchURL));
+				Release();
+			});
+
+		if (!Request->ProcessRequest())
+		{
+			OpenDevToolsWindowOnGameThread(GetRemoteDebuggingBaseURL());
+			Release();
+		}
+	}
+
+	void OpenDevToolsWindowOnGameThread(FString DevToolsURL)
+	{
+		AddRef();
+		AsyncTask(ENamedThreads::GameThread, [this, DevToolsURL = MoveTemp(DevToolsURL)]() mutable
+		{
+			if (!Owner || !Browser)
+			{
+				Release();
+				return;
+			}
+
+			FPlatformProcess::LaunchURL(*DevToolsURL, nullptr, nullptr);
+			Release();
+		});
+	}
+
+	void ShowDevTools()
+	{
+		OpenRemoteDevTools();
+	}
+
+	void CloseDevTools()
+	{
+		if (DevToolsWindowState.IsValid())
+		{
+			TSharedPtr<FWebNativeDevToolsWindow> WindowState = DevToolsWindowState;
+			DevToolsWindowState.Reset();
+			WindowState->Close();
+		}
+	}
+
+	void ToggleDevTools()
+	{
+		ShowDevTools();
+	}
+
+	void SetOnMessage(FWebNativeBrowserNativeMessageDelegate InOnMessage)
+	{
+		OnMessage = MoveTemp(InOnMessage);
+	}
+
+	void SetMessageDispatchBudgetPerFrame(int32 InMessageDispatchBudgetPerFrame)
+	{
+		MessageDispatchBudgetPerFrame = FMath::Max(1, InMessageDispatchBudgetPerFrame);
+	}
+
+	int32 GetMessageDispatchBudgetPerFrame() const
+	{
+		return MessageDispatchBudgetPerFrame;
+	}
+
+	void SetOnLoadStateChanged(FWebNativeBrowserLoadStateDelegate InOnLoadStateChanged)
+	{
+		OnLoadStateChanged = MoveTemp(InOnLoadStateChanged);
+	}
+
+	void SetOnUrlChanged(FWebNativeBrowserUrlChangedDelegate InOnUrlChanged)
+	{
+		OnUrlChanged = MoveTemp(InOnUrlChanged);
+	}
+
+	void SetOnBeforePopup(FWebNativeBrowserBeforePopupDelegate InOnBeforePopup)
+	{
+		OnBeforePopupDelegate = MoveTemp(InOnBeforePopup);
+	}
+
+	void SetOnLoadEnd(FWebNativeBrowserLoadEndDelegate InOnLoadEnd)
+	{
+		OnLoadEndDelegate = MoveTemp(InOnLoadEnd);
+	}
+
+	bool HandleSharedBatchMessage(CefRefPtr<CefProcessMessage> Message)
+	{
+		if (!Message)
+		{
+			return true;
+		}
+
+		CefRefPtr<CefSharedMemoryRegion> Region = Message->GetSharedMemoryRegion();
+		if (!Region || !Region->IsValid() || !Region->Memory() || Region->Size() < sizeof(uint32) * 3)
+		{
+			return true;
+		}
+
+		const uint8* ReadPtr = static_cast<const uint8*>(Region->Memory());
+		const uint8* const End = ReadPtr + Region->Size();
+
+		uint32 Magic = 0;
+		uint32 Version = 0;
+		uint32 Count = 0;
+		if (!ReadUInt32FromBytes(ReadPtr, End, Magic)
+			|| !ReadUInt32FromBytes(ReadPtr, End, Version)
+			|| !ReadUInt32FromBytes(ReadPtr, End, Count)
+			|| Magic != WNSharedBatchMagic
+			|| Version != WNSharedBatchVersion)
+		{
+			return true;
+		}
+
+		for (uint32 Index = 0; Index < Count; ++Index)
+		{
+			uint32 NameLength = 0;
+			uint32 BodyLength = 0;
+			if (!ReadUInt32FromBytes(ReadPtr, End, NameLength)
+				|| !ReadUInt32FromBytes(ReadPtr, End, BodyLength)
+				|| ReadPtr + NameLength > End)
+			{
+				return true;
+			}
+
+			const uint8* const NameData = ReadPtr;
+			ReadPtr += NameLength;
+			if (ReadPtr + BodyLength > End)
+			{
+				return true;
+			}
+
+			const uint8* const BodyData = ReadPtr;
+			ReadPtr += BodyLength;
+
+			FString FunctionName = Utf8BytesToString(NameData, NameLength);
+			FString MessageBody = Utf8BytesToString(BodyData, BodyLength);
+
+			EnqueueMessage(MoveTemp(FunctionName), MoveTemp(MessageBody));
+		}
+
+		return true;
+	}
+
+	void EnqueueMessage(FString&& FunctionName, FString&& MessageBody)
+	{
+		FScopeLock Lock(&MessageQueueLock);
+		PendingMessages.Emplace(MoveTemp(FunctionName), MoveTemp(MessageBody));
+	}
+
+	void DrainQueuedMessages(int32 MaxMessages)
+	{
+		MaxMessages = FMath::Max(1, MaxMessages);
+		TArray<FQueuedMessage> MessagesToDispatch;
+		{
+			FScopeLock Lock(&MessageQueueLock);
+			const int32 AvailableMessages = PendingMessages.Num() - PendingMessageReadIndex;
+			const int32 DispatchCount = FMath::Min(MaxMessages, AvailableMessages);
+			if (DispatchCount <= 0)
+			{
+				return;
+			}
+
+			MessagesToDispatch.Reserve(DispatchCount);
+			for (int32 Index = 0; Index < DispatchCount; ++Index)
+			{
+				const int32 MessageIndex = PendingMessageReadIndex + Index;
+				MessagesToDispatch.Emplace(MoveTemp(PendingMessages[MessageIndex].FunctionName), MoveTemp(PendingMessages[MessageIndex].MessageBody));
+			}
+			PendingMessageReadIndex += DispatchCount;
+			if (PendingMessageReadIndex >= PendingMessages.Num())
+			{
+				PendingMessages.Reset();
+				PendingMessageReadIndex = 0;
+			}
+			else if (PendingMessageReadIndex > 4096 && PendingMessageReadIndex * 2 > PendingMessages.Num())
+			{
+				WN_REMOVE_AT_SHRINK(PendingMessages, 0, PendingMessageReadIndex, false);
+				PendingMessageReadIndex = 0;
+			}
+		}
+
+		const FWebNativeBrowserNativeMessageDelegate MessageDelegate = OnMessage;
+		for (const FQueuedMessage& QueuedMessage : MessagesToDispatch)
+		{
+			MessageDelegate.ExecuteIfBound(QueuedMessage.FunctionName, QueuedMessage.MessageBody);
+		}
+	}
+
+	void BindTextInputWidget(const TSharedRef<SWidget>& InWidget)
+	{
+		if (!TextInputMethodContext.IsValid())
+		{
+			TextInputMethodContext = MakeShared<FWebNativeBrowserTextInputMethodContext>(
+				InWidget,
+				[this](const FString& Text) { ImeSetComposition(Text); },
+				[this](const FString& Text) { ImeCommitText(Text); },
+				[this]() { ImeCancelComposition(); });
+		}
+		else
+		{
+			TextInputMethodContext->SetOwnerWidget(InWidget);
+		}
+
+		RegisterTextInputContext();
+	}
+
+	void UpdateTextInputGeometry(const FGeometry& AllottedGeometry)
+	{
+		if (TextInputMethodContext.IsValid() && TextInputMethodContext->UpdateCachedGeometry(AllottedGeometry))
+		{
+			if (TextInputMethodChangeNotifier.IsValid())
+			{
+				TextInputMethodChangeNotifier->NotifyLayoutChanged(ITextInputMethodChangeNotifier::ELayoutChangeType::Changed);
+			}
+			// If IME activation was deferred (OS default IME was already Chinese
+			// when focus arrived, but geometry wasn't ready yet), activate now.
+			if (bDeferredActivateIME && TextInputMethodContext->HasCachedGeometry())
+			{
+				bDeferredActivateIME = false;
+				ActivateTextInputContext();
+			}
+		}
+	}
+
+	void RegisterTextInputContext()
+	{
+		if (bTextInputContextRegistered || !TextInputMethodContext.IsValid() || !IsInGameThread() || !FSlateApplication::IsInitialized())
+		{
+			return;
+		}
+
+		TextInputMethodSystem = FSlateApplication::Get().GetTextInputMethodSystem();
+		if (!TextInputMethodSystem)
+		{
+			return;
+		}
+
+		TextInputMethodChangeNotifier = TextInputMethodSystem->RegisterContext(TextInputMethodContext.ToSharedRef());
+		bTextInputContextRegistered = true;
+		if (TextInputMethodChangeNotifier.IsValid())
+		{
+			TextInputMethodChangeNotifier->NotifyLayoutChanged(ITextInputMethodChangeNotifier::ELayoutChangeType::Created);
+		}
+	}
+
+	void ActivateTextInputContext()
+	{
+		RegisterTextInputContext();
+		if (!CanUseTextInputMethodSystem() || !TextInputMethodContext.IsValid())
+		{
+			return;
+		}
+
+		TSharedRef<FWebNativeBrowserTextInputMethodContext> ContextRef = TextInputMethodContext.ToSharedRef();
+		if (!TextInputMethodSystem->IsActiveContext(ContextRef))
+		{
+			TextInputMethodSystem->ActivateContext(ContextRef);
+		}
+	}
+
+	void DeactivateTextInputContext()
+	{
+		if (!CanUseTextInputMethodSystem() || !TextInputMethodContext.IsValid())
+		{
+			return;
+		}
+
+		TSharedRef<FWebNativeBrowserTextInputMethodContext> ContextRef = TextInputMethodContext.ToSharedRef();
+		if (TextInputMethodSystem->IsActiveContext(ContextRef))
+		{
+			if (ContextRef->IsComposing())
+			{
+				ContextRef->AbortComposition();
+				if (TextInputMethodChangeNotifier.IsValid())
+				{
+					TextInputMethodChangeNotifier->CancelComposition();
+				}
+			}
+			TextInputMethodSystem->DeactivateContext(ContextRef);
+		}
+	}
+
+	void DestroyTextInputContext()
+	{
+		if (!TextInputMethodContext.IsValid())
+		{
+			return;
+		}
+
+		if (bTextInputContextRegistered && CanUseTextInputMethodSystem())
+		{
+			DeactivateTextInputContext();
+			TextInputMethodSystem->UnregisterContext(TextInputMethodContext.ToSharedRef());
+		}
+
+		TextInputMethodChangeNotifier.Reset();
+		TextInputMethodContext.Reset();
+		TextInputMethodSystem = nullptr;
+		bTextInputContextRegistered = false;
+	}
+
+	bool CanUseTextInputMethodSystem() const
+	{
+		if (!TextInputMethodSystem || !IsInGameThread() || !FSlateApplication::IsInitialized())
+		{
+			return false;
+		}
+
+		return TextInputMethodSystem == FSlateApplication::Get().GetTextInputMethodSystem();
+	}
+
+	void ImeSetComposition(const FString& Text)
+	{
+		if (!Browser)
+		{
+			return;
+		}
+
+		CefString CefText(TCHAR_TO_WCHAR(*Text));
+		Browser->GetHost()->ImeSetComposition(
+			CefText,
+			{},
+			CefRange(UINT32_MAX, UINT32_MAX),
+			CefRange(0, Text.Len()));
+	}
+
+	void ImeCommitText(const FString& Text)
+	{
+		if (!Browser)
+		{
+			return;
+		}
+
+		// In CEF OSR mode, ImeCommitText does not reliably route committed text to
+		// cross-origin child frames (iframes). Composition preview (ImeSetComposition)
+		// works because it's a visual overlay, but the actual text insertion via
+		// ImeCommitText fails for iframe input fields.
+		//
+		// Workaround: cancel the composition (clears the visual underline), then send
+		// individual KEYEVENT_CHAR events for each character. KEYEVENT_CHAR uses the
+		// same keyboard event routing path as English input, which correctly delivers
+		// characters to the focused element in both main frame and iframes.
+		Browser->GetHost()->ImeCancelComposition();
+
+		for (int32 i = 0; i < Text.Len(); ++i)
+		{
+			uint32 CharCode = static_cast<uint32>(Text[i]);
+
+			CefKeyEvent Event = {};
+#if PLATFORM_LINUX
+			PopulateLinuxCefCharEvent(CharCode, EVENTFLAG_NONE, Event);
+#else
+			Event.type = KEYEVENT_CHAR;
+			Event.windows_key_code = static_cast<int>(CharCode);
+			Event.native_key_code = static_cast<int>(CharCode);
+			Event.character = static_cast<char16_t>(CharCode);
+			Event.unmodified_character = static_cast<char16_t>(CharCode);
+			Event.modifiers = 0;
+#endif
+
+			Browser->GetHost()->SendKeyEvent(Event);
+		}
+	}
+
+	void ImeCancelComposition()
+	{
+		if (Browser)
+		{
+			Browser->GetHost()->ImeCancelComposition();
+		}
+	}
+
+	void CancelImeCompositionOnMouseClick()
+	{
+		if (TextInputMethodContext.IsValid() && TextInputMethodContext->IsComposing())
+		{
+			TextInputMethodContext->AbortComposition();
+			if (TextInputMethodChangeNotifier.IsValid())
+			{
+				TextInputMethodChangeNotifier->NotifyLayoutChanged(ITextInputMethodChangeNotifier::ELayoutChangeType::Changed);
+			}
+		}
+	}
+
+	bool ConsumeFrame(TArray<uint8>& OutFrame, int32& OutWidth, int32& OutHeight, TArray<FIntRect>& OutDirtyRects)
+	{
+		FScopeLock Lock(&FrameLock);
+		if (!bHasPendingFrame)
+		{
+			return false;
+		}
+
+		OutFrame = MoveTemp(PendingFrame);
+		OutWidth = PendingWidth;
+		OutHeight = PendingHeight;
+		OutDirtyRects = MoveTemp(PendingDirtyRects);
+		bHasPendingFrame = false;
+		return true;
+	}
+
+	bool HasReceivedFrame() const
+	{
+		FScopeLock Lock(&FrameLock);
+		return bEverPainted;
+	}
+
+	void PumpExternalBeginFrame()
+	{
+		if (Browser)
+		{
+			Browser->GetHost()->SendExternalBeginFrame();
+			++ExternalBeginFrameCallCount;
+		}
+	}
+	int32 ExternalBeginFrameCallCount = 0;
+
+	// Shared performance counter for both CPU OnPaint and GPU
+	// OnAcceleratedPaint. PET_POPUP is not counted as a separate browser frame.
+	void RecordPerfMonitorFrame()
+	{
+		if (!bShowPerformanceMonitor)
+		{
+			return;
+		}
+
+		const double Now = FPlatformTime::Seconds();
+		FScopeLock Lock(&PerfMonitorLock);
+		++PerfMonitorFrameCount;
+		PerfMonitorFrameTimestamps.Add(Now);
+		while (PerfMonitorFrameTimestamps.Num() > 0 && Now - PerfMonitorFrameTimestamps[0] > 2.0)
+		{
+			PerfMonitorFrameTimestamps.RemoveAt(0);
+		}
+	}
+
+	void GetPerfMonitorStats(double& OutFps, int32& OutTotalFrames, int32& OutRecentFrames, double& OutDuration) const
+	{
+		OutFps = 0.0;
+		OutRecentFrames = 0;
+		OutDuration = 0.0;
+
+		FScopeLock Lock(&PerfMonitorLock);
+		OutTotalFrames = PerfMonitorFrameCount;
+		const int32 Num = PerfMonitorFrameTimestamps.Num();
+		if (Num < 2)
+		{
+			return;
+		}
+
+		const double Now = FPlatformTime::Seconds();
+		int32 FirstIdx = 0;
+		while (FirstIdx < Num && Now - PerfMonitorFrameTimestamps[FirstIdx] > 1.5)
+		{
+			++FirstIdx;
+		}
+		OutRecentFrames = Num - FirstIdx;
+		if (OutRecentFrames < 2)
+		{
+			return;
+		}
+		OutDuration = PerfMonitorFrameTimestamps.Last() - PerfMonitorFrameTimestamps[FirstIdx];
+		OutFps = OutDuration > 0.0
+			? static_cast<double>(OutRecentFrames - 1) / OutDuration
+			: 0.0;
+	}
+
+	double GetPerfMonitorFPS() const
+	{
+		double Fps = 0.0;
+		double Duration = 0.0;
+		int32 TotalFrames = 0;
+		int32 RecentFrames = 0;
+		GetPerfMonitorStats(Fps, TotalFrames, RecentFrames, Duration);
+		return Fps;
+	}
+
+	int32 GetPerfMonitorFrameCount() const
+	{
+		FScopeLock Lock(&PerfMonitorLock);
+		return PerfMonitorFrameCount;
+	}
+	FIntPoint GetViewSize() const { return ViewSize; }
+
+	void Resize(FIntPoint InViewSize)
+	{
+		InViewSize.X = FMath::Max(1, InViewSize.X);
+		InViewSize.Y = FMath::Max(1, InViewSize.Y);
+		if (ViewSize == InViewSize)
+		{
+			return;
+		}
+
+		ViewSize = InViewSize;
+		UE_LOG(LogWebNative, Verbose, TEXT("CEF Resize: %dx%d"), ViewSize.X, ViewSize.Y);
+		if (Browser)
+		{
+			Browser->GetHost()->WasResized();
+		}
+	}
+
+	static CefMouseEvent MakeCefMouseEvent(const FIntPoint& Position, int32 Modifiers)
+	{
+		CefMouseEvent Event = {};
+		Event.x = Position.X;
+		Event.y = Position.Y;
+		Event.modifiers = Modifiers;
+		return Event;
+	}
+
+	bool IsDragging() const
+	{
+		FScopeLock Lock(&DragStateLock);
+		return bDragSourceActive;
+	}
+
+	bool GetDragCursorType(EMouseCursor::Type& OutCursorType) const
+	{
+		FScopeLock Lock(&DragStateLock);
+		if (!bDragSourceActive)
+		{
+			return false;
+		}
+
+		OutCursorType = ActiveDragOperation == DRAG_OPERATION_NONE
+			? EMouseCursor::SlashedCircle
+			: EMouseCursor::GrabHandClosed;
+		return true;
+	}
+
+	EMouseCursor::Type GetCurrentCursorType() const
+	{
+		// Drag cursor takes priority over the page-defined cursor.
+		EMouseCursor::Type DragCursorType = EMouseCursor::Default;
+		if (GetDragCursorType(DragCursorType))
+		{
+			return DragCursorType;
+		}
+		return MapCefCursorTypeToSlateCursor(static_cast<cef_cursor_type_t>(CurrentCursorType.Load()));
+	}
+
+	bool ConsumeDragVisualState(
+		bool& bOutActive,
+		FIntPoint& OutPosition,
+		FIntPoint& OutHotspot,
+		FIntPoint& OutDisplaySize,
+		TArray<uint8>& OutNewPixels,
+		FIntPoint& OutNewPixelSize)
+	{
+		FScopeLock Lock(&DragStateLock);
+		bOutActive = bDragSourceActive;
+		OutPosition = ActiveDragPosition;
+		OutHotspot = ActiveDragImageHotspot;
+		OutDisplaySize = ActiveDragImageDisplaySize;
+		if (!bDragImageChanged)
+		{
+			return false;
+		}
+
+		OutNewPixels = MoveTemp(PendingDragImagePixels);
+		OutNewPixelSize = PendingDragImagePixelSize;
+		PendingDragImagePixelSize = FIntPoint::ZeroValue;
+		bDragImageChanged = false;
+		return true;
+	}
+
+	void PumpPendingDrop()
+	{
+		CefMouseEvent DropEvent = {};
+		DragOperation EndOperation = DRAG_OPERATION_NONE;
+		bool bShouldComplete = false;
+		{
+			FScopeLock Lock(&DragStateLock);
+			if (!bDropPending)
+			{
+				return;
+			}
+
+			const double ElapsedSeconds = FPlatformTime::Seconds() - PendingDropStartSeconds;
+			const bool bCursorWasUpdated = DragCursorUpdateSerial != PendingDropCursorUpdateSerial;
+			const bool bSettled = ElapsedSeconds >= FADragDropMinSettleSeconds;
+			const bool bTimedOut = ElapsedSeconds >= FADragDropCursorUpdateTimeoutSeconds;
+			if ((!bCursorWasUpdated || !bSettled) && !bTimedOut)
+			{
+				return;
+			}
+
+			DropEvent = PendingDropEvent;
+			EndOperation = PendingDropOperation;
+			bDropPending = false;
+			PendingDropOperation = DRAG_OPERATION_NONE;
+			bShouldComplete = true;
+		}
+
+		if (bShouldComplete && Browser)
+		{
+			Browser->GetHost()->DragTargetDrop(DropEvent);
+			Browser->GetHost()->DragSourceEndedAt(DropEvent.x, DropEvent.y, EndOperation);
+			Browser->GetHost()->DragSourceSystemDragEnded();
+		}
+	}
+
+	void SendDragMove(const FIntPoint& Position, int32 Modifiers, bool bLeaving)
+	{
+		if (!Browser)
+		{
+			return;
+		}
+
+		CefRefPtr<CefDragData> DragData;
+		DragOperationsMask AllowedOps = DRAG_OPERATION_NONE;
+		bool bShouldEnter = false;
+		bool bShouldLeave = false;
+		{
+			FScopeLock Lock(&DragStateLock);
+			if (!bDragSourceActive)
+			{
+				return;
+			}
+
+			if (bLeaving)
+			{
+				bShouldLeave = bDragTargetEntered;
+				bDragTargetEntered = false;
+			}
+			else
+			{
+				DragData = ActiveDragData;
+				AllowedOps = ActiveDragAllowedOps;
+				bShouldEnter = !bDragTargetEntered;
+				bDragTargetEntered = true;
+			}
+		}
+
+		if (bLeaving)
+		{
+			if (bShouldLeave)
+			{
+				Browser->GetHost()->DragTargetDragLeave();
+			}
+			return;
+		}
+
+		if (!DragData)
+		{
+			return;
+		}
+
+		CefMouseEvent Event = MakeCefMouseEvent(Position, Modifiers);
+		Event.modifiers |= EVENTFLAG_LEFT_MOUSE_BUTTON;
+		{
+			FScopeLock Lock(&DragStateLock);
+			ActiveDragPosition = Position;
+		}
+		if (bShouldEnter)
+		{
+			Browser->GetHost()->DragTargetDragEnter(DragData, Event, AllowedOps);
+		}
+		Browser->GetHost()->SendMouseMoveEvent(Event, false);
+		Browser->GetHost()->DragTargetDragOver(Event, AllowedOps);
+	}
+
+	bool FinishDragging(const FIntPoint& Position, int32 Modifiers, bool bDrop)
+	{
+		CefRefPtr<CefDragData> DragData;
+		DragOperationsMask AllowedOps = DRAG_OPERATION_NONE;
+		bool bWasTargetEntered = false;
+		{
+			FScopeLock Lock(&DragStateLock);
+			if (!bDragSourceActive)
+			{
+				return false;
+			}
+
+			DragData = ActiveDragData;
+			AllowedOps = ActiveDragAllowedOps;
+			bWasTargetEntered = bDragTargetEntered;
+			const DragOperation CurrentOperation = ActiveDragOperation;
+			ActiveDragData = nullptr;
+			ActiveDragAllowedOps = DRAG_OPERATION_NONE;
+			ActiveDragOperation = DRAG_OPERATION_NONE;
+			bDragSourceActive = false;
+			bDragTargetEntered = false;
+			bHasLastLeftMouseRelease = false;
+			if (bDrop && DragData)
+			{
+				PendingDropEvent = MakeCefMouseEvent(Position, Modifiers);
+				PendingDropOperation = CurrentOperation;
+				PendingDropCursorUpdateSerial = DragCursorUpdateSerial;
+				PendingDropStartSeconds = FPlatformTime::Seconds();
+				bDropPending = true;
+			}
+		}
+
+		if (!Browser)
+		{
+			FScopeLock Lock(&DragStateLock);
+			bDropPending = false;
+			PendingDropOperation = DRAG_OPERATION_NONE;
+			return true;
+		}
+
+		CefMouseEvent Event = MakeCefMouseEvent(Position, Modifiers);
+		if (bDrop && DragData)
+		{
+			// Keep the pressed-button state for the final dragover. Drop is delayed
+			// until UpdateDragCursor confirms that the renderer processed this point.
+			Event.modifiers |= EVENTFLAG_LEFT_MOUSE_BUTTON;
+			if (!bWasTargetEntered)
+			{
+				Browser->GetHost()->DragTargetDragEnter(DragData, Event, AllowedOps);
+			}
+			Browser->GetHost()->DragTargetDragOver(Event, AllowedOps);
+			return true;
+		}
+
+		if (bWasTargetEntered)
+		{
+			Browser->GetHost()->DragTargetDragLeave();
+		}
+
+		Browser->GetHost()->DragSourceEndedAt(Position.X, Position.Y, DRAG_OPERATION_NONE);
+		Browser->GetHost()->DragSourceSystemDragEnded();
+		return true;
+	}
+
+	void CancelDragging(bool bPreservePendingDrop = false)
+	{
+		bool bCancelledPendingDrop = false;
+		{
+			FScopeLock Lock(&DragStateLock);
+			bLeftMouseButtonDown = false;
+			bHasLastLeftMouseRelease = false;
+			if (!bPreservePendingDrop && bDropPending)
+			{
+				bDropPending = false;
+				PendingDropOperation = DRAG_OPERATION_NONE;
+				bCancelledPendingDrop = true;
+			}
+		}
+
+		const bool bCancelledActiveDrag = FinishDragging(FIntPoint(-1, -1), 0, false);
+		if (bCancelledPendingDrop && !bCancelledActiveDrag && Browser)
+		{
+			Browser->GetHost()->DragTargetDragLeave();
+			Browser->GetHost()->DragSourceEndedAt(-1, -1, DRAG_OPERATION_NONE);
+			Browser->GetHost()->DragSourceSystemDragEnded();
+		}
+	}
+
+	void SendMouseMove(const FIntPoint& Position, int32 Modifiers, bool bLeaving)
+	{
+		if (!Browser)
+		{
+			return;
+		}
+
+		// Log every 60th move to avoid log spam
+		static int32 MoveCount = 0;
+		if (++MoveCount % 60 == 1)
+		{
+			UE_LOG(LogWebNative, Verbose, TEXT("WebNativeBrowser: Impl::SendMouseMove #%d pos=(%d,%d) leaving=%d"),
+				MoveCount, Position.X, Position.Y, bLeaving ? 1 : 0);
+		}
+
+		{
+			FScopeLock Lock(&DragStateLock);
+			LastMousePosition = Position;
+		}
+
+		if (IsDragging())
+		{
+			SendDragMove(Position, Modifiers, bLeaving);
+			return;
+		}
+
+		const CefMouseEvent Event = MakeCefMouseEvent(Position, Modifiers);
+		Browser->GetHost()->SendMouseMoveEvent(Event, bLeaving);
+	}
+
+	void SendMouseClick(const FIntPoint& Position, const FKey& Button, int32 Modifiers, bool bMouseUp, int32 ClickCount)
+	{
+		if (!Browser)
+		{
+			UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: Impl::SendMouseClick SKIPPED (Browser==null) pos=(%d,%d) btn=%s"),
+				Position.X, Position.Y, *Button.ToString());
+			return;
+		}
+
+		UE_LOG(LogWebNative, Verbose, TEXT("WebNativeBrowser: Impl::SendMouseClick -> CEF pos=(%d,%d) btn=%s up=%d click=%d"),
+			Position.X, Position.Y, *Button.ToString(), bMouseUp ? 1 : 0, ClickCount);
+
+		CefBrowserHost::MouseButtonType ButtonType = MBT_LEFT;
+		if (Button == EKeys::RightMouseButton)
+		{
+			ButtonType = MBT_RIGHT;
+		}
+		else if (Button == EKeys::MiddleMouseButton)
+		{
+			ButtonType = MBT_MIDDLE;
+		}
+
+		if (Button == EKeys::LeftMouseButton)
+		{
+			FScopeLock Lock(&DragStateLock);
+			LastMousePosition = Position;
+			bLeftMouseButtonDown = !bMouseUp;
+			if (bMouseUp)
+			{
+				LastLeftMouseReleasePosition = Position;
+				LastLeftMouseReleaseModifiers = Modifiers;
+				bHasLastLeftMouseRelease = true;
+			}
+			else
+			{
+				bHasLastLeftMouseRelease = false;
+			}
+		}
+
+		const bool bIsCompletingDrag = bMouseUp && Button == EKeys::LeftMouseButton && IsDragging();
+		if (bIsCompletingDrag)
+		{
+			// Queue the final dragover before releasing the source button. Drop will
+			// follow after UpdateDragCursor acknowledges the exact release point.
+			FinishDragging(Position, Modifiers, true);
+		}
+
+		const CefMouseEvent Event = MakeCefMouseEvent(Position, Modifiers);
+		Browser->GetHost()->SendMouseClickEvent(Event, ButtonType, bMouseUp, FMath::Max(1, ClickCount));
+
+		// On mouse down (click into input field), cache the click position as
+		// fallback IME bounds.  In CEF OSR non-OOPIF mode, composition character
+		// bounds are never delivered for iframe input fields, so we use this
+		// cached position to place the IME candidate window approximately where
+		// the user clicked.
+		if (!bMouseUp && ButtonType == MBT_LEFT && TextInputMethodContext.IsValid())
+		{
+			TextInputMethodContext->SetFallbackBounds(CefRect(Position.X, Position.Y, 1, 1));
+		}
+
+		if (bMouseUp && Button == EKeys::LeftMouseButton && !bIsCompletingDrag)
+		{
+			FinishDragging(Position, Modifiers, true);
+		}
+	}
+
+	void SendMouseWheel(const FIntPoint& Position, int32 Modifiers, float WheelDelta)
+	{
+		if (!Browser)
+		{
+			return;
+		}
+
+		const CefMouseEvent Event = MakeCefMouseEvent(Position, Modifiers);
+		Browser->GetHost()->SendMouseWheelEvent(Event, 0, FMath::RoundToInt(WheelDelta * 120.0f));
+	}
+
+	void SendTouchEvent(const FIntPoint& Position, int32 Id, float Pressure, cef_touch_event_type_t Type, int32 Modifiers)
+	{
+		if (!Browser)
+		{
+			return;
+		}
+		CefTouchEvent Event = {};
+		Event.id = Id;
+		Event.x = static_cast<float>(Position.X);
+		Event.y = static_cast<float>(Position.Y);
+		Event.radius_x = 1.0f;
+		Event.radius_y = 1.0f;
+		Event.rotation_angle = 0.0f;
+		Event.pressure = FMath::Clamp(Pressure, 0.0f, 1.0f);
+		Event.type = Type;
+		Event.modifiers = static_cast<uint32>(Modifiers);
+		Event.pointer_type = CEF_POINTER_TYPE_TOUCH;
+		Browser->GetHost()->SendTouchEvent(Event);
+	}
+
+	void SendFocus(bool bFocused)
+	{
+		UE_LOG(LogWebNative, Verbose, TEXT("WebNativeBrowser: Impl::SendFocus focused=%d bHasBrowser=%d"),
+			bFocused ? 1 : 0, Browser ? 1 : 0);
+		if (Browser)
+		{
+			Browser->GetHost()->SetFocus(bFocused);
+		}
+
+		if (bFocused)
+		{
+			// When the OS default IME is Chinese (or any CJK), the IME system
+			// may query GetScreenBounds/GetTextBounds immediately after
+			// activation.  If CachedGeometry hasn't been populated by the first
+			// OnPaint yet, GetScreenBounds returns (0,0) and GetTextBounds
+			// returns false → the candidate window is stuck at the top-left
+			// corner and the entire composition pipeline breaks.
+			//
+			// Defer activation until UpdateTextInputGeometry has a valid
+			// (non-zero) geometry from the widget's first paint.
+			if (TextInputMethodContext.IsValid() && !TextInputMethodContext->HasCachedGeometry())
+			{
+				bDeferredActivateIME = true;
+				return;
+			}
+			ActivateTextInputContext();
+		}
+		else
+		{
+			bDeferredActivateIME = false;
+			DeactivateTextInputContext();
+		}
+	}
+
+	void SendKey(const FKeyEvent& KeyEvent, bool bKeyUp)
+	{
+		if (!Browser)
+		{
+			return;
+		}
+
+		CefKeyEvent Event = {};
+#if PLATFORM_LINUX
+		PopulateLinuxCefKeyEvent(KeyEvent, Event, bKeyUp);
+#else
+		uint32 MappedKeyCode = 0;
+		uint32 MappedCharacterCode = 0;
+		GetKeyAndCharacterCodes(KeyEvent.GetKey(), MappedKeyCode, MappedCharacterCode);
+
+		const uint32 KeyCode = KeyEvent.GetKeyCode() != 0 ? KeyEvent.GetKeyCode() : MappedKeyCode;
+		const uint32 CharacterCode = KeyEvent.GetCharacter() != 0 ? KeyEvent.GetCharacter() : MappedCharacterCode;
+
+		Event.type = bKeyUp ? KEYEVENT_KEYUP : KEYEVENT_RAWKEYDOWN;
+		Event.windows_key_code = static_cast<int>(KeyCode != 0 ? KeyCode : CharacterCode);
+		Event.native_key_code = static_cast<int>(KeyCode != 0 ? KeyCode : CharacterCode);
+		Event.modifiers = GetKeyboardModifiers(KeyEvent, KeyEvent.GetKey());
+		Event.is_system_key = KeyEvent.IsAltDown() ? 1 : 0;
+#endif
+		Browser->GetHost()->SendKeyEvent(Event);
+
+	}
+
+	void SendChar(const FCharacterEvent& CharacterEvent)
+	{
+		if (!Browser)
+		{
+			return;
+		}
+
+		SendCharacterCode(CharacterEvent.GetCharacter(), GetKeyboardModifiers(CharacterEvent));
+	}
+
+	void SendCharacterCode(uint32 CharacterCode, int32 Modifiers)
+	{
+		CefKeyEvent Event = {};
+#if PLATFORM_LINUX
+		PopulateLinuxCefCharEvent(CharacterCode, Modifiers, Event);
+#else
+		Event.type = KEYEVENT_CHAR;
+		Event.windows_key_code = static_cast<int>(CharacterCode);
+		Event.native_key_code = static_cast<int>(CharacterCode);
+		Event.character = static_cast<char16_t>(CharacterCode);
+		Event.unmodified_character = static_cast<char16_t>(CharacterCode);
+		Event.modifiers = Modifiers;
+#endif
+		Browser->GetHost()->SendKeyEvent(Event);
+	}
+
+	virtual CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
+	virtual CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+	virtual CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
+	virtual CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
+	virtual CefRefPtr<CefDragHandler> GetDragHandler() override { return this; }
+	virtual CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
+	virtual CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return this; }
+	virtual CefRefPtr<CefDialogHandler> GetDialogHandler() override { return this; }
+	virtual CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
+	virtual CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return this; }
+
+	// ====== File Dialog Handler (文件选择) ======
+	// 跨平台设计:
+	// - Linux: 必须实现 OnFileDialog 返回 true (multi_threaded_message_loop=true 时
+	//   CEF 的 GTK 对话框不可用,见 CefFileDialogManager::RunSelectFile 中的 Linux 检查)。
+	//   用【异步】模式: 在 GameThread 弹 UE Slate 对话框,拿到结果后直接调
+	//   Callback->Continue/Cancel (Callback 内部会自动切到 CEF UI 线程执行)。
+	//   不能用 FEvent 同步阻塞 CEF UI 线程,否则会:
+	//     1. 触发 "FlushRenderingCommands called recursively" 疯狂告警 + 卡死
+	//     2. 可能导致 Callback 在错误的上下文执行,触发 CEF 138 的
+	//        "Terminating renderer for bad IPC message, reason 2"
+	//        (RFH_CAN_ACCESS_FILES_OF_PAGE_STATE 安全检查失败,renderer 被杀)
+	//     3. renderer 被杀后,JS 注入的 alert/confirm/prompt HTML 对话框全部失效
+	// - Windows: 返回 false,让 CEF 自己弹原生对话框(GetOpenFileNameW)。
+	//   Windows 上 host_window_handle=GetDesktopWindow(),CEF 原生对话框可用。
+	virtual bool OnFileDialog(CefRefPtr<CefBrowser> InBrowser,
+		CefDialogHandler::FileDialogMode Mode, const CefString& Title,
+		const CefString& DefaultFilePath,
+		const std::vector<CefString>& AcceptFilters,
+		const std::vector<CefString>& AcceptExtensions,
+		const std::vector<CefString>& AcceptDescriptions,
+		CefRefPtr<CefFileDialogCallback> Callback) override
+	{
+#if PLATFORM_LINUX && HAS_DESKTOP_PLATFORM
+		// Linux: 异步弹对话框(CEF 的 GTK 对话框在 multi_threaded_message_loop 下不可用)。
+		// 不要从 GameThread 直接调用 Continue/Cancel：CEF 138 会在内部以裸指针
+		// 跨线程投递，callback 可能在任务执行前被释放。完成结果必须由持有
+		// CefRefPtr 的任务投递回 CEF UI 线程。
+		//
+		// 用 FTSTicker 延迟到下一帧再弹对话框,而不是用 AsyncTask。
+		// AsyncTask 可能在 FlushRenderingCommands 内部的 TaskGraph 泵中执行,
+		// 此时 GTK 模态对话框泵事件 → Slate 渲染 → 再次 FlushRenderingCommands → 递归警告。
+		// FTSTicker 只在 FEngineLoop::Tick() 正常帧循环中触发,不会嵌套。
+		std::vector<CefString> Filters = AcceptFilters;
+		const FString DefaultFilename =
+			FPaths::GetCleanFilename(UTF8_TO_TCHAR(DefaultFilePath.ToString().c_str()));
+
+		// 捕获 Callback (ref-counted, 可跨线程持有) 和 Mode/Filters.
+		FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda(
+			[Mode, Filters, Callback, DefaultFilename](float DeltaTime) -> bool
+		{
+			TArray<FString> OutFiles;
+			FString DefaultPath;
+			FString DefaultFile = DefaultFilename;
+			FString FilterStr;
+
+			for (size_t i = 0; i < Filters.size(); i++)
+			{
+				FString Filter = UTF8_TO_TCHAR(Filters[i].ToString().c_str());
+				if (!FilterStr.IsEmpty()) FilterStr += TEXT("|");
+				FilterStr += Filter;
+			}
+			if (FilterStr.IsEmpty()) FilterStr = TEXT("All Files|*.*");
+
+			// 获取 UE 主窗口句柄作为文件对话框父窗口,避免对话框被 UE 窗口遮挡
+			void* ParentWindowHandle = nullptr;
+			if (FSlateApplication::IsInitialized())
+			{
+				TSharedPtr<SWindow> ActiveWindow = FSlateApplication::Get().GetActiveTopLevelWindow();
+				if (ActiveWindow.IsValid() && ActiveWindow->GetNativeWindow().IsValid())
+				{
+					ParentWindowHandle = ActiveWindow->GetNativeWindow()->GetOSWindowHandle();
+				}
+			}
+
+			bool bSuccess = false;
+			switch (Mode)
+			{
+			case FILE_DIALOG_OPEN:
+			case FILE_DIALOG_OPEN_MULTIPLE:
+				bSuccess = FDesktopPlatformModule::Get()->OpenFileDialog(
+					ParentWindowHandle,
+					TEXT("Open File"), DefaultPath, DefaultFile, FilterStr, 0, OutFiles);
+				break;
+			case FILE_DIALOG_SAVE:
+				bSuccess = FDesktopPlatformModule::Get()->SaveFileDialog(
+					ParentWindowHandle,
+					TEXT("Save File"), DefaultPath, DefaultFile, FilterStr, 0, OutFiles);
+				break;
+			case FILE_DIALOG_OPEN_FOLDER:
+				{
+					FString OutFolder;
+					bSuccess = FDesktopPlatformModule::Get()->OpenDirectoryDialog(
+						ParentWindowHandle,
+						TEXT("Select Folder"), DefaultPath, OutFolder);
+					if (bSuccess) OutFiles.Add(OutFolder);
+				}
+				break;
+			}
+
+			// 由强引用任务在 CEF UI 线程调用 callback，走 Chromium 官方授权路径。
+			if (bSuccess && OutFiles.Num() > 0)
+			{
+				std::vector<CefString> Files;
+				Files.reserve(OutFiles.Num());
+				for (const FString& File : OutFiles)
+				{
+					// FDesktopPlatform's Linux Slate dialog may return a path relative
+					// to its current directory. Chromium's GrantReadFile only grants
+					// canonical absolute paths, so forwarding a relative path leaves the
+					// renderer unprivileged and triggers the PageState security check.
+					FString AbsoluteFile = FPaths::ConvertRelativePathToFull(File);
+					FPaths::NormalizeFilename(AbsoluteFile);
+					Files.push_back(CefString(*AbsoluteFile));
+				}
+				UE_LOG(LogWebNative, Log, TEXT("File dialog: selected %d file(s)"), Files.size());
+				CefPostTask(TID_UI, new FWebNativeFileDialogCompletionTask(
+					Callback, std::move(Files), true));
+			}
+			else
+			{
+				UE_LOG(LogWebNative, Log, TEXT("File dialog: canceled"));
+				CefPostTask(TID_UI, new FWebNativeFileDialogCompletionTask(
+					Callback, {}, false));
+			}
+
+			return false;  // 一次性 ticker,执行后自动注销
+		}), 0.0f);
+
+		// 立即返回 true,不阻塞 CEF UI 线程
+		return true;
+#else
+		// Windows: 返回 false 让 CEF 自己弹原生对话框
+		// 避免 OnFileDialog 返回 true 触发 CEF 138 bad_message 问题
+		return false;
+#endif
+	}
+
+	// ====== JS Dialog Handler (alert/confirm/prompt 弹窗) ======
+	// 用 UE5 Slate 实现跨平台统一的 JS 弹窗。CEF 默认实现依赖平台原生对话框,
+	// 在 Linux multi_threaded_message_loop 模式下可能不工作;用 Slate 保证一致性。
+	virtual bool OnJSDialog(CefRefPtr<CefBrowser> InBrowser,
+		const CefString& OriginUrl,
+		CefJSDialogHandler::JSDialogType DialogType,
+		const CefString& MessageText,
+		const CefString& DefaultPromptText,
+		CefRefPtr<CefJSDialogCallback> Callback,
+		bool& SuppressMessage) override
+	{
+		// alert/confirm/prompt 完全由 renderer 进程的 JS 注入(WNNativeBridgeScript)处理,
+		// 它会用 Object.defineProperty 覆盖 window.alert/confirm/prompt,显示 Google 风格
+		// 的 HTML 对话框。这样:
+		//  1. 跨平台风格一致(Windows/Linux 都是 HTML 对话框)
+		//  2. 不需要在 GameThread 弹 UE Slate 窗口,避免 FEvent 同步阻塞导致的
+		//     "FlushRenderingCommands called recursively" 崩溃(Linux 上断言失败)
+		//  3. 不阻塞 CEF UI 线程
+		// 这里返回 false 表示不处理。如果 JS 注入因某种原因没生效,SuppressMessage=true
+		// 会抑制 CEF 默认的丑陋对话框(静默忽略),避免风格不一致。
+		SuppressMessage = true;
+		return false;
+	}
+
+	virtual bool OnBeforeUnloadDialog(CefRefPtr<CefBrowser> InBrowser,
+		const CefString& MessageText,
+		bool IsReload,
+		CefRefPtr<CefJSDialogCallback> Callback) override
+	{
+		// beforeunload 也交给 JS 注入处理(window.onbeforeunload),这里不拦截。
+		// 返回 false 让 CEF 走默认行为,避免 UE Slate 窗口阻塞导致崩溃。
+		return false;
+	}
+
+	virtual void OnResetDialogState(CefRefPtr<CefBrowser> InBrowser) override {}
+	virtual void OnDialogClosed(CefRefPtr<CefBrowser> InBrowser) override {}
+
+	// ====== Download Handler (文件下载) ======
+	virtual bool CanDownload(CefRefPtr<CefBrowser> InBrowser, const CefString& Url, const CefString& RequestMethod) override
+	{
+		return true;
+	}
+
+	virtual bool OnBeforeDownload(CefRefPtr<CefBrowser> InBrowser, CefRefPtr<CefDownloadItem> DownloadItem,
+		const CefString& SuggestedName, CefRefPtr<CefBeforeDownloadCallback> Callback) override
+	{
+		const FString Filename = UTF8_TO_TCHAR(SuggestedName.ToString().c_str());
+		UE_LOG(LogWebNative, Log, TEXT("Download started: %s"), *Filename);
+
+		// 标记此下载已处理 OnBeforeDownload,允许 OnDownloadUpdated 显示进度条。
+		// 在此之前 OnDownloadUpdated 收到的事件(通常是 blob 下载的"假 100%")会被忽略。
+		if (DownloadItem && DownloadItem->IsValid())
+		{
+			DownloadIdsBeforeDownloadHandled.Add(DownloadItem->GetId());
+		}
+
+		// 关键设计: 用 CEF 内置的"Save As"对话框(show_dialog=true),而不是自己弹。
+		// 传空路径 + show_dialog=true, CEF 会调用 RunFileChooserForBrowser 弹保存对话框,
+		// 该对话框会触发我们的 OnFileDialog 处理器:
+		//   - Windows: OnFileDialog 返回 false, CEF 走原生 Win32 GetSaveFileNameW
+		//   - Linux: OnFileDialog 返回 true, 我们弹 UE Slate 对话框
+		// 用户选了路径: CEF 用该路径下载, OnDownloadUpdated 报告进度和完成
+		// 用户取消: ChooseDownloadPathCallback 收到空 paths, target_path 为空,
+		//   OnDownloadTargetDetermined 检测 target_path.empty() 调 Cancel(true),
+		//   OnDownloadUpdated 收到 IsCanceled()=true, 不会显示进度条
+		//
+		// 之前的错误方案及问题:
+		// 1. 返回 false: CEF 不取消, 用默认下载目录(C:\Users\...\Downloads)继续下载
+		// 2. Continue(空路径, false): CEF 用临时目录 + suggested_name 继续下载
+		// 3. 自己弹 ShowNativeSaveDialog: 用户取消时无法正确取消 CEF 下载
+		Callback->Continue(CefString(), true);
+		return true;
+	}
+
+	// 显示保存对话框（Windows 用 Win32 API，Linux 用 FDesktopPlatformModule）
+	static FString ShowNativeSaveDialog(const FString& DefaultFilename)
+	{
+		const FString DefaultDir = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("Downloads"));
+		IFileManager::Get().MakeDirectory(*DefaultDir, true);
+
+#if PLATFORM_WINDOWS
+		#ifdef _WIN32
+		#include <commdlg.h>
+		#endif
+
+		wchar_t FilePath[MAX_PATH] = { 0 };
+		// 必须用反斜杠，GetSaveFileNameW 不接受正斜杠
+		FString NormalizedDir = DefaultDir;
+		NormalizedDir.ReplaceInline(TEXT("/"), TEXT("\\"));
+		wcscpy_s(FilePath, MAX_PATH, *NormalizedDir);
+		if (!DefaultFilename.IsEmpty())
+		{
+			int32 DirLen = wcslen(FilePath);
+			if (DirLen > 0 && FilePath[DirLen - 1] != L'\\')
+			{
+				wcscat_s(FilePath, MAX_PATH, L"\\");
+			}
+			wcscat_s(FilePath, MAX_PATH, *DefaultFilename);
+		}
+
+		OPENFILENAMEW Ofn = { 0 };
+		Ofn.lStructSize = sizeof(OPENFILENAMEW);
+		Ofn.hwndOwner = nullptr;
+		Ofn.lpstrFile = FilePath;
+		Ofn.nMaxFile = MAX_PATH;
+		Ofn.lpstrFilter = L"All Files\0*.*\0";
+		Ofn.nFilterIndex = 1;
+		Ofn.lpstrTitle = L"Save Download";
+		Ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+		if (GetSaveFileNameW(&Ofn))
+		{
+			FString Result(FilePath);
+			Result.ReplaceInline(TEXT("/"), TEXT("\\"));
+			return Result;
+		}
+		return FString();
+#elif PLATFORM_LINUX && HAS_DESKTOP_PLATFORM
+		// Linux：用 FDesktopPlatformModule::SaveFileDialog（Slate 文件对话框）
+		// 必须在 GameThread 调用，但 OnBeforeDownload 在 CEF UI 线程
+		// 用同步事件阻塞 CEF UI 线程，等 GameThread 弹框完成
+		// 这样保证下载不会因异步延迟而中断（与 Windows GetSaveFileNameW 同样的同步语义）
+		FString OutPath;
+		FEvent* SyncEvent = FPlatformProcess::GetSynchEventFromPool(true);
+
+		AsyncTask(ENamedThreads::GameThread, [DefaultDir, DefaultFilename, &OutPath, SyncEvent]()
+		{
+			TArray<FString> OutFiles;
+			void* ParentWindowHandle = nullptr;
+			TSharedPtr<SWindow> ActiveWindow = FSlateApplication::Get().GetActiveTopLevelWindow();
+			if (ActiveWindow.IsValid() && ActiveWindow->GetNativeWindow().IsValid())
+			{
+				ParentWindowHandle = ActiveWindow->GetNativeWindow()->GetOSWindowHandle();
+			}
+
+			bool bSuccess = FDesktopPlatformModule::Get()->SaveFileDialog(
+				ParentWindowHandle,
+				TEXT("Save Download"),
+				DefaultDir,
+				DefaultFilename,
+				TEXT("All Files|*.*"),
+				0,
+				OutFiles);
+
+			if (bSuccess && OutFiles.Num() > 0)
+			{
+				OutPath = OutFiles[0];
+			}
+
+			SyncEvent->Trigger();
+		});
+
+		// 等待 GameThread 完成（最多等 5 分钟，避免永久卡死）
+		SyncEvent->Wait(300000);
+		FPlatformProcess::ReturnSynchEventToPool(SyncEvent);
+
+		return OutPath;
+#else
+		// 其他平台：固定路径
+		FString Result = DefaultDir / DefaultFilename;
+		return Result;
+#endif
+	}
+
+	virtual void OnDownloadUpdated(CefRefPtr<CefBrowser> InBrowser, CefRefPtr<CefDownloadItem> DownloadItem,
+		CefRefPtr<CefDownloadItemCallback> Callback) override
+	{
+		if (!DownloadItem || !DownloadItem->IsValid())
+		{
+			return;
+		}
+
+		const FString FullPath = UTF8_TO_TCHAR(DownloadItem->GetFullPath().ToString().c_str());
+		const FString Filename = FPaths::GetCleanFilename(FullPath);
+		const int64 Received = DownloadItem->GetReceivedBytes();
+		const int64 Total = DownloadItem->GetTotalBytes();
+		const int32 Percent = DownloadItem->GetPercentComplete();
+		const bool bComplete = DownloadItem->IsComplete();
+		const bool bCanceled = DownloadItem->IsCanceled();
+		const bool bInterrupted = DownloadItem->IsInterrupted();
+		const bool bInProgress = DownloadItem->IsInProgress();
+		const uint32 DownloadId = DownloadItem->GetId();
+
+		// 下载结束(完成/取消/中断)时清理跟踪集合,避免内存增长
+		if (bComplete || bCanceled || bInterrupted)
+		{
+			DownloadIdsBeforeDownloadHandled.Remove(DownloadId);
+		}
+
+		// 注入 JS：WebNative 事件始终广播；UI toast 仅在 bShowDownloadNotification=true 时显示
+		if (bComplete)
+		{
+			UE_LOG(LogWebNative, Log, TEXT("Download complete: %s"), *FullPath);
+			const FString SafePath = FullPath.Replace(TEXT("\\"), TEXT("/"));
+			const FString EventJS = FString::Printf(
+				TEXT("if(window.WebNative&&window.WebNative.emit){window.WebNative.emit('downloadComplete',JSON.stringify({filename:'%s',path:'%s',size:%lld}));}"),
+				*Filename, *SafePath, Received);
+			ExecuteJavaScript(EventJS);
+			if (bShowDownloadNotification)
+			{
+				const FString ToastJS = FString::Printf(TEXT(R"JS(
+(function(){
+var bar=document.getElementById('wn-dl-bar');
+if(bar&&bar.parentNode)bar.parentNode.removeChild(bar);
+var t=document.createElement('div');
+t.style.cssText='position:fixed;bottom:40px;left:50%%;transform:translateX(-50%%);min-width:260px;background:#ffffff;border:1px solid #e0e0e0;border-radius:8px;padding:12px 16px;color:#202124;font-size:13px;z-index:99999;box-shadow:0 2px 10px rgba(0,0,0,0.12);transition:opacity 0.3s;';
+t.innerHTML='<div style="font-weight:600;color:#1e8e3e;margin-bottom:4px;">Download Complete</div><div style="color:#5f6368;word-break:break-all;">%s</div>';
+document.body.appendChild(t);
+setTimeout(function(){t.style.opacity='0';},3000);
+setTimeout(function(){if(t.parentNode)t.parentNode.removeChild(t);},3500);
+})();
+)JS"),
+					*Filename);
+				ExecuteJavaScript(ToastJS);
+			}
+		}
+		else if (bInterrupted || bCanceled)
+		{
+			const int32 InterruptReason = static_cast<int32>(DownloadItem->GetInterruptReason());
+			UE_LOG(LogWebNative, Warning, TEXT("Download failed: %s (canceled=%d interrupted=%d reason=%d)"),
+				*FullPath, bCanceled ? 1 : 0, bInterrupted ? 1 : 0, InterruptReason);
+			const FString EventJS = FString::Printf(
+				TEXT("if(window.WebNative&&window.WebNative.emit){window.WebNative.emit('downloadFailed',JSON.stringify({filename:'%s',reason:%d,canceled:%s,interrupted:%s}));}"),
+				*Filename, InterruptReason, bCanceled ? TEXT("true") : TEXT("false"), bInterrupted ? TEXT("true") : TEXT("false"));
+			ExecuteJavaScript(EventJS);
+			// 无论是否显示内置 UI，都要移除进度条（避免卡住）
+			const FString ClearBarJS = TEXT("(function(){var bar=document.getElementById('wn-dl-bar');if(bar&&bar.parentNode)bar.parentNode.removeChild(bar);})();");
+			ExecuteJavaScript(ClearBarJS);
+			if (bShowDownloadNotification)
+			{
+				const FString ToastJS = FString::Printf(TEXT(R"JS(
+(function(){
+var t=document.createElement('div');
+t.style.cssText='position:fixed;bottom:40px;left:50%%;transform:translateX(-50%%);min-width:260px;background:#ffffff;border:1px solid #e0e0e0;border-radius:8px;padding:12px 16px;color:#202124;font-size:13px;z-index:99999;box-shadow:0 2px 10px rgba(0,0,0,0.12);transition:opacity 0.3s;';
+t.innerHTML='<div style="font-weight:600;color:#d93025;margin-bottom:4px;">Download Failed</div><div style="color:#5f6368;word-break:break-all;">%s</div>';
+document.body.appendChild(t);
+setTimeout(function(){t.style.opacity='0';},3000);
+setTimeout(function(){if(t.parentNode)t.parentNode.removeChild(t);},3500);
+})();
+)JS"),
+					*Filename);
+				ExecuteJavaScript(ToastJS);
+			}
+		}
+		else if (bInProgress && Total > 0)
+		{
+			// 关键修复: 只有 OnBeforeDownload 已被处理(用户已选保存路径或已取消)才显示进度条。
+			// CEF 行为: 下载开始时 OnDownloadUpdated 可能先于 OnBeforeDownload 被调用
+			// (尤其 blob 下载: 数据先从 renderer IPC 到 browser,瞬间报告 0% 甚至 100%,
+			//  然后才弹保存对话框)。如果此时就显示进度条,用户会看到
+			// "还没选路径就开始下载"的假象。
+			// 通过 DownloadIdsBeforeDownloadHandled 判断 OnBeforeDownload 是否已处理。
+			if (!DownloadIdsBeforeDownloadHandled.Contains(DownloadId))
+			{
+				UE_LOG(LogWebNative, Verbose, TEXT("Download pending (waiting for OnBeforeDownload): %s %d%% (%lld/%lld)"),
+					*Filename, Percent, Received, Total);
+				return;
+			}
+
+			// 额外检查: FullPath 为空说明保存路径还没确定(用户还在选),不显示进度条
+			if (FullPath.IsEmpty())
+			{
+				UE_LOG(LogWebNative, Verbose, TEXT("Download pending (waiting for save path): %s %d%% (%lld/%lld)"),
+					*Filename, Percent, Received, Total);
+				return;
+			}
+
+			// 节流：仅在每个整数百分点变化时注入 JS（避免日志爆炸）
+			static TMap<uint32, int32> LastPercentMap;
+			const int32* LastPercent = LastPercentMap.Find(DownloadId);
+			if (!LastPercent || *LastPercent != Percent)
+			{
+				LastPercentMap.Add(DownloadId, Percent);
+				UE_LOG(LogWebNative, Log, TEXT("Download progress: %s %d%% (%lld/%lld)"), *Filename, Percent, Received, Total);
+				const FString EventJS = FString::Printf(
+					TEXT("if(window.WebNative&&window.WebNative.emit){window.WebNative.emit('downloadProgress',JSON.stringify({filename:'%s',received:%lld,total:%lld,percent:%d}));}"),
+					*Filename, Received, Total, Percent);
+				ExecuteJavaScript(EventJS);
+				if (bShowDownloadNotification)
+				{
+					const FString BarJS = FString::Printf(TEXT(R"JS(
+(function(){
+var b=document.getElementById('wn-dl-bar');
+if(!b){
+b=document.createElement('div');
+b.id='wn-dl-bar';
+b.style.cssText='position:fixed;bottom:40px;left:50%%;transform:translateX(-50%%);min-width:260px;background:#ffffff;border:1px solid #e0e0e0;border-radius:8px;padding:12px 16px;color:#202124;font-size:13px;z-index:99999;box-shadow:0 2px 10px rgba(0,0,0,0.12);';
+b.innerHTML='<div style="margin-bottom:6px;color:#202124;">Downloading %s</div><div style="width:100%%;height:6px;background:#f1f3f4;border-radius:3px;overflow:hidden;"><div id="wn-dl-fill" style="height:100%%;background:linear-gradient(90deg,#1a73e8,#4285f4);border-radius:3px;transition:width 0.3s;width:%d%%;"></div></div>';
+document.body.appendChild(b);
+}else{
+var f=document.getElementById('wn-dl-fill');
+if(f)f.style.width='%d%%';
+}
+})();
+)JS"),
+						*Filename, Percent, Percent);
+					ExecuteJavaScript(BarJS);
+				}
+			}
+			// 下载完成或失败后清理映射
+			if (Percent >= 100)
+			{
+				LastPercentMap.Remove(DownloadId);
+			}
+		}
+	}
+
+	virtual void OnBeforeContextMenu(CefRefPtr<CefBrowser> InBrowser, CefRefPtr<CefFrame> Frame, CefRefPtr<CefContextMenuParams> Params, CefRefPtr<CefMenuModel> Model) override
+	{
+		if (Model)
+		{
+			Model->Clear();
+		}
+	}
+
+	virtual bool RunContextMenu(CefRefPtr<CefBrowser> InBrowser, CefRefPtr<CefFrame> Frame, CefRefPtr<CefContextMenuParams> Params, CefRefPtr<CefMenuModel> Model, CefRefPtr<CefRunContextMenuCallback> Callback) override
+	{
+		if (Callback)
+		{
+			Callback->Cancel();
+		}
+		return true;
+	}
+
+	virtual bool OnRequestMediaAccessPermission(
+		CefRefPtr<CefBrowser> InBrowser,
+		CefRefPtr<CefFrame> Frame,
+		const CefString& RequestingOrigin,
+		uint32_t RequestedPermissions,
+		CefRefPtr<CefMediaAccessCallback> Callback) override
+	{
+		const FWebNativeBrowserRuntimeOptions& Options = FWebNativeBrowserModule::Get().GetRuntimeOptions();
+		const EWebNativePermissionPolicy Policy = ParsePermissionPolicy(Options.MediaPermissionPolicy);
+		if (Policy == EWebNativePermissionPolicy::Default)
+		{
+			return false;
+		}
+
+		if (!Callback)
+		{
+			return true;
+		}
+
+		if (Policy == EWebNativePermissionPolicy::Deny)
+		{
+			Callback->Cancel();
+			return true;
+		}
+
+		const uint32 AllowedPermissions = GetAllowedMediaPermissions(Options);
+		if (AreRequestedPermissionsAllowed(RequestedPermissions, AllowedPermissions, false))
+		{
+			Callback->Continue(RequestedPermissions);
+		}
+		else
+		{
+			Callback->Cancel();
+		}
+		return true;
+	}
+
+	virtual bool OnShowPermissionPrompt(
+		CefRefPtr<CefBrowser> InBrowser,
+		uint64_t PromptId,
+		const CefString& RequestingOrigin,
+		uint32_t RequestedPermissions,
+		CefRefPtr<CefPermissionPromptCallback> Callback) override
+	{
+		const FWebNativeBrowserRuntimeOptions& Options = FWebNativeBrowserModule::Get().GetRuntimeOptions();
+		const EWebNativePermissionPolicy Policy = ParsePermissionPolicy(Options.PermissionPromptPolicy);
+		if (Policy == EWebNativePermissionPolicy::Default)
+		{
+			return false;
+		}
+
+		if (!Callback)
+		{
+			return true;
+		}
+
+		if (Policy == EWebNativePermissionPolicy::Deny)
+		{
+			Callback->Continue(CEF_PERMISSION_RESULT_DENY);
+			return true;
+		}
+
+		const uint32 AllowedPermissions = GetAllowedPromptPermissions(Options);
+		const bool bAllowed = AreRequestedPermissionsAllowed(
+			RequestedPermissions,
+			AllowedPermissions,
+			Options.bAllowOtherPermissionPrompts);
+		Callback->Continue(bAllowed ? CEF_PERMISSION_RESULT_ACCEPT : CEF_PERMISSION_RESULT_DENY);
+		return true;
+	}
+
+	virtual void OnDismissPermissionPrompt(
+		CefRefPtr<CefBrowser> InBrowser,
+		uint64_t PromptId,
+		cef_permission_request_result_t Result) override
+	{
+	}
+
+	void BroadcastLoadStateOnGameThread(bool bIsLoading, bool bCanGoBack, bool bCanGoForward)
+	{
+		AddRef();
+		AsyncTask(ENamedThreads::GameThread, [this, bIsLoading, bCanGoBack, bCanGoForward]()
+		{
+			OnLoadStateChanged.ExecuteIfBound(bIsLoading, bCanGoBack, bCanGoForward);
+			Release();
+		});
+	}
+
+	void BroadcastUrlChangedOnGameThread(FString URL)
+	{
+		AddRef();
+		AsyncTask(ENamedThreads::GameThread, [this, URL = MoveTemp(URL)]()
+		{
+			OnUrlChanged.ExecuteIfBound(URL);
+			Release();
+		});
+	}
+
+	void BroadcastBeforePopupOnGameThread(FString TargetURL, FString TargetFrameName)
+	{
+		AddRef();
+		AsyncTask(ENamedThreads::GameThread, [this, TargetURL = MoveTemp(TargetURL), TargetFrameName = MoveTemp(TargetFrameName)]()
+		{
+			OnBeforePopupDelegate.ExecuteIfBound(TargetURL, TargetFrameName);
+			Release();
+		});
+	}
+
+	void BroadcastLoadEndOnGameThread(FString URL, int32 HttpStatusCode)
+	{
+		AddRef();
+		AsyncTask(ENamedThreads::GameThread, [this, URL = MoveTemp(URL), HttpStatusCode]()
+		{
+			OnLoadEndDelegate.ExecuteIfBound(URL, HttpStatusCode);
+			Release();
+		});
+	}
+
+	virtual void OnAfterCreated(CefRefPtr<CefBrowser> InBrowser) override
+	{
+		Browser = InBrowser;
+		UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: OnAfterCreated browser=%p mainframe=%p url='%s'"),
+			InBrowser.get(),
+			(Browser && Browser->GetMainFrame()) ? Browser->GetMainFrame().get() : nullptr,
+			(Browser && Browser->GetMainFrame()) ? UTF8_TO_TCHAR(Browser->GetMainFrame()->GetURL().c_str()) : TEXT(""));
+		// If LoadURL was called before the browser was ready (async creation),
+		// the new URL is stored in InitialURL.  Navigate to it now so the
+		// browser doesn't stay on the original URL passed to CreateBrowser.
+		{
+			FScopeLock Lock(&URLLock);
+			if (!InitialURL.IsEmpty() && Browser && Browser->GetMainFrame())
+			{
+				const std::string CurrentBrowserUrl = Browser->GetMainFrame()->GetURL();
+				const std::string DesiredUrl(TCHAR_TO_UTF8(*InitialURL));
+				if (CurrentBrowserUrl != DesiredUrl)
+				{
+					UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: OnAfterCreated navigating to queued URL='%s' (current='%s')"),
+						*InitialURL,
+						UTF8_TO_TCHAR(CurrentBrowserUrl.c_str()));
+					Browser->GetMainFrame()->LoadURL(DesiredUrl);
+				}
+			}
+		}
+
+		// CRITICAL: CEF's windowless rendering requires WasHidden(false) to
+		// start producing frames. Without this call, CEF assumes the browser
+		// is hidden and stops producing OnAcceleratedPaint after the initial
+		// page load — only 1 frame is received and interaction stops working.
+		Browser->GetHost()->WasHidden(false);
+	}
+
+
+	virtual void OnBeforeClose(CefRefPtr<CefBrowser> InBrowser) override
+	{
+		if (Browser && Browser->IsSame(InBrowser))
+		{
+			Browser->GetHost()->WasHidden(true);
+			CancelDragging();
+			Browser = nullptr;
+		}
+	}
+
+	virtual bool OnBeforePopup(
+		CefRefPtr<CefBrowser> InBrowser,
+		CefRefPtr<CefFrame> Frame,
+		int PopupId,
+		const CefString& TargetUrl,
+		const CefString& TargetFrameName,
+		WindowOpenDisposition TargetDisposition,
+		bool bUserGesture,
+		const CefPopupFeatures& PopupFeatures,
+		CefWindowInfo& WindowInfo,
+		CefRefPtr<CefClient>& Client,
+		CefBrowserSettings& Settings,
+		CefRefPtr<CefDictionaryValue>& ExtraInfo,
+		bool* bNoJavascriptAccess) override
+	{
+		const std::string TargetUrlText = TargetUrl.ToString();
+		BroadcastBeforePopupOnGameThread(
+			FString(UTF8_TO_TCHAR(TargetUrlText.c_str())),
+			FString(UTF8_TO_TCHAR(TargetFrameName.ToString().c_str())));
+
+		if (!TargetUrlText.empty() && TargetUrlText.rfind("javascript:", 0) != 0)
+		{
+			if (InBrowser && InBrowser->GetMainFrame())
+			{
+				InBrowser->GetMainFrame()->LoadURL(TargetUrl);
+			}
+			else if (Frame)
+			{
+				Frame->LoadURL(TargetUrl);
+			}
+		}
+
+		return true;
+	}
+
+	virtual void OnBeforeDevToolsPopup(
+		CefRefPtr<CefBrowser> InBrowser,
+		CefWindowInfo& WindowInfo,
+		CefRefPtr<CefClient>& Client,
+		CefBrowserSettings& Settings,
+		CefRefPtr<CefDictionaryValue>& ExtraInfo,
+		bool* bUseDefaultWindow) override
+	{
+		if (DevToolsWindowState.IsValid() && DevToolsWindowState->HasClient())
+		{
+			DevToolsWindowState->ConfigurePopup(WindowInfo, Client, Settings, bUseDefaultWindow);
+		}
+	}
+
+	virtual void OnLoadingStateChange(CefRefPtr<CefBrowser> InBrowser, bool bIsLoading, bool bCanGoBack, bool bCanGoForward) override
+	{
+		if (bIsLoading)
+		{
+			UE_LOG(LogWebNative, Log, TEXT("CEF Loading started"));
+		}
+		else
+		{
+			UE_LOG(LogWebNative, Log, TEXT("CEF Loading finished (back=%d forward=%d)"), bCanGoBack, bCanGoForward);
+		}
+		BroadcastLoadStateOnGameThread(bIsLoading, bCanGoBack, bCanGoForward);
+	}
+
+	virtual void OnAddressChange(CefRefPtr<CefBrowser> InBrowser, CefRefPtr<CefFrame> Frame, const CefString& URL) override
+	{
+		if (Frame && Frame->IsMain())
+		{
+			const FString URLText(UTF8_TO_TCHAR(URL.ToString().c_str()));
+			UE_LOG(LogWebNative, Log, TEXT("CEF AddressChanged: %s"), *URLText);
+			SetCurrentPageURL(URLText);
+			BroadcastUrlChangedOnGameThread(URLText);
+		}
+	}
+
+	virtual void OnLoadEnd(CefRefPtr<CefBrowser> InBrowser, CefRefPtr<CefFrame> Frame, int HttpStatusCode) override
+	{
+		if (Frame && Frame->IsMain())
+		{
+			const FString FrameUrl(UTF8_TO_TCHAR(Frame->GetURL().ToString().c_str()));
+			UE_LOG(LogWebNative, Log, TEXT("CEF Page loaded: %s (HTTP %d)"), *FrameUrl, HttpStatusCode);
+			BroadcastLoadEndOnGameThread(FrameUrl, HttpStatusCode);
+		}
+	}
+
+	virtual bool OnProcessMessageReceived(CefRefPtr<CefBrowser> InBrowser, CefRefPtr<CefFrame> Frame, CefProcessId SourceProcess, CefRefPtr<CefProcessMessage> Message) override
+	{
+		if (!Message)
+		{
+			return false;
+		}
+
+		const std::string MessageName = Message->GetName().ToString();
+		UE_LOG(LogWebNative, Log, TEXT("[OnProcessMessageReceived] From=%s Name=%s"),
+			SourceProcess == PID_BROWSER ? TEXT("Browser") : TEXT("Renderer"),
+			*FString(UTF8_TO_TCHAR(MessageName.c_str())));
+
+		if (MessageName == WNNativeMessageJsToUEShared)
+		{
+			UE_LOG(LogWebNative, Log, TEXT("[OnProcessMessageReceived] Dispatching to HandleSharedBatchMessage"));
+			return HandleSharedBatchMessage(Message);
+		}
+
+		if (MessageName != WNNativeMessageJsToUE)
+		{
+			UE_LOG(LogWebNative, Log, TEXT("[OnProcessMessageReceived] Unknown message name, ignoring"));
+			return false;
+		}
+
+		CefRefPtr<CefListValue> Arguments = Message->GetArgumentList();
+		const std::string FunctionNameUtf8 = Arguments && Arguments->GetSize() > 0
+			? Arguments->GetString(0).ToString()
+			: std::string();
+		const std::string MessageBodyUtf8 = Arguments && Arguments->GetSize() > 1
+			? Arguments->GetString(1).ToString()
+			: std::string();
+
+		FString FunctionName(UTF8_TO_TCHAR(FunctionNameUtf8.c_str()));
+		FString MessageBody(UTF8_TO_TCHAR(MessageBodyUtf8.c_str()));
+
+		UE_LOG(LogWebNative, Log, TEXT("[OnProcessMessageReceived] FunctionName=%s BodyLen=%d"),
+			*FunctionName, MessageBody.Len());
+
+		EnqueueMessage(MoveTemp(FunctionName), MoveTemp(MessageBody));
+		return true;
+	}
+
+	virtual void GetViewRect(CefRefPtr<CefBrowser> InBrowser, CefRect& Rect) override
+	{
+		Rect = CefRect(0, 0, FMath::Max(1, ViewSize.X), FMath::Max(1, ViewSize.Y));
+	}
+
+	virtual void OnPopupShow(CefRefPtr<CefBrowser> InBrowser, bool bShow) override
+	{
+		FScopeLock Lock(&FrameLock);
+		const FIntRect PreviousPopupRect(
+			CpuPopupRect.x,
+			CpuPopupRect.y,
+			CpuPopupRect.x + CpuPopupWidth,
+			CpuPopupRect.y + CpuPopupHeight);
+		bCpuPopupVisible = bShow;
+		if (!bShow)
+		{
+			CpuPopupFrame.Reset();
+			CpuPopupWidth = 0;
+			CpuPopupHeight = 0;
+			TArray<FIntRect> PopupDirtyRects;
+			PopupDirtyRects.Add(PreviousPopupRect);
+			QueueCompositedCpuFrameLocked(PopupDirtyRects, false);
+		}
+	}
+
+	virtual void OnPopupSize(CefRefPtr<CefBrowser> InBrowser, const CefRect& Rect) override
+	{
+		FScopeLock Lock(&FrameLock);
+		const FIntRect PreviousPopupRect(
+			CpuPopupRect.x,
+			CpuPopupRect.y,
+			CpuPopupRect.x + CpuPopupWidth,
+			CpuPopupRect.y + CpuPopupHeight);
+		CpuPopupRect = Rect;
+		if (bCpuPopupVisible && CpuPopupFrame.Num() > 0)
+		{
+			TArray<FIntRect> PopupDirtyRects;
+			PopupDirtyRects.Add(PreviousPopupRect);
+			PopupDirtyRects.Emplace(
+				CpuPopupRect.x,
+				CpuPopupRect.y,
+				CpuPopupRect.x + CpuPopupWidth,
+				CpuPopupRect.y + CpuPopupHeight);
+			QueueCompositedCpuFrameLocked(PopupDirtyRects, false);
+		}
+	}
+
+	void CompositeCpuPopupLocked(TArray<uint8>& InOutFrame) const
+	{
+		if (!bCpuPopupVisible || CpuPopupWidth <= 0 || CpuPopupHeight <= 0
+			|| CpuPopupFrame.Num() != CpuPopupWidth * CpuPopupHeight * 4
+			|| InOutFrame.Num() != CpuViewWidth * CpuViewHeight * 4)
+		{
+			return;
+		}
+
+		const int32 DestMinX = FMath::Max(0, CpuPopupRect.x);
+		const int32 DestMinY = FMath::Max(0, CpuPopupRect.y);
+		const int32 DestMaxX = FMath::Min(CpuViewWidth, CpuPopupRect.x + CpuPopupWidth);
+		const int32 DestMaxY = FMath::Min(CpuViewHeight, CpuPopupRect.y + CpuPopupHeight);
+		for (int32 DestY = DestMinY; DestY < DestMaxY; ++DestY)
+		{
+			const int32 SrcY = DestY - CpuPopupRect.y;
+			for (int32 DestX = DestMinX; DestX < DestMaxX; ++DestX)
+			{
+				const int32 SrcX = DestX - CpuPopupRect.x;
+				const uint8* Src = CpuPopupFrame.GetData() + (SrcY * CpuPopupWidth + SrcX) * 4;
+				uint8* Dst = InOutFrame.GetData() + (DestY * CpuViewWidth + DestX) * 4;
+				const uint32 Alpha = Src[3];
+				if (Alpha == 255)
+				{
+					FMemory::Memcpy(Dst, Src, 4);
+				}
+				else if (Alpha != 0)
+				{
+					// CEF supplies premultiplied BGRA pixels.
+					const uint32 InvAlpha = 255 - Alpha;
+					Dst[0] = static_cast<uint8>(FMath::Min<uint32>(255, Src[0] + (Dst[0] * InvAlpha + 127) / 255));
+					Dst[1] = static_cast<uint8>(FMath::Min<uint32>(255, Src[1] + (Dst[1] * InvAlpha + 127) / 255));
+					Dst[2] = static_cast<uint8>(FMath::Min<uint32>(255, Src[2] + (Dst[2] * InvAlpha + 127) / 255));
+					Dst[3] = static_cast<uint8>(FMath::Min<uint32>(255, Alpha + (Dst[3] * InvAlpha + 127) / 255));
+				}
+			}
+		}
+	}
+
+	void QueueCompositedCpuFrameLocked(const TArray<FIntRect>& NewDirtyRects, bool bForceFullUpload)
+	{
+		if (CpuViewWidth <= 0 || CpuViewHeight <= 0
+			|| CpuViewFrame.Num() != CpuViewWidth * CpuViewHeight * 4)
+		{
+			return;
+		}
+
+		const bool bSizeChanged = PendingWidth != CpuViewWidth || PendingHeight != CpuViewHeight;
+		PendingFrame = CpuViewFrame;
+		CompositeCpuPopupLocked(PendingFrame);
+		PendingWidth = CpuViewWidth;
+		PendingHeight = CpuViewHeight;
+
+		if (bForceFullUpload || bSizeChanged)
+		{
+			PendingDirtyRects.Reset();
+			PendingDirtyRects.Emplace(0, 0, CpuViewWidth, CpuViewHeight);
+		}
+		else
+		{
+			// If a newer complete CEF buffer replaces a frame that the game thread
+			// has not consumed yet, retain both callbacks' dirty regions. The final
+			// buffer is authoritative, but the texture still needs every skipped
+			// region uploaded.
+			for (const FIntRect& DirtyRect : NewDirtyRects)
+			{
+				const FIntRect Clamped(
+					FMath::Clamp(DirtyRect.Min.X, 0, CpuViewWidth),
+					FMath::Clamp(DirtyRect.Min.Y, 0, CpuViewHeight),
+					FMath::Clamp(DirtyRect.Max.X, 0, CpuViewWidth),
+					FMath::Clamp(DirtyRect.Max.Y, 0, CpuViewHeight));
+				if (!Clamped.IsEmpty())
+				{
+					PendingDirtyRects.Add(Clamped);
+				}
+			}
+		}
+		bHasPendingFrame = true;
+		bEverPainted = true;
+	}
+
+	virtual void OnPaint(CefRefPtr<CefBrowser> InBrowser, PaintElementType Type, const RectList& DirtyRects, const void* Buffer, int Width, int Height) override
+	{
+		if (!Buffer || Width <= 0 || Height <= 0)
+		{
+			return;
+		}
+
+		if (Type == PET_VIEW && !bAcceleratedPaintEnabled)
+		{
+			RecordPerfMonitorFrame();
+		}
+
+		static int32 PaintCount = 0;
+		if ((++PaintCount) % 60 == 1)
+		{
+			UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: OnPaint (CPU) %dx%d type=%d, frame#%d"),
+				Width, Height, (int32)Type, PaintCount);
+		}
+
+		TArray<FIntRect> FrameDirtyRects;
+		FrameDirtyRects.Reserve(static_cast<int32>(DirtyRects.size()));
+		for (const CefRect& DirtyRect : DirtyRects)
+		{
+			const int32 MinX = FMath::Clamp(DirtyRect.x, 0, Width);
+			const int32 MinY = FMath::Clamp(DirtyRect.y, 0, Height);
+			const int32 MaxX = FMath::Clamp(DirtyRect.x + DirtyRect.width, 0, Width);
+			const int32 MaxY = FMath::Clamp(DirtyRect.y + DirtyRect.height, 0, Height);
+			if (MaxX > MinX && MaxY > MinY)
+			{
+				FrameDirtyRects.Emplace(MinX, MinY, MaxX, MaxY);
+			}
+		}
+
+		FScopeLock Lock(&FrameLock);
+		if (Type == PET_POPUP)
+		{
+			CpuPopupWidth = Width;
+			CpuPopupHeight = Height;
+			CpuPopupFrame.SetNumUninitialized(Width * Height * 4);
+			FMemory::Memcpy(CpuPopupFrame.GetData(), Buffer, CpuPopupFrame.Num());
+			bCpuPopupVisible = true;
+
+			for (FIntRect& DirtyRect : FrameDirtyRects)
+			{
+				DirtyRect += FIntPoint(CpuPopupRect.x, CpuPopupRect.y);
+			}
+			QueueCompositedCpuFrameLocked(FrameDirtyRects, false);
+			return;
+		}
+
+		CpuViewWidth = Width;
+		CpuViewHeight = Height;
+		CpuViewFrame.SetNumUninitialized(Width * Height * 4);
+		FMemory::Memcpy(CpuViewFrame.GetData(), Buffer, CpuViewFrame.Num());
+		if (bCpuPopupVisible)
+		{
+			FrameDirtyRects.Emplace(
+				CpuPopupRect.x,
+				CpuPopupRect.y,
+				CpuPopupRect.x + CpuPopupWidth,
+				CpuPopupRect.y + CpuPopupHeight);
+		}
+		QueueCompositedCpuFrameLocked(FrameDirtyRects, false);
+	}
+
+	virtual void OnAcceleratedPaint(CefRefPtr<CefBrowser> InBrowser, PaintElementType Type, const RectList& DirtyRects, const CefAcceleratedPaintInfo& Info) override
+	{
+#if PLATFORM_WINDOWS
+		if (Type != PET_VIEW || !Owner)
+		{
+			return;
+		}
+
+		if (Owner->bSuspendPaint)
+		{
+			return;
+		}
+
+		++AcceleratedPaintFrameCount;
+		{
+			const double Now = FPlatformTime::Seconds();
+			if (Now - LastAcceleratedPaintLogSeconds >= 60.0)
+			{
+				LastAcceleratedPaintLogSeconds = Now;
+				UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: OnAcceleratedPaint (Win) type=%d, frame#%d, handle=%p, hasSourceSize=%d"),
+					(int32)Type, AcceleratedPaintFrameCount,
+					Info.shared_texture_handle,
+					Info.extra.has_source_size ? 1 : 0);
+			}
+		}
+
+		RecordPerfMonitorFrame();
+
+		if (!Info.shared_texture_handle)
+		{
+			return;
+		}
+
+		if (bLoggedAcceleratedPaintFailure)
+		{
+			return;
+		}
+
+		int32 FrameWidth = ViewSize.X;
+		int32 FrameHeight = ViewSize.Y;
+		if (Info.extra.has_source_size && Info.extra.source_size.width > 0 && Info.extra.source_size.height > 0)
+		{
+			FrameWidth = Info.extra.source_size.width;
+			FrameHeight = Info.extra.source_size.height;
+		}
+
+		TArray<FIntRect> FrameDirtyRects;
+		FrameDirtyRects.Reserve(static_cast<int32>(DirtyRects.size()));
+		for (const CefRect& DirtyRect : DirtyRects)
+		{
+			const int32 MinX = FMath::Clamp(DirtyRect.x, 0, FrameWidth);
+			const int32 MinY = FMath::Clamp(DirtyRect.y, 0, FrameHeight);
+			const int32 MaxX = FMath::Clamp(DirtyRect.x + DirtyRect.width, 0, FrameWidth);
+			const int32 MaxY = FMath::Clamp(DirtyRect.y + DirtyRect.height, 0, FrameHeight);
+			if (MaxX > MinX && MaxY > MinY)
+			{
+				FrameDirtyRects.Emplace(MinX, MinY, MaxX, MaxY);
+			}
+		}
+
+		if (FrameDirtyRects.Num() == 0)
+		{
+			FrameDirtyRects.Emplace(0, 0, FrameWidth, FrameHeight);
+		}
+
+		bool bRetryLater = false;
+		bool bCopied = false;
+		bCopied = Owner->CopyAcceleratedFrame(Info.shared_texture_handle, FrameWidth, FrameHeight, MoveTemp(FrameDirtyRects), bRetryLater);
+		if (bCopied)
+		{
+			FScopeLock Lock(&FrameLock);
+			bEverPainted = true;
+			bAccelPaintEverSucceeded = true;
+			return;
+		}
+
+		if (bRetryLater)
+		{
+			return;
+		}
+
+		if (!bLoggedAcceleratedPaintFailure)
+		{
+			bLoggedAcceleratedPaintFailure = true;
+			if (bAllowCpuRenderFallback)
+			{
+				UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: CEF accelerated frame copy failed. Recreating this WebView with CPU rendering."));
+				Owner->RequestCpuRenderingFallback();
+			}
+			else
+			{
+				UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: CEF accelerated frame copy failed and CPU fallback is disabled."));
+			}
+		}
+#elif PLATFORM_LINUX
+		// Linux CEF 144 — native pixmap (DMA-BUF) path.
+		// The CEF process renders each frame into Linux native pixmap buffers and
+		// hands us the file descriptors + DRM format modifier via the
+		// OnAcceleratedPaint callback. We copy these into the UE5 Slate texture
+		// through the Vulkan DMA-BUF import path (see WebNativeBrowserRHIHelper).
+		if (Type != PET_VIEW || !Owner)
+		{
+			return;
+		}
+
+		if (Owner->bSuspendPaint)
+		{
+			return;
+		}
+
+		++AcceleratedPaintFrameCount;
+		{
+			// Log every call for first 10 frames, then every 60 frames
+			if (AcceleratedPaintFrameCount <= 10 || AcceleratedPaintFrameCount % 60 == 1)
+			{
+				UE_LOG(LogWebNative, Verbose, TEXT("WebNativeBrowser: OnAcceleratedPaint (Linux) type=%d, frame#%d, plane_count=%d, format=%lu, modifier=%llu"),
+					(int32)Type, AcceleratedPaintFrameCount,
+					(int32)Info.plane_count,
+					(unsigned long)Info.format,
+					(unsigned long long)Info.modifier);
+			}
+		}
+
+		RecordPerfMonitorFrame();
+
+		if (Info.plane_count <= 0 || Info.plane_count > kAcceleratedPaintMaxPlanes)
+		{
+			return;
+		}
+
+		if (bLoggedAcceleratedPaintFailure)
+		{
+			return;
+		}
+
+		// Use the actual DMA-BUF content size (Info.extra.source_size) as the
+		// frame dimensions. This matches the Windows pattern where CEF's
+		// shared texture has a fixed size. The persistent AcceleratedTexture
+		// is created at this content size; CopyDmaBufToTexture imports the
+		// (possibly stride-padded) DMA-BUF VkImage and clips to content bounds
+		// via vkCmdCopyImage, discarding any stride padding on the right.
+		int32 FrameWidth = ViewSize.X;
+		int32 FrameHeight = ViewSize.Y;
+		FIntPoint DmaBufSourceSize = FIntPoint(FrameWidth, FrameHeight);
+		if (Info.extra.has_source_size && Info.extra.source_size.width > 0 && Info.extra.source_size.height > 0)
+		{
+			DmaBufSourceSize = FIntPoint(
+				static_cast<int32>(Info.extra.source_size.width),
+				static_cast<int32>(Info.extra.source_size.height));
+		}
+		FrameWidth  = DmaBufSourceSize.X;
+		FrameHeight = DmaBufSourceSize.Y;
+
+		TArray<FIntRect> FrameDirtyRects;
+		FrameDirtyRects.Reserve(static_cast<int32>(DirtyRects.size()));
+		for (const CefRect& DirtyRect : DirtyRects)
+		{
+			const int32 MinX = FMath::Clamp(DirtyRect.x, 0, FrameWidth);
+			const int32 MinY = FMath::Clamp(DirtyRect.y, 0, FrameHeight);
+			const int32 MaxX = FMath::Clamp(DirtyRect.x + DirtyRect.width, 0, FrameWidth);
+			const int32 MaxY = FMath::Clamp(DirtyRect.y + DirtyRect.height, 0, FrameHeight);
+			if (MaxX > MinX && MaxY > MinY)
+			{
+				FrameDirtyRects.Emplace(MinX, MinY, MaxX, MaxY);
+			}
+		}
+
+		if (FrameDirtyRects.Num() == 0)
+		{
+			FrameDirtyRects.Emplace(0, 0, FrameWidth, FrameHeight);
+		}
+
+		FWebNativeLinuxDmaBufFrame Frame;
+		Frame.Modifier = Info.modifier;
+		Frame.bBGRA = Info.format == CEF_COLOR_TYPE_BGRA_8888;
+		Frame.SourceSize = DmaBufSourceSize;
+		Frame.Planes.Reserve(Info.plane_count);
+		for (int32 PlaneIndex = 0; PlaneIndex < Info.plane_count; ++PlaneIndex)
+		{
+			const cef_accelerated_paint_native_pixmap_plane_t& CefPlane = Info.planes[PlaneIndex];
+			FWebNativeLinuxDmaBufPlane& Plane = Frame.Planes.Emplace_GetRef();
+			Plane.FileDescriptor = CefPlane.fd;
+			Plane.Stride = static_cast<int32>(CefPlane.stride);
+			Plane.Offset = CefPlane.offset;
+			Plane.Size = CefPlane.size;
+		}
+
+		// Persistent texture + GPU copy (mirrors Windows shared-texture path):
+		//   CopyDmaBufToTexture imports DMA-BUF fd → vkCmdCopyImage → persistent VkImage.
+		//   The persistent AcceleratedTexture is created once via CreateAcceleratedTexture
+		//   and only recreated on resize.  This avoids per-frame RHI resource creation
+		//   and all associated thread-safety issues.
+		bool bRetryLater = false;
+		bool bCopied = Owner->CopyAcceleratedFrame(Frame, FrameWidth, FrameHeight, MoveTemp(FrameDirtyRects), bRetryLater);
+		if (bCopied)
+		{
+			FScopeLock Lock(&FrameLock);
+			bEverPainted = true;
+			bAccelPaintEverSucceeded = true;
+			// CopyDmaBufToTexture writes the persistent texture through an
+			// external vkQueueSubmit that RHI is unaware of.  Schedule a
+			// layout re-sync so RHI knows the texture is SRVGraphics again.
+			Owner->bNeedsDmaBufLayoutResync = true;
+			return;
+		}
+
+		if (bRetryLater)
+		{
+			return;
+		}
+
+		if (!bLoggedAcceleratedPaintFailure)
+		{
+			bLoggedAcceleratedPaintFailure = true;
+			if (bAllowCpuRenderFallback)
+			{
+				UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: DMA-BUF accelerated frame copy failed. Recreating this WebView with CPU rendering."));
+				Owner->RequestCpuRenderingFallback();
+			}
+			else
+			{
+				UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: DMA-BUF accelerated frame copy failed and CPU fallback is disabled."));
+			}
+		}
+#endif
+	}
+
+	virtual void OnImeCompositionRangeChanged(CefRefPtr<CefBrowser> InBrowser, const CefRange& SelectedRange, const RectList& CharacterBounds) override
+	{
+		UE_LOG(LogWebNative, Verbose, TEXT("OnImeCompositionRangeChanged: range=[%d,%d] bounds_count=%d"), (int32)SelectedRange.from, (int32)SelectedRange.to, (int32)CharacterBounds.size());
+		for (size_t i = 0; i < CharacterBounds.size() && i < 3; ++i)
+		{
+			const auto& r = CharacterBounds[i];
+			UE_LOG(LogWebNative, Verbose, TEXT("  bounds[%d]=(%d,%d %dx%d)"), (int32)i, r.x, r.y, r.width, r.height);
+		}
+		if (TextInputMethodContext.IsValid() && TextInputMethodContext->UpdateCompositionBounds(SelectedRange, CharacterBounds))
+		{
+			if (TextInputMethodChangeNotifier.IsValid())
+			{
+				TextInputMethodChangeNotifier->NotifyLayoutChanged(ITextInputMethodChangeNotifier::ELayoutChangeType::Changed);
+			}
+		}
+	}
+
+	virtual void OnTextSelectionChanged(CefRefPtr<CefBrowser> InBrowser, const CefString& SelectedText, const CefRange& SelectedRange) override
+	{
+		if (TextInputMethodContext.IsValid() && TextInputMethodContext->UpdateTextSelection(SelectedText, SelectedRange))
+		{
+			if (TextInputMethodChangeNotifier.IsValid())
+			{
+				TextInputMethodChangeNotifier->NotifySelectionChanged();
+			}
+		}
+	}
+
+	virtual bool StartDragging(CefRefPtr<CefBrowser> InBrowser, CefRefPtr<CefDragData> DragData, DragOperationsMask AllowedOps, int X, int Y) override
+	{
+		if (!InBrowser || !DragData || AllowedOps == DRAG_OPERATION_NONE)
+		{
+			return false;
+		}
+
+		CefRefPtr<CefDragData> SafeDragData = DragData->Clone();
+		if (!SafeDragData)
+		{
+			return false;
+		}
+
+		SafeDragData->ResetFileContents();
+		TArray<uint8> DragImagePixels;
+		FIntPoint NewDragImagePixelSize = FIntPoint::ZeroValue;
+		FIntPoint NewDragImageDisplaySize = FIntPoint::ZeroValue;
+		FIntPoint NewDragImageHotspot = FIntPoint::ZeroValue;
+		if (SafeDragData->HasImage())
+		{
+			CefRefPtr<CefImage> DragImage = SafeDragData->GetImage();
+			if (DragImage && !DragImage->IsEmpty())
+			{
+				int PixelWidth = 0;
+				int PixelHeight = 0;
+				CefRefPtr<CefBinaryValue> Bitmap = DragImage->GetAsBitmap(
+					1.0f,
+					CEF_COLOR_TYPE_BGRA_8888,
+					CEF_ALPHA_TYPE_PREMULTIPLIED,
+					PixelWidth,
+					PixelHeight);
+				const int64 ByteCount = static_cast<int64>(PixelWidth) * static_cast<int64>(PixelHeight) * 4;
+				if (Bitmap && PixelWidth > 0 && PixelHeight > 0 && ByteCount > 0
+					&& ByteCount <= FAMaxDragImageBytes && Bitmap->GetSize() >= static_cast<size_t>(ByteCount))
+				{
+					DragImagePixels.SetNumUninitialized(static_cast<int32>(ByteCount));
+					if (Bitmap->GetData(DragImagePixels.GetData(), static_cast<size_t>(ByteCount), 0) != static_cast<size_t>(ByteCount))
+					{
+						DragImagePixels.Reset();
+					}
+					else
+					{
+						NewDragImagePixelSize = FIntPoint(PixelWidth, PixelHeight);
+						NewDragImageDisplaySize = FIntPoint(
+							static_cast<int32>(DragImage->GetWidth()),
+							static_cast<int32>(DragImage->GetHeight()));
+						const CefPoint Hotspot = SafeDragData->GetImageHotspot();
+						NewDragImageHotspot = FIntPoint(Hotspot.x, Hotspot.y);
+					}
+				}
+			}
+		}
+
+		bool bCompleteReleasedDrag = false;
+		FIntPoint ReleasePosition = FIntPoint::ZeroValue;
+		int32 ReleaseModifiers = 0;
+		{
+			FScopeLock Lock(&DragStateLock);
+			ActiveDragData = SafeDragData;
+			ActiveDragAllowedOps = AllowedOps;
+			ActiveDragOperation = DRAG_OPERATION_NONE;
+			bDragSourceActive = true;
+			bDragTargetEntered = false;
+			ActiveDragPosition = LastMousePosition;
+			ActiveDragImageHotspot = NewDragImageHotspot;
+			ActiveDragImageDisplaySize = NewDragImageDisplaySize;
+			PendingDragImagePixels = MoveTemp(DragImagePixels);
+			PendingDragImagePixelSize = NewDragImagePixelSize;
+			bDragImageChanged = true;
+			// CEF may deliver StartDragging after Slate has already delivered the
+			// matching mouse-up. Complete that short drag instead of leaving a late
+			// drag source active until focus or capture is lost.
+			bCompleteReleasedDrag = !bLeftMouseButtonDown && bHasLastLeftMouseRelease;
+			ReleasePosition = LastLeftMouseReleasePosition;
+			ReleaseModifiers = LastLeftMouseReleaseModifiers;
+		}
+
+		if (bCompleteReleasedDrag)
+		{
+			FinishDragging(ReleasePosition, ReleaseModifiers, true);
+		}
+
+		return true;
+	}
+
+	virtual void UpdateDragCursor(CefRefPtr<CefBrowser> InBrowser, DragOperation Operation) override
+	{
+		FScopeLock Lock(&DragStateLock);
+		if (bDragSourceActive)
+		{
+			ActiveDragOperation = Operation;
+		}
+		if (bDropPending)
+		{
+			PendingDropOperation = Operation;
+		}
+		if (bDragSourceActive || bDropPending)
+		{
+			++DragCursorUpdateSerial;
+		}
+	}
+
+	// ---- CefDragHandler ----
+
+	virtual bool OnDragEnter(CefRefPtr<CefBrowser> InBrowser, CefRefPtr<CefDragData> DragData, DragOperationsMask Mask) override
+	{
+		// Return false for default handling: CEF forwards the drag event to the
+		// renderer process so the page can handle it (e.g. file drops, in-page
+		// HTML5 drag-and-drop).  Returning true would cancel the drag.
+		return false;
+	}
+
+	virtual void OnDraggableRegionsChanged(CefRefPtr<CefBrowser> InBrowser, CefRefPtr<CefFrame> Frame, const std::vector<CefDraggableRegion>& Regions) override
+	{
+		// Store the regions so the owner widget can expose them for
+		// native window dragging (e.g. -webkit-app-region: drag CSS).
+		FScopeLock Lock(&DragStateLock);
+		DraggableRegions.clear();
+		for (const CefDraggableRegion& Region : Regions)
+		{
+			DraggableRegions.push_back(Region);
+		}
+	}
+
+	// ---- CefDisplayHandler ----
+
+	virtual bool OnCursorChange(CefRefPtr<CefBrowser> InBrowser, CefCursorHandle InCursorHandle, cef_cursor_type_t Type, const CefCursorInfo& CustomCursorInfo) override
+	{
+		CurrentCursorType.Store(static_cast<int32>(Type));
+		return true; // We handle it ourselves
+	}
+
+	SWebNativeBrowser* Owner = nullptr;
+	FString InitialURL;
+	FString CurrentPageURL;
+	FIntPoint ViewSize;
+	int32 FrameRate;
+	CefRefPtr<CefBrowser> Browser;
+	bool bWantsAcceleratedPaint = true;
+	bool bAllowCpuRenderFallback = true;
+	bool bTransparentBackground = true;
+	int32 MessageDispatchBudgetPerFrame = 3000;
+	bool bAcceleratedPaintEnabled = false;
+	bool bLoggedAcceleratedPaintFailure = false;
+	bool bAccelPaintEverSucceeded = false;
+	int32 AcceleratedPaintFrameCount = 0;
+	double LastAcceleratedPaintLogSeconds = 0.0;
+	bool bShowPerformanceMonitor = false;
+	bool bShowDownloadNotification = true;
+	// 记录已经处理过 OnBeforeDownload 的下载 ID。
+	// CEF 行为: OnDownloadUpdated 可能在 OnBeforeDownload 之前被调用(尤其 blob 下载,
+	// 数据先从 renderer IPC 到 browser, 然后才弹保存对话框)。
+	// 如果不区分, 会在用户还没选保存路径时就显示进度条(给用户"已经开始下载"的假象)。
+	// 只有 OnBeforeDownload 被调用且用户选了路径后, 才应该显示进度条。
+	TSet<int32> DownloadIdsBeforeDownloadHandled;
+	// CEF performance monitor FPS tracking, written by CEF callbacks and read
+	// by the game thread overlay/logging.
+	double PerfMonitorLastLogTime = 0.0;
+	mutable FCriticalSection PerfMonitorLock;
+	int32 PerfMonitorFrameCount = 0;
+	TArray<double> PerfMonitorFrameTimestamps;
+	FWebNativeBrowserNativeMessageDelegate OnMessage;
+	FWebNativeBrowserLoadStateDelegate OnLoadStateChanged;
+	FWebNativeBrowserUrlChangedDelegate OnUrlChanged;
+	FWebNativeBrowserBeforePopupDelegate OnBeforePopupDelegate;
+	FWebNativeBrowserLoadEndDelegate OnLoadEndDelegate;
+	FCriticalSection MessageQueueLock;
+	mutable FCriticalSection URLLock;
+	TArray<FQueuedMessage> PendingMessages;
+	int32 PendingMessageReadIndex = 0;
+	// Outgoing message batching (UE→JS): SendMessageToJS 排队，FlushMessagesToJS 批量发送
+	FCriticalSection OutgoingMessageLock;
+	TArray<TPair<FString, FString>> OutgoingMessages;
+	mutable FCriticalSection FrameLock;
+	TArray<uint8> PendingFrame;
+	TArray<FIntRect> PendingDirtyRects;
+	int32 PendingWidth = 0;
+	int32 PendingHeight = 0;
+	TArray<uint8> CpuViewFrame;
+	int32 CpuViewWidth = 0;
+	int32 CpuViewHeight = 0;
+	TArray<uint8> CpuPopupFrame;
+	int32 CpuPopupWidth = 0;
+	int32 CpuPopupHeight = 0;
+	CefRect CpuPopupRect = CefRect(0, 0, 0, 0);
+	bool bCpuPopupVisible = false;
+	bool bHasPendingFrame = false;
+	bool bEverPainted = false;
+	mutable FCriticalSection DragStateLock;
+	CefRefPtr<CefDragData> ActiveDragData;
+	DragOperationsMask ActiveDragAllowedOps = DRAG_OPERATION_NONE;
+	std::vector<CefDraggableRegion> DraggableRegions;
+	TAtomic<int32> CurrentCursorType{static_cast<int32>(CT_POINTER)};
+	DragOperation ActiveDragOperation = DRAG_OPERATION_NONE;
+	bool bDragSourceActive = false;
+	bool bDragTargetEntered = false;
+	bool bDropPending = false;
+	bool bLeftMouseButtonDown = false;
+	bool bHasLastLeftMouseRelease = false;
+	bool bDragImageChanged = false;
+	uint64 DragCursorUpdateSerial = 0;
+	uint64 PendingDropCursorUpdateSerial = 0;
+	double PendingDropStartSeconds = 0.0;
+	CefMouseEvent PendingDropEvent = {};
+	DragOperation PendingDropOperation = DRAG_OPERATION_NONE;
+	FIntPoint LastMousePosition = FIntPoint::ZeroValue;
+	FIntPoint ActiveDragPosition = FIntPoint::ZeroValue;
+	FIntPoint ActiveDragImageHotspot = FIntPoint::ZeroValue;
+	FIntPoint ActiveDragImageDisplaySize = FIntPoint::ZeroValue;
+	FIntPoint PendingDragImagePixelSize = FIntPoint::ZeroValue;
+	TArray<uint8> PendingDragImagePixels;
+	FIntPoint LastLeftMouseReleasePosition = FIntPoint::ZeroValue;
+	int32 LastLeftMouseReleaseModifiers = 0;
+	ITextInputMethodSystem* TextInputMethodSystem = nullptr;
+	TSharedPtr<FWebNativeBrowserTextInputMethodContext> TextInputMethodContext;
+	TSharedPtr<ITextInputMethodChangeNotifier> TextInputMethodChangeNotifier;
+	TSharedPtr<FWebNativeDevToolsWindow> DevToolsWindowState;
+	bool bTextInputContextRegistered = false;
+	bool bDeferredActivateIME = false;
+
+	IMPLEMENT_REFCOUNTING(FImpl);
+};
+#endif
+
+void SWebNativeBrowser::Construct(const FArguments& InArgs)
+{
+	const ERHIInterfaceType RHIType = GDynamicRHI ? GDynamicRHI->GetInterfaceType() : ERHIInterfaceType::Hidden;
+	const bool bRHISupported = FWebNativeBrowserRHIHelper::IsSupported();
+	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: SWebNativeBrowser::Construct URL='%s' Size=%dx%d FR=%d RequestGPU=%d RHISupported=%d RHI=%s"),
+		*InArgs._InitialURL,
+		InArgs._ViewSize.X, InArgs._ViewSize.Y,
+		InArgs._FrameRate,
+		InArgs._UseGpuAcceleratedRendering ? 1 : 0,
+		bRHISupported ? 1 : 0,
+		RHIInterfaceTypeToString(RHIType));
+	CurrentURL = InArgs._InitialURL;
+	BrowserFrameRate = FMath::Clamp(InArgs._FrameRate, 1, 120);
+	OnMessage = InArgs._OnMessage;
+	OnLoadStateChanged = InArgs._OnLoadStateChanged;
+	OnUrlChanged = InArgs._OnUrlChanged;
+	OnBeforePopup = InArgs._OnBeforePopup;
+	OnLoadEnd = InArgs._OnLoadEnd;
+	ViewSize = InArgs._ViewSize;
+	ViewSize.X = FMath::Max(1, ViewSize.X);
+	ViewSize.Y = FMath::Max(1, ViewSize.Y);
+	PendingViewSize = ViewSize;
+	LastResizeRequestTime = 0.0;
+	bAcceptsInput = InArgs._AcceptsInput;
+	bAutoFocusOnMouseDown = InArgs._AutoFocusOnMouseDown;
+	bEnableMouseTransparency = InArgs._EnableMouseTransparency;
+	bAutoResizeToWidget = InArgs._AutoResizeToWidget;
+	bKeyboardF5 = InArgs._KeyboardF5;
+	bCtrlScale = InArgs._CtrlScale;
+	bTransparentBackground = InArgs._TransparentBackground;
+	MessageDispatchBudgetPerFrame = FMath::Max(1, InArgs._MessageDispatchBudgetPerFrame);
+	bUseGpuAcceleratedRendering = InArgs._UseGpuAcceleratedRendering;
+	bAllowCpuRenderFallback = InArgs._AllowCpuRenderFallback;
+	bShowCefPerformanceMonitor = InArgs._ShowCefPerformanceMonitor;
+	bShowDownloadNotification = InArgs._ShowDownloadNotification;
+	MouseTransparencyAlphaThreshold = FMath::Clamp(InArgs._MouseTransparencyAlphaThreshold, 0, 255);
+	HitTestAlphaBlockSize = FMath::Clamp(InArgs._MouseTransparencyMaskBlockSize, 1, 16);
+	EnsureInputPreProcessorRegistered();
+
+	SetCanTick(true);
+
+	Brush.DrawAs = ESlateBrushDrawType::Image;
+	Brush.Tiling = ESlateBrushTileType::NoTile;
+	Brush.ImageSize = FVector2D(ViewSize);
+	DragImageBrush.DrawAs = ESlateBrushDrawType::Image;
+	DragImageBrush.Tiling = ESlateBrushTileType::NoTile;
+
+	if (bUseGpuAcceleratedRendering && FWebNativeBrowserRHIHelper::IsSupported())
+	{
+		RHIHelper = new FWebNativeBrowserRHIHelper();
+		if (!RHIHelper->IsReady() || !CreateAcceleratedTexture(ViewSize.X, ViewSize.Y))
+		{
+			UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: unable to create the GPU WebView texture. Browser will fall back to CPU rendering when possible."));
+			ReleaseAcceleratedTexture();
+			delete RHIHelper;
+			RHIHelper = nullptr;
+			bUseGpuAcceleratedRendering = false;
+		}
+	}
+
+	CreateBrowserInstance(bUseGpuAcceleratedRendering);
+}
+
+SWebNativeBrowser::~SWebNativeBrowser()
+{
+	if (GActiveWebView.Pin().Get() == this)
+	{
+		GActiveWebView.Reset();
+	}
+
+	CloseDevTools();
+	CloseBrowser();
+	if (Texture)
+	{
+		Texture->RemoveFromRoot();
+		Texture = nullptr;
+	}
+	ReleaseDragTexture();
+	ReleaseAcceleratedTexture();
+	// Close any pending duplicated CEF handle to avoid a kernel handle leak.
+	{
+		FScopeLock FrameLock(&PendingFrameMutex);
+		if (LatestPendingFrame.IsValid() && LatestPendingFrame->SharedHandle)
+		{
+			FWebNativeBrowserRHIHelper::CloseSharedHandle(LatestPendingFrame->SharedHandle);
+			LatestPendingFrame->SharedHandle = nullptr;
+		}
+		LatestPendingFrame.Reset();
+	}
+	delete RHIHelper;
+	RHIHelper = nullptr;
+}
+
+void SWebNativeBrowser::LoadURL(const FString& URL)
+{
+	CurrentURL = URL;
+	ResetHitTestAlphaCache();
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->LoadURL(URL);
+	}
+#endif
+}
+
+void SWebNativeBrowser::GoBack()
+{
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->GoBack();
+	}
+#endif
+}
+
+void SWebNativeBrowser::GoForward()
+{
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->GoForward();
+	}
+#endif
+}
+
+void SWebNativeBrowser::Reload(bool bIgnoreCache)
+{
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->Reload(bIgnoreCache);
+	}
+#endif
+}
+
+void SWebNativeBrowser::ExecuteJavaScript(const FString& Script)
+{
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->ExecuteJavaScript(Script);
+	}
+#endif
+}
+
+void SWebNativeBrowser::SendMessageToJavaScript(const FString& FunctionName, const FString& MessageBody)
+{
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->SendMessageToJavaScript(FunctionName, MessageBody);
+	}
+#endif
+}
+
+void SWebNativeBrowser::FlushMessagesToJS()
+{
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->FlushMessagesToJS();
+	}
+#endif
+}
+
+void SWebNativeBrowser::ShowDevTools()
+{
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->ShowDevTools();
+	}
+#endif
+}
+
+void SWebNativeBrowser::CloseDevTools()
+{
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->CloseDevTools();
+	}
+#endif
+}
+
+void SWebNativeBrowser::ToggleDevTools()
+{
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->ToggleDevTools();
+	}
+#endif
+}
+
+void SWebNativeBrowser::CloseBrowser()
+{
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->DetachOwner();
+		Impl->Close();
+		Impl->Release();
+		Impl = nullptr;
+	}
+#endif
+}
+
+void SWebNativeBrowser::RequestCpuRenderingFallback()
+{
+	bCpuRenderingFallbackRequested = true;
+}
+
+void SWebNativeBrowser::InjectInputResetToActiveBrowser()
+{
+#if WITH_WN
+	TSharedPtr<SWebNativeBrowser> ActiveView = GActiveWebView.Pin();
+	if (ActiveView.IsValid() && ActiveView->Impl)
+	{
+		ActiveView->Impl->ExecuteJavaScript(GResetInputJS);
+	}
+#endif
+}
+
+void SWebNativeBrowser::CreateBrowserInstance(bool bInUseGpuAcceleratedRendering)
+{
+#if WITH_WN
+	if (Impl)
+	{
+		UE_LOG(LogWebNative, Verbose, TEXT("WebNativeBrowser: CreateBrowserInstance skipped, browser already exists."));
+		return;
+	}
+
+	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: CreateBrowserInstance GPU=%d."), bInUseGpuAcceleratedRendering ? 1 : 0);
+	Impl = new FImpl(this, CurrentURL, ViewSize, BrowserFrameRate, bInUseGpuAcceleratedRendering, bAllowCpuRenderFallback, bTransparentBackground, MessageDispatchBudgetPerFrame, bShowCefPerformanceMonitor, bShowDownloadNotification, OnMessage, OnLoadStateChanged, OnUrlChanged, OnBeforePopup, OnLoadEnd);
+	Impl->AddRef();
+	Impl->BindTextInputWidget(AsShared());
+	Impl->CreateBrowser();
+#endif
+}
+
+void SWebNativeBrowser::RecreateBrowserInstance(bool bInUseGpuAcceleratedRendering)
+{
+	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: RecreateBrowserInstance GPU=%d."), bInUseGpuAcceleratedRendering ? 1 : 0);
+	CloseBrowser();
+
+	bUseGpuAcceleratedRendering = bInUseGpuAcceleratedRendering;
+	if (!bUseGpuAcceleratedRendering)
+	{
+		ReleaseAcceleratedTexture();
+		delete RHIHelper;
+		RHIHelper = nullptr;
+	}
+
+	CreateBrowserInstance(bUseGpuAcceleratedRendering);
+}
+
+void SWebNativeBrowser::SetViewSize(FIntPoint InViewSize)
+{
+	InViewSize.X = FMath::Max(1, InViewSize.X);
+	InViewSize.Y = FMath::Max(1, InViewSize.Y);
+	if (ViewSize == InViewSize)
+	{
+		PendingViewSize = ViewSize;
+		return;
+	}
+
+	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: SetViewSize %dx%d -> %dx%d."), ViewSize.X, ViewSize.Y, InViewSize.X, InViewSize.Y);
+	ViewSize = InViewSize;
+	PendingViewSize = ViewSize;
+	Brush.ImageSize = FVector2D(ViewSize);
+	if (RHIHelper)
+	{
+		CreateAcceleratedTexture(ViewSize.X, ViewSize.Y);
+	}
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->Resize(ViewSize);
+	}
+#endif
+}
+
+void SWebNativeBrowser::SetRenderOptions(bool bInUseGpuAcceleratedRendering, bool bInAllowCpuRenderFallback)
+{
+	bUseGpuAcceleratedRendering = bInUseGpuAcceleratedRendering;
+	bAllowCpuRenderFallback = bInAllowCpuRenderFallback;
+}
+
+void SWebNativeBrowser::SetAcceptsInput(bool bInAcceptsInput)
+{
+	bAcceptsInput = bInAcceptsInput;
+#if WITH_WN
+	if (!bAcceptsInput && Impl)
+	{
+		Impl->DeactivateTextInputContext();
+	}
+#endif
+}
+
+void SWebNativeBrowser::SetSuspendPaint(bool bInSuspendPaint)
+{
+	bSuspendPaint = bInSuspendPaint;
+}
+
+void SWebNativeBrowser::SetAutoFocusOnMouseDown(bool bInAutoFocusOnMouseDown)
+{
+	bAutoFocusOnMouseDown = bInAutoFocusOnMouseDown;
+}
+
+void SWebNativeBrowser::SetMouseTransparency(bool bInEnableMouseTransparency, int32 InAlphaThreshold, int32 InMaskBlockSize)
+{
+	bEnableMouseTransparency = bInEnableMouseTransparency;
+	MouseTransparencyAlphaThreshold = FMath::Clamp(InAlphaThreshold, 0, 255);
+	HitTestAlphaBlockSize = FMath::Clamp(InMaskBlockSize, 1, 16);
+	ResetHitTestAlphaCache();
+}
+
+void SWebNativeBrowser::SetAutoResizeToWidget(bool bInAutoResizeToWidget)
+{
+	bAutoResizeToWidget = bInAutoResizeToWidget;
+}
+
+void SWebNativeBrowser::SetKeyboardShortcuts(bool bInKeyboardF5, bool bInCtrlScale)
+{
+	bKeyboardF5 = bInKeyboardF5;
+	bCtrlScale = bInCtrlScale;
+}
+
+void SWebNativeBrowser::SetMessageDispatchBudgetPerFrame(int32 InMessageDispatchBudgetPerFrame)
+{
+	MessageDispatchBudgetPerFrame = FMath::Max(1, InMessageDispatchBudgetPerFrame);
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->SetMessageDispatchBudgetPerFrame(MessageDispatchBudgetPerFrame);
+	}
+#endif
+}
+
+void SWebNativeBrowser::SetForwardUEKeyEvents(bool bInForwardUEKeyEvents)
+{
+	bForwardUEKeyEvents = bInForwardUEKeyEvents;
+}
+
+void SWebNativeBrowser::SetOnMessage(FWebNativeBrowserNativeMessageDelegate InOnMessage)
+{
+	OnMessage = MoveTemp(InOnMessage);
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->SetOnMessage(OnMessage);
+	}
+#endif
+}
+
+void SWebNativeBrowser::SetOnLoadStateChanged(FWebNativeBrowserLoadStateDelegate InOnLoadStateChanged)
+{
+	OnLoadStateChanged = MoveTemp(InOnLoadStateChanged);
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->SetOnLoadStateChanged(OnLoadStateChanged);
+	}
+#endif
+}
+
+void SWebNativeBrowser::SetOnUrlChanged(FWebNativeBrowserUrlChangedDelegate InOnUrlChanged)
+{
+	OnUrlChanged = MoveTemp(InOnUrlChanged);
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->SetOnUrlChanged(OnUrlChanged);
+	}
+#endif
+}
+
+void SWebNativeBrowser::SetOnBeforePopup(FWebNativeBrowserBeforePopupDelegate InOnBeforePopup)
+{
+	OnBeforePopup = MoveTemp(InOnBeforePopup);
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->SetOnBeforePopup(OnBeforePopup);
+	}
+#endif
+}
+
+void SWebNativeBrowser::SetOnLoadEnd(FWebNativeBrowserLoadEndDelegate InOnLoadEnd)
+{
+	OnLoadEnd = MoveTemp(InOnLoadEnd);
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->SetOnLoadEnd(OnLoadEnd);
+	}
+#endif
+}
+
+bool SWebNativeBrowser::ForwardKeyDownFromInputPreProcessor(const FKeyEvent& InKeyEvent)
+{
+	if (!bAcceptsInput)
+	{
+		return false;
+	}
+
+	if (InKeyEvent.IsControlDown() && InKeyEvent.GetKey() == EKeys::F12)
+	{
+		ToggleDevTools();
+		return true;
+	}
+
+#if WITH_WN
+	// 只有 WebView 有焦点时才转发（IInputProcessor 在焦点不在 WebView 时也会被调用）
+	// bForwardUEKeyEvents 控制是否在 UE 场景有焦点时也转发键盘事件给 CEF
+	if (Impl)
+	{
+		bool bWebViewHasFocus = (GActiveWebView.Pin().Get() == this);
+		if (bWebViewHasFocus || bForwardUEKeyEvents)
+		{
+			Impl->SendKey(InKeyEvent, false);
+		}
+		return bWebViewHasFocus;
+	}
+#endif
+	return false;
+}
+
+bool SWebNativeBrowser::ForwardKeyUpFromInputPreProcessor(const FKeyEvent& InKeyEvent)
+{
+	if (!bAcceptsInput)
+	{
+		return false;
+	}
+
+#if WITH_WN
+	if (Impl)
+	{
+		bool bWebViewHasFocus = (GActiveWebView.Pin().Get() == this);
+		if (bWebViewHasFocus || bForwardUEKeyEvents)
+		{
+			Impl->SendKey(InKeyEvent, true);
+		}
+		return bWebViewHasFocus;
+	}
+#endif
+	return false;
+}
+
+bool SWebNativeBrowser::ContainsScreenPosition(const FVector2D& ScreenPosition) const
+{
+	return GetTickSpaceGeometry().IsUnderLocation(ScreenPosition);
+}
+
+bool SWebNativeBrowser::ForwardMouseButtonDownFromInputPreProcessor(const FPointerEvent& MouseEvent)
+{
+	if (!bAcceptsInput)
+	{
+		return false;
+	}
+
+	const FGeometry& WidgetGeometry = GetTickSpaceGeometry();
+	if (ShouldMouseEventPassThrough(WidgetGeometry, MouseEvent, true))
+	{
+		return false;
+	}
+
+	// Call the standard Slate mouse-button-down handler directly.
+	// This bypasses UE5 viewport's CaptureDuringMouseDown which normally
+	// prevents Slate from routing button-down events to embedded widgets.
+	FReply Reply = OnMouseButtonDown(WidgetGeometry, MouseEvent);
+
+	// If the webview handled the event, set it as the active webview so
+	// subsequent keyboard and mouse-up events reach the right widget.
+	if (Reply.IsEventHandled())
+	{
+		GActiveWebView = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
+		return true;
+	}
+
+	return false;
+}
+
+bool SWebNativeBrowser::ForwardMouseButtonUpFromInputPreProcessor(const FPointerEvent& MouseEvent)
+{
+	// Mouse-up is forwarded unconditionally to the active webview so CEF
+	// receives the complete click sequence (down + up). Unlike button-down,
+	// we don't check bAcceptsInput here because a mouse-up should always
+	// release the button state that was set by the preceding button-down.
+	const FGeometry& WidgetGeometry = GetTickSpaceGeometry();
+
+	// Call the standard Slate mouse-button-up handler directly.
+	FReply Reply = OnMouseButtonUp(WidgetGeometry, MouseEvent);
+	return Reply.IsEventHandled();
+}
+
+void SWebNativeBrowser::DrawPerformanceOverlay(const FGeometry& AllottedGeometry, FSlateWindowElementList& OutDrawElements, int32& LayerId) const
+{
+	if (!Impl || !bShowCefPerformanceMonitor)
+	{
+		return;
+	}
+
+	// Compute values
+	const double Fps = Impl->GetPerfMonitorFPS();
+	const int32 TotalFrames = Impl->GetPerfMonitorFrameCount();
+	const FIntPoint CefViewSize = Impl->GetViewSize();
+
+	// CEF subprocess memory (Linux: sum of renderer/browser/GPU process RSS).
+	// Cached 1 sec — /proc reads are cheap but we don't need per-frame precision.
+	static float CachedCefMemMB = 0.0f;
+	static double LastCefMemTime = 0.0;
+	if (FPlatformTime::Seconds() - LastCefMemTime > 1.0)
+	{
+		CachedCefMemMB = FWebNativeBrowserModule::Get().GetCefSubprocessMemoryMB();
+		LastCefMemTime = FPlatformTime::Seconds();
+	}
+
+	// Process memory (UE process, includes CEF subprocesses)
+	FPlatformMemoryStats MemStats = FPlatformMemory::GetStats();
+	const float UsedPhysicalMB = static_cast<float>(MemStats.UsedPhysical) / (1024.0f * 1024.0f);
+
+	// Rendering mode string — based on actual runtime state, not compile-time macros.
+	FString RenderMode;
+	if (Impl->bAcceleratedPaintEnabled)
+	{
+#if PLATFORM_LINUX && WN_USE_VULKAN_DMABUF
+		if (Impl->bAccelPaintEverSucceeded)
+		{
+			RenderMode = TEXT("DMA-BUF");
+		}
+		else
+		{
+			RenderMode = TEXT("DMA-BUF(ERR)");
+		}
+#else
+		RenderMode = TEXT("SharedTex");
+#endif
+	}
+	else
+	{
+		RenderMode = TEXT("CPU");
+	}
+
+	// Build line array
+	TArray<FString> Lines;
+	Lines.Reserve(6);
+	Lines.Add(FString::Printf(TEXT("CEF FPS:  %.1f"), Fps));
+	Lines.Add(FString::Printf(TEXT("Frames:  %d"), TotalFrames));
+	Lines.Add(FString::Printf(TEXT("View:    %dx%d"), CefViewSize.X, CefViewSize.Y));
+	Lines.Add(FString::Printf(TEXT("CEF Mem: %.1f MB"), CachedCefMemMB));
+	Lines.Add(FString::Printf(TEXT("Proc Mem:%.1f MB"), UsedPhysicalMB));
+	Lines.Add(FString::Printf(TEXT("Accel:   %s"), *RenderMode));
+
+	// Metrics
+	const FSlateFontInfo Font = FCoreStyle::GetDefaultFontStyle("Regular", 9);
+	const float LineHeight = 14.0f;
+	const float PadX = 6.0f;
+	const float PadY = 4.0f;
+	const float PanelWidth = 160.0f;
+	const float PanelHeight = Lines.Num() * LineHeight + PadY * 2;
+
+	// Draw semi-transparent background — fixed at bottom-left corner
+	const float PanelY = AllottedGeometry.GetLocalSize().Y - PanelHeight - 4.0f;
+	FSlateDrawElement::MakeBox(
+		OutDrawElements,
+		LayerId,
+		AllottedGeometry.ToPaintGeometry(FVector2D(PanelWidth, PanelHeight), FSlateLayoutTransform(FVector2D(4.0f, PanelY))),
+		FCoreStyle::Get().GetDefaultBrush(),
+		ESlateDrawEffect::None,
+		FLinearColor(0.0f, 0.0f, 0.0f, 0.65f));
+	++LayerId;
+
+	// Draw each line of text
+	for (int32 i = 0; i < Lines.Num(); ++i)
+	{
+		const FVector2D TextPos(PadX + 4.0f, PanelY + PadY + i * LineHeight);
+		FSlateDrawElement::MakeText(
+			OutDrawElements,
+			LayerId,
+			AllottedGeometry.ToPaintGeometry(FVector2D(PanelWidth - PadX * 2, LineHeight), FSlateLayoutTransform(TextPos)),
+			Lines[i],
+			Font,
+			ESlateDrawEffect::None,
+			FLinearColor(0.0f, 1.0f, 0.0f, 0.9f));  // green text
+	}
+	++LayerId;
+}
+
+void SWebNativeBrowser::DrawLicenseWatermark(const FGeometry& AllottedGeometry, FSlateWindowElementList& OutDrawElements, int32& LayerId) const
+{
+	const FWebNativeBrowserLicenseManager& LicenseMgr = FWebNativeBrowserLicenseManager::Get();
+	if (!LicenseMgr.ShouldShowWatermark())
+	{
+		return;
+	}
+
+	const FVector2D LocalSize = AllottedGeometry.GetLocalSize();
+	if (LocalSize.X < 10.0f || LocalSize.Y < 10.0f)
+	{
+		return;
+	}
+
+	const FString WatermarkText = LicenseMgr.GetWatermarkText();
+	const FString StatusText = LicenseMgr.GetStatusDescription();
+
+	// --- 1. 斜向重复水印 (铺满整个界面) ---
+	const FSlateFontInfo SmallFont = FCoreStyle::GetDefaultFontStyle(TEXT("Regular"), 14);
+	const float SpacingX = 300.0f;
+	const float SpacingY = 200.0f;
+	const float WatermarkAngle = -30.0f; // 倾斜角度 -30度
+	const FVector2D Center(LocalSize.X * 0.5f, LocalSize.Y * 0.5f);
+
+	// 构建旋转矩阵: 绕中心旋转
+	FSlateRenderTransform RotTransform(
+		FTransform2D(FQuat2D(FMath::DegreesToRadians(WatermarkAngle)), Center));
+
+	for (float Y = -LocalSize.Y; Y < LocalSize.Y * 2.0f; Y += SpacingY)
+	{
+		for (float X = -LocalSize.X; X < LocalSize.X * 2.0f; X += SpacingX)
+		{
+			FSlateDrawElement::MakeText(
+				OutDrawElements,
+				LayerId,
+				AllottedGeometry.ToPaintGeometry(LocalSize, FSlateLayoutTransform(FVector2D(X, Y)), RotTransform),
+				WatermarkText,
+				SmallFont,
+				ESlateDrawEffect::None,
+				FLinearColor(1.0f, 0.0f, 0.0f, 0.3f));
+		}
+	}
+	++LayerId;
+
+	// --- 2. 右下角授权状态框 ---
+	const FSlateFontInfo BoldFont = FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 9);
+	const float BoxW = 280.0f;
+	const float BoxH = 24.0f;
+	const FVector2D BoxPos(
+		FMath::Max(4.0f, LocalSize.X - BoxW - 6.0f),
+		FMath::Max(4.0f, LocalSize.Y - BoxH - 6.0f));
+
+	FSlateDrawElement::MakeBox(
+		OutDrawElements,
+		LayerId,
+		AllottedGeometry.ToPaintGeometry(FVector2D(BoxW, BoxH), FSlateLayoutTransform(BoxPos)),
+		FCoreStyle::Get().GetDefaultBrush(),
+		ESlateDrawEffect::None,
+		FLinearColor(0.0f, 0.0f, 0.0f, 0.75f));
+	++LayerId;
+
+	FSlateDrawElement::MakeText(
+		OutDrawElements,
+		LayerId,
+		AllottedGeometry.ToPaintGeometry(FVector2D(BoxW - 12.0f, BoxH - 12.0f), FSlateLayoutTransform(BoxPos + FVector2D(6.0f, 6.0f))),
+		StatusText,
+		BoldFont,
+		ESlateDrawEffect::None,
+		FLinearColor(1.0f, 0.8f, 0.0f, 1.0f));
+	++LayerId;
+}
+
+int32 SWebNativeBrowser::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements, int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const
+{
+	int32 NextLayerId = LayerId;
+
+	// 首帧未到达时，绘制加载占位界面
+	if (!bHasFirstFrame)
+	{
+		const FVector2D LocalSize = AllottedGeometry.GetLocalSize();
+
+		// 白色背景
+		FSlateDrawElement::MakeBox(
+			OutDrawElements,
+			NextLayerId,
+			AllottedGeometry.ToPaintGeometry(),
+			FAppStyle::GetBrush(TEXT("WhiteBrush")),
+			ESlateDrawEffect::None,
+			FLinearColor(0.95f, 0.95f, 0.95f, 1.0f));
+		++NextLayerId;
+
+		// 旋转加载圈
+		const double CurrentTime = FSlateApplication::Get().GetDeltaTime();
+		const float CircleRadius = FMath::Min(LocalSize.X, LocalSize.Y) * 0.06f;
+		const FVector2D Center = LocalSize * 0.5f;
+		constexpr int32 SegmentCount = 8;
+		const float AngleStep = 2.0f * PI / SegmentCount;
+
+		static double RotationAngle = 0.0;
+		RotationAngle += CurrentTime * 3.0f;
+
+		for (int32 i = 0; i < SegmentCount; ++i)
+		{
+			const float Angle = RotationAngle + i * AngleStep;
+			const FVector2D Offset(Center.X + FMath::Cos(Angle) * CircleRadius, Center.Y + FMath::Sin(Angle) * CircleRadius);
+			const float Alpha = 0.15f + 0.85f * (1.0f - static_cast<float>(i) / SegmentCount);
+			FSlateDrawElement::MakeBox(
+				OutDrawElements,
+				NextLayerId,
+				AllottedGeometry.ToPaintGeometry(FVector2D(CircleRadius * 0.25f, CircleRadius * 0.25f), FSlateLayoutTransform(Offset - FVector2D(CircleRadius * 0.125f, CircleRadius * 0.125f))),
+				FAppStyle::GetBrush(TEXT("WhiteBrush")),
+				ESlateDrawEffect::None,
+				FLinearColor(0.4f, 0.4f, 0.4f, Alpha));
+		}
+		++NextLayerId;
+
+		DrawPerformanceOverlay(AllottedGeometry, OutDrawElements, NextLayerId);
+		DrawLicenseWatermark(AllottedGeometry, OutDrawElements, NextLayerId);
+		return NextLayerId;
+	}
+
+	if (AcceleratedTexture && bHasAcceleratedFrame)
+	{
+		const TSharedRef<const SWebNativeBrowser> ThisRef = StaticCastSharedRef<const SWebNativeBrowser>(AsShared());
+		
+		FSlateDrawElement::MakeViewport(
+			OutDrawElements,
+			NextLayerId,
+			AllottedGeometry.ToPaintGeometry(),
+			StaticCastSharedRef<const ISlateViewport>(ThisRef),
+			ESlateDrawEffect::None,
+			FLinearColor::White);
+		++NextLayerId;
+	}
+	else if (Texture)
+	{
+		FSlateDrawElement::MakeBox(
+			OutDrawElements,
+			NextLayerId,
+			AllottedGeometry.ToPaintGeometry(),
+			&Brush,
+			ESlateDrawEffect::None,
+			FLinearColor::White);
+		++NextLayerId;
+	}
+
+	if (bDragImageVisible && DragImageTexture
+		&& DragImageDisplaySize.X > 0 && DragImageDisplaySize.Y > 0
+		&& ViewSize.X > 0 && ViewSize.Y > 0)
+	{
+		const FVector2D ViewToLocalScale(
+			AllottedGeometry.GetLocalSize().X / static_cast<float>(ViewSize.X),
+			AllottedGeometry.GetLocalSize().Y / static_cast<float>(ViewSize.Y));
+		const FVector2D DragLocalPosition = FVector2D(DragImagePosition - DragImageHotspot) * ViewToLocalScale;
+		const FVector2D DragLocalSize = FVector2D(DragImageDisplaySize) * ViewToLocalScale;
+		FSlateDrawElement::MakeBox(
+			OutDrawElements,
+			NextLayerId,
+			AllottedGeometry.ToPaintGeometry(DragLocalSize, FSlateLayoutTransform(DragLocalPosition)),
+			&DragImageBrush,
+			ESlateDrawEffect::None,
+			FLinearColor(1.0f, 1.0f, 1.0f, 0.78f));
+		++NextLayerId;
+	}
+
+	DrawPerformanceOverlay(AllottedGeometry, OutDrawElements, NextLayerId);
+
+	// 授权水印 - 在所有内容最上层渲染
+	DrawLicenseWatermark(AllottedGeometry, OutDrawElements, NextLayerId);
+
+	return NextLayerId;
+}
+
+FIntPoint SWebNativeBrowser::GetSize() const
+{
+	return AcceleratedTexture ? AcceleratedTextureSize : ViewSize;
+}
+
+FSlateShaderResource* SWebNativeBrowser::GetViewportRenderTargetTexture() const
+{
+	return AcceleratedTexture;
+}
+
+FVector2D SWebNativeBrowser::ComputeDesiredSize(float LayoutScaleMultiplier) const
+{
+	// Use GetSize() instead of ViewSize so the widget reports the stride-aligned
+	// texture width (e.g. 1920) rather than CEF's content width (e.g. 1883).
+	// This prevents a gap on the right side when DMA-BUF stride padding adds
+	// transparent columns that need to be rendered as widget area.
+	return FVector2D(GetSize());
+}
+
+void SWebNativeBrowser::Tick(const FGeometry& AllottedGeometry, const double InCurrentTime, const float InDeltaTime)
+{
+	SLeafWidget::Tick(AllottedGeometry, InCurrentTime, InDeltaTime);
+
+	// Use GetAbsoluteSize() instead of GetLocalSize() so that auto-resize
+	// always uses the widget's physical pixel footprint on screen.  This
+	// gives CEF the exact resolution it needs for 1:1 pixel mapping,
+	// independent of DPI scaling or Slate coordinate transforms.
+	const FIntPoint NewSize(
+		FMath::Max(1, FMath::RoundToInt(AllottedGeometry.GetAbsoluteSize().X)),
+		FMath::Max(1, FMath::RoundToInt(AllottedGeometry.GetAbsoluteSize().Y)));
+
+	if (bAutoResizeToWidget && PendingViewSize != NewSize)
+	{
+		PendingViewSize = NewSize;
+		LastResizeRequestTime = InCurrentTime;
+	}
+
+	if (bAutoResizeToWidget && LastResizeRequestTime > 0.0)
+	{
+		const double Elapsed = InCurrentTime - LastResizeRequestTime;
+		if (Elapsed >= ResizeDebounceDelaySeconds)
+		{
+			UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: resize debounce finished, applying %dx%d -> %dx%d."), ViewSize.X, ViewSize.Y, PendingViewSize.X, PendingViewSize.Y);
+			SetViewSize(PendingViewSize);
+			LastResizeRequestTime = 0.0;
+		}
+	}
+
+	if (bCpuRenderingFallbackRequested)
+	{
+		bCpuRenderingFallbackRequested = false;
+		RecreateBrowserInstance(false);
+		Invalidate(EInvalidateWidgetReason::Paint);
+		return;
+	}
+
+	FIntPoint RequestedAcceleratedTextureSize = FIntPoint::ZeroValue;
+	{
+		FScopeLock Lock(&AcceleratedTextureLock);
+		RequestedAcceleratedTextureSize = PendingAcceleratedTextureSize;
+		PendingAcceleratedTextureSize = FIntPoint::ZeroValue;
+	}
+
+	if (RequestedAcceleratedTextureSize.X > 0 && RequestedAcceleratedTextureSize.Y > 0 && RHIHelper)
+	{
+		CreateAcceleratedTexture(RequestedAcceleratedTextureSize.X, RequestedAcceleratedTextureSize.Y);
+	}
+
+#if PLATFORM_LINUX && WN_USE_VULKAN_DMABUF
+	// Poll async DMA-BUF copy fences with vkGetFenceStatus (non-blocking).
+	// When a fence signals, the corresponding temp VkImage/VkDeviceMemory/
+	// VkCommandBuffer are destroyed.  This replaces the old vkWaitForFences
+	// inside RHIRunOnQueue, which blocked the RHI thread and caused GPU
+	// deadlocks (DEVICE_LOST) when RHI had pending command buffers.
+	if (RHIHelper)
+	{
+		RHIHelper->ProcessAsyncDmaBufCleanup();
+	}
+
+	// No ResyncDmaBufLayout needed.
+	// The external CB does the full layout cycle: UNDEFINED → TRANSFER_DST →
+	// SHADER_READ_ONLY.  RHI's tracker still believes the texture is
+	// SRVGraphics, which matches the actual final GPU layout.  No RHI
+	// transition is needed — and adding one (Unknown/CopyDest→SRVGraphics)
+	// caused either checkerboard (Unknown=UNDEFINED discards data) or
+	// stalled the render pipeline (CopyDest conflicted with RHI's tracked
+	// SRVGraphics state).  bNeedsDmaBufLayoutResync is intentionally
+	// left false.
+#endif
+
+	// CEF performance monitor: periodically log the active CPU or GPU callback rate.
+	if (Impl && Impl->bShowPerformanceMonitor)
+	{
+		const double Now = FPlatformTime::Seconds();
+		const double Elapsed = Now - Impl->PerfMonitorLastLogTime;
+		if (Elapsed >= 60.0)  // Log every 60 seconds
+		{
+			Impl->PerfMonitorLastLogTime = Now;
+			double Fps = 0.0;
+			double Duration = 0.0;
+			int32 TotalFrames = 0;
+			int32 RecentFrames = 0;
+			Impl->GetPerfMonitorStats(Fps, TotalFrames, RecentFrames, Duration);
+			UE_LOG(LogWebNative, Display,
+				TEXT("WebNativeBrowser: [PerfMonitor] CEF FPS=%.1f (frames=%d in %.2fs), total frames=%d"),
+				Fps, RecentFrames, Duration, TotalFrames);
+		}
+	}
+
+	if (bHasAcceleratedFrame && Texture)
+	{
+		Texture->RemoveFromRoot();
+		Texture = nullptr;
+		TextureSize = FIntPoint::ZeroValue;
+		Brush.SetResourceObject(nullptr);
+	}
+
+	TArray<uint8> FrameData;
+	TArray<FIntRect> DirtyRects;
+	int32 FrameWidth = 0;
+	int32 FrameHeight = 0;
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->PumpPendingDrop();
+		Impl->DrainQueuedMessages(MessageDispatchBudgetPerFrame);
+		// 帧末自动 flush 排队的 UE→JS 消息（模拟 JS queueMicrotask 合批）
+		Impl->FlushMessagesToJS();
+		Impl->UpdateTextInputGeometry(AllottedGeometry);
+
+		bool bNewDragImageVisible = false;
+		FIntPoint NewDragImagePosition = FIntPoint::ZeroValue;
+		FIntPoint NewDragImageHotspot = FIntPoint::ZeroValue;
+		FIntPoint NewDragImageDisplaySize = FIntPoint::ZeroValue;
+		FIntPoint NewDragImagePixelSize = FIntPoint::ZeroValue;
+		TArray<uint8> NewDragImagePixels;
+		const bool bDragImageChanged = Impl->ConsumeDragVisualState(
+			bNewDragImageVisible,
+			NewDragImagePosition,
+			NewDragImageHotspot,
+			NewDragImageDisplaySize,
+			NewDragImagePixels,
+			NewDragImagePixelSize);
+		if (bDragImageChanged)
+		{
+			if (bNewDragImageVisible && NewDragImagePixels.Num() > 0)
+			{
+				UpdateDragTexture(MoveTemp(NewDragImagePixels), NewDragImagePixelSize);
+			}
+			else
+			{
+				ReleaseDragTexture();
+			}
+		}
+
+		bNewDragImageVisible = bNewDragImageVisible && DragImageTexture != nullptr;
+		if (!bNewDragImageVisible && bDragImageVisible)
+		{
+			ReleaseDragTexture();
+		}
+		if (bDragImageVisible != bNewDragImageVisible
+			|| DragImagePosition != NewDragImagePosition
+			|| DragImageHotspot != NewDragImageHotspot
+			|| DragImageDisplaySize != NewDragImageDisplaySize)
+		{
+			bDragImageVisible = bNewDragImageVisible;
+			DragImagePosition = NewDragImagePosition;
+			DragImageHotspot = NewDragImageHotspot;
+			DragImageDisplaySize = NewDragImageDisplaySize;
+			Invalidate(EInvalidateWidgetReason::Paint);
+		}
+	}
+
+	if (Impl && Impl->ConsumeFrame(FrameData, FrameWidth, FrameHeight, DirtyRects))
+	{
+		UpdateTexture(MoveTemp(FrameData), FrameWidth, FrameHeight, MoveTemp(DirtyRects));
+		Invalidate(EInvalidateWidgetReason::Paint);
+	}
+
+	// On Linux with shared-texture accelerated rendering, CEF requires
+	// the host to issue BeginFrame requests. Without this, CEF's GPU
+	// process never produces frames -> OnAcceleratedPaint never fires.
+#if PLATFORM_LINUX
+	if (Impl)
+	{
+		Impl->PumpExternalBeginFrame();
+	}
+#endif
+#endif
+
+	if (bEnableMouseTransparency && bHasAcceleratedFrame && FSlateApplication::IsInitialized())
+	{
+		const FVector2D CursorPosition = FSlateApplication::Get().GetCursorPos();
+		if (AllottedGeometry.IsUnderLocation(CursorPosition))
+		{
+			uint8 PrefetchedAlpha = 255;
+			ReadAcceleratedHitTestAlpha(GetBrowserPoint(AllottedGeometry, CursorPosition), PrefetchedAlpha, true);
+		}
+	}
+
+	// Mark that the first accelerated frame has been received.
+	if (bHasAcceleratedFrame && bAcceptsInput && FSlateApplication::IsInitialized())
+	{
+		static bool bFocusClaimed = false;
+		if (!bFocusClaimed)
+		{
+			bFocusClaimed = true;
+		}
+	}
+
+	if (bAcceleratedFrameDirty || bHasAcceleratedFrame)
+	{
+		bAcceleratedFrameDirty = false;
+		Invalidate(EInvalidateWidgetReason::Paint);
+	}
+}
+
+FReply SWebNativeBrowser::OnFocusReceived(const FGeometry& MyGeometry, const FFocusEvent& InFocusEvent)
+{
+	GActiveWebView = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->SendFocus(true);
+	}
+#endif
+	return FReply::Handled();
+}
+
+void SWebNativeBrowser::OnFocusLost(const FFocusEvent& InFocusEvent)
+{
+	if (GActiveWebView.Pin().Get() == this)
+	{
+		GActiveWebView.Reset();
+	}
+	CapturedMouseButtonMask = 0;
+
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->CancelDragging();
+		Impl->SendFocus(false);
+		// OSR模式下CEF收不到系统焦点丢失事件, 注入blur让网页清空按键状态
+		Impl->ExecuteJavaScript(GResetInputJS);
+	}
+#endif
+}
+
+FReply SWebNativeBrowser::OnMouseButtonDown(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent)
+{
+	if (!bAcceptsInput)
+	{
+		return FReply::Unhandled();
+	}
+	if (!MyGeometry.IsUnderLocation(MouseEvent.GetScreenSpacePosition()))
+	{
+		return FReply::Unhandled();
+	}
+
+	if (ShouldMouseEventPassThrough(MyGeometry, MouseEvent, true))
+	{
+#if WITH_WN
+		// 鼠标穿透到 UE 场景时，通知网页失焦以关闭弹出面板
+		if (Impl)
+		{
+			Impl->ExecuteJavaScript(TEXT("window.dispatchEvent(new Event('blur'));document.dispatchEvent(new Event('focusout'));"));
+		}
+#endif
+		if (GEngine && GEngine->GameViewport)
+		{
+			if (TSharedPtr<SViewport> VP = GEngine->GameViewport->GetGameViewportWidget())
+			{
+				FReply Reply = VP->OnMouseButtonDown(VP->GetCachedGeometry(), MouseEvent);
+				if (Reply.IsEventHandled())
+				{
+					FWebNativeBrowserInputPreProcessor::TryFocusGameViewport(FSlateApplication::Get(), MouseEvent);
+				}
+				return Reply;
+			}
+		}
+		return FReply::Unhandled();
+	}
+
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->CancelImeCompositionOnMouseClick();
+		Impl->SendFocus(true);
+	}
+#endif
+	if (bAutoFocusOnMouseDown)
+	{
+		GActiveWebView = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
+	}
+
+	CapturedMouseButtonMask |= GetMouseButtonCaptureMask(MouseEvent.GetEffectingButton());
+	SendMouseClick(MyGeometry, MouseEvent, false, 1);
+	return MakeInputHandledReply();
+}
+
+FReply SWebNativeBrowser::OnMouseButtonDoubleClick(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent)
+{
+	if (!bAcceptsInput)
+	{
+		return FReply::Unhandled();
+	}
+	if (ShouldMouseEventPassThrough(MyGeometry, MouseEvent, true))
+	{
+		if (GEngine && GEngine->GameViewport)
+		{
+			if (TSharedPtr<SViewport> VP = GEngine->GameViewport->GetGameViewportWidget())
+			{
+				FReply Reply = VP->OnMouseButtonDoubleClick(VP->GetCachedGeometry(), MouseEvent);
+				if (Reply.IsEventHandled())
+				{
+					FWebNativeBrowserInputPreProcessor::TryFocusGameViewport(FSlateApplication::Get(), MouseEvent);
+				}
+				return Reply;
+			}
+		}
+		return FReply::Unhandled();
+	}
+
+	CapturedMouseButtonMask |= GetMouseButtonCaptureMask(MouseEvent.GetEffectingButton());
+	SendMouseClick(MyGeometry, MouseEvent, false, 2);
+	return MakeInputHandledReply();
+}
+
+FReply SWebNativeBrowser::OnMouseButtonUp(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent)
+{
+	if (!bAcceptsInput)
+	{
+		return FReply::Unhandled();
+	}
+
+	const uint8 ButtonMask = GetMouseButtonCaptureMask(MouseEvent.GetEffectingButton());
+	const bool bWasCapturedByWebView = ButtonMask != 0 && (CapturedMouseButtonMask & ButtonMask) != 0;
+	bool bIsCompletingDrag = false;
+#if WITH_WN
+	bIsCompletingDrag = MouseEvent.GetEffectingButton() == EKeys::LeftMouseButton && Impl && Impl->IsDragging();
+#endif
+	if (!bWasCapturedByWebView && !bIsCompletingDrag && ShouldMouseEventPassThrough(MyGeometry, MouseEvent, true))
+	{
+		if (GEngine && GEngine->GameViewport)
+		{
+			if (TSharedPtr<SViewport> VP = GEngine->GameViewport->GetGameViewportWidget())
+			{
+				return VP->OnMouseButtonUp(VP->GetCachedGeometry(), MouseEvent);
+			}
+		}
+		return FReply::Unhandled();
+	}
+
+	SendMouseClick(MyGeometry, MouseEvent, true, 1);
+	CapturedMouseButtonMask &= ~ButtonMask;
+	return CapturedMouseButtonMask == 0
+		? FReply::Handled().ReleaseMouseCapture()
+		: MakeInputHandledReply();
+}
+
+FReply SWebNativeBrowser::OnMouseMove(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent)
+{
+	if (!bAcceptsInput)
+	{
+		return FReply::Unhandled();
+	}
+
+	// When a UMG widget (EditableText, Button, etc.) is layered on top of
+	// the webview, Slate routes OnMouseMove to the UMG widget first.  Many
+	// UMG widgets (especially SEditableText before it has focus) return
+	// FReply::Unhandled from OnMouseMove, causing Slate to forward the
+	// move event to us (the webview below).  If we process the move here
+	// we may interfere with focus / interaction — let the UMG widget own
+	// the event exclusively.
+	if (CapturedMouseButtonMask == 0 &&
+		HasOverlayWidgetAtPosition(StaticCastSharedRef<SWebNativeBrowser>(AsShared()), MouseEvent.GetScreenSpacePosition()))
+	{
+		return FReply::Unhandled();
+	}
+
+	// Slate can report no pressed buttons on the final move before OnMouseButtonUp.
+	// Only an explicit button-up, focus loss or capture loss may finish the drag.
+	if (CapturedMouseButtonMask == 0 && ShouldMouseEventPassThrough(MyGeometry, MouseEvent))
+	{
+		if (GEngine && GEngine->GameViewport)
+		{
+			if (TSharedPtr<SViewport> VP = GEngine->GameViewport->GetGameViewportWidget())
+			{
+				return VP->OnMouseMove(VP->GetCachedGeometry(), MouseEvent);
+			}
+		}
+		return FReply::Unhandled();
+	}
+
+	SendMouseMove(MyGeometry, MouseEvent, false);
+	return CapturedMouseButtonMask != 0
+		? FReply::Handled().CaptureMouse(AsShared())
+		: FReply::Handled();
+}
+
+void SWebNativeBrowser::OnMouseLeave(const FPointerEvent& MouseEvent)
+{
+	bool bSendLeave = CapturedMouseButtonMask == 0;
+#if WITH_WN
+	if (Impl && Impl->IsDragging())
+	{
+		bSendLeave = false;
+	}
+#endif
+	SendMouseMove(GetTickSpaceGeometry(), MouseEvent, bSendLeave);
+	SLeafWidget::OnMouseLeave(MouseEvent);
+}
+
+void SWebNativeBrowser::OnMouseCaptureLost(const FCaptureLostEvent& CaptureLostEvent)
+{
+	CapturedMouseButtonMask = 0;
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->CancelDragging(true);
+	}
+#endif
+}
+
+FReply SWebNativeBrowser::OnMouseWheel(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent)
+{
+	if (!bAcceptsInput)
+	{
+		return FReply::Unhandled();
+	}
+
+	if (ShouldMouseEventPassThrough(MyGeometry, MouseEvent, true))
+	{
+		if (GEngine && GEngine->GameViewport)
+		{
+			if (TSharedPtr<SViewport> VP = GEngine->GameViewport->GetGameViewportWidget())
+			{
+				return VP->OnMouseWheel(VP->GetCachedGeometry(), MouseEvent);
+			}
+		}
+		return FReply::Unhandled();
+	}
+
+	if (MouseEvent.IsControlDown() && !bCtrlScale)
+	{
+		return FReply::Handled();
+	}
+
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->SendMouseWheel(GetBrowserPoint(MyGeometry, MouseEvent.GetScreenSpacePosition()), GetMouseModifiers(MouseEvent), MouseEvent.GetWheelDelta());
+	}
+#endif
+	return FReply::Handled();
+}
+
+FCursorReply SWebNativeBrowser::OnCursorQuery(const FGeometry& MyGeometry, const FPointerEvent& CursorEvent) const
+{
+	// If a UMG widget is painted on top of the webview, let Slate query
+	// that widget's cursor type instead of CEF's (e.g. I-beam for text fields).
+	if (HasOverlayWidgetAtPosition(
+			StaticCastSharedRef<SWebNativeBrowser>(const_cast<SWebNativeBrowser*>(this)->AsShared()),
+			CursorEvent.GetScreenSpacePosition()))
+	{
+		return FCursorReply::Unhandled();
+	}
+
+#if WITH_WN
+	if (Impl)
+	{
+		return FCursorReply::Cursor(Impl->GetCurrentCursorType());
+	}
+#endif
+	return FCursorReply::Unhandled();
+}
+
+FReply SWebNativeBrowser::OnKeyDown(const FGeometry& MyGeometry, const FKeyEvent& InKeyEvent)
+{
+	if (!bAcceptsInput)
+	{
+		return FReply::Unhandled();
+	}
+
+	if (InKeyEvent.IsControlDown() && InKeyEvent.GetKey() == EKeys::F12)
+	{
+		ToggleDevTools();
+		return FReply::Handled();
+	}
+
+	if (InKeyEvent.GetKey() == EKeys::F5)
+	{
+		if (bKeyboardF5)
+		{
+#if WITH_WN
+			if (Impl)
+			{
+				Impl->Reload(InKeyEvent.IsShiftDown() || InKeyEvent.IsControlDown());
+			}
+#endif
+		}
+		return FReply::Handled();
+	}
+
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->SendKey(InKeyEvent, false);
+	}
+#endif
+	return FReply::Handled();
+}
+
+FReply SWebNativeBrowser::OnKeyUp(const FGeometry& MyGeometry, const FKeyEvent& InKeyEvent)
+{
+	if (!bAcceptsInput)
+	{
+		return FReply::Unhandled();
+	}
+
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->SendKey(InKeyEvent, true);
+	}
+#endif
+	return FReply::Handled();
+}
+
+FReply SWebNativeBrowser::OnKeyChar(const FGeometry& MyGeometry, const FCharacterEvent& InCharacterEvent)
+{
+	if (!bAcceptsInput)
+	{
+		return FReply::Unhandled();
+	}
+
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->SendChar(InCharacterEvent);
+	}
+#endif
+	return FReply::Handled();
+}
+
+FReply SWebNativeBrowser::OnTouchStarted(const FGeometry& MyGeometry, const FPointerEvent& InTouchEvent)
+{
+	if (!bAcceptsInput)
+	{
+		return FReply::Unhandled();
+	}
+	if (!MyGeometry.IsUnderLocation(InTouchEvent.GetScreenSpacePosition()))
+	{
+		return FReply::Unhandled();
+	}
+
+	if (ShouldMouseEventPassThrough(MyGeometry, InTouchEvent, true))
+	{
+#if WITH_WN
+		if (Impl)
+		{
+			Impl->ExecuteJavaScript(TEXT("window.dispatchEvent(new Event('blur'));document.dispatchEvent(new Event('focusout'));"));
+		}
+#endif
+		if (GEngine && GEngine->GameViewport)
+		{
+			if (TSharedPtr<SViewport> VP = GEngine->GameViewport->GetGameViewportWidget())
+			{
+				FReply Reply = VP->OnTouchStarted(VP->GetCachedGeometry(), InTouchEvent);
+				if (Reply.IsEventHandled())
+				{
+					FWebNativeBrowserInputPreProcessor::TryFocusGameViewport(FSlateApplication::Get(), InTouchEvent);
+				}
+				return Reply;
+			}
+		}
+		return FReply::Unhandled();
+	}
+
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->SendFocus(true);
+		Impl->SendTouchEvent(
+			GetBrowserPoint(MyGeometry, InTouchEvent.GetScreenSpacePosition()),
+			InTouchEvent.GetPointerIndex(),
+			InTouchEvent.GetTouchForce(),
+			CEF_TET_PRESSED,
+			GetMouseModifiers(InTouchEvent));
+	}
+#endif
+	GActiveWebView = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
+	return MakeInputHandledReply();
+}
+
+FReply SWebNativeBrowser::OnTouchMoved(const FGeometry& MyGeometry, const FPointerEvent& InTouchEvent)
+{
+	if (!bAcceptsInput)
+	{
+		return FReply::Unhandled();
+	}
+	if (!MyGeometry.IsUnderLocation(InTouchEvent.GetScreenSpacePosition()))
+	{
+		return FReply::Unhandled();
+	}
+
+	if (ShouldMouseEventPassThrough(MyGeometry, InTouchEvent, false))
+	{
+		if (GEngine && GEngine->GameViewport)
+		{
+			if (TSharedPtr<SViewport> VP = GEngine->GameViewport->GetGameViewportWidget())
+			{
+				return VP->OnTouchMoved(VP->GetCachedGeometry(), InTouchEvent);
+			}
+		}
+		return FReply::Unhandled();
+	}
+
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->SendTouchEvent(
+			GetBrowserPoint(MyGeometry, InTouchEvent.GetScreenSpacePosition()),
+			InTouchEvent.GetPointerIndex(),
+			InTouchEvent.GetTouchForce(),
+			CEF_TET_MOVED,
+			GetMouseModifiers(InTouchEvent));
+	}
+#endif
+	return MakeInputHandledReply();
+}
+
+FReply SWebNativeBrowser::OnTouchEnded(const FGeometry& MyGeometry, const FPointerEvent& InTouchEvent)
+{
+	if (!bAcceptsInput)
+	{
+		return FReply::Unhandled();
+	}
+	if (!MyGeometry.IsUnderLocation(InTouchEvent.GetScreenSpacePosition()))
+	{
+		return FReply::Unhandled();
+	}
+
+	if (ShouldMouseEventPassThrough(MyGeometry, InTouchEvent, true))
+	{
+		if (GEngine && GEngine->GameViewport)
+		{
+			if (TSharedPtr<SViewport> VP = GEngine->GameViewport->GetGameViewportWidget())
+			{
+				return VP->OnTouchEnded(VP->GetCachedGeometry(), InTouchEvent);
+			}
+		}
+		return FReply::Unhandled();
+	}
+
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->SendTouchEvent(
+			GetBrowserPoint(MyGeometry, InTouchEvent.GetScreenSpacePosition()),
+			InTouchEvent.GetPointerIndex(),
+			0.0f,
+			CEF_TET_RELEASED,
+			GetMouseModifiers(InTouchEvent));
+	}
+#endif
+	return MakeInputHandledReply();
+}
+
+FReply SWebNativeBrowser::OnTouchForceChanged(const FGeometry& MyGeometry, const FPointerEvent& InTouchEvent)
+{
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->SendTouchEvent(
+			GetBrowserPoint(MyGeometry, InTouchEvent.GetScreenSpacePosition()),
+			InTouchEvent.GetPointerIndex(),
+			InTouchEvent.GetTouchForce(),
+			CEF_TET_MOVED,
+			GetMouseModifiers(InTouchEvent));
+	}
+#endif
+	return FReply::Handled();
+}
+
+void SWebNativeBrowser::CreateTexture(int32 InWidth, int32 InHeight)
+{
+	if (Texture)
+	{
+		Texture->RemoveFromRoot();
+		Texture = nullptr;
+	}
+
+	Texture = UTexture2D::CreateTransient(InWidth, InHeight, PF_B8G8R8A8);
+	Texture->NeverStream = true;
+	Texture->SRGB = true;
+	Texture->AddToRoot();
+	Texture->UpdateResource();
+
+	TextureSize = FIntPoint(InWidth, InHeight);
+	Brush.SetResourceObject(Texture);
+	Brush.ImageSize = FVector2D(TextureSize);
+}
+
+void SWebNativeBrowser::UpdateDragTexture(TArray<uint8>&& PixelData, const FIntPoint& PixelSize)
+{
+	const int64 ExpectedBytes = static_cast<int64>(PixelSize.X) * static_cast<int64>(PixelSize.Y) * 4;
+	if (PixelSize.X <= 0 || PixelSize.Y <= 0 || ExpectedBytes <= 0
+		|| ExpectedBytes > FAMaxDragImageBytes || PixelData.Num() != ExpectedBytes)
+	{
+		ReleaseDragTexture();
+		return;
+	}
+
+	ReleaseDragTexture();
+	DragImageTexture = UTexture2D::CreateTransient(PixelSize.X, PixelSize.Y, PF_B8G8R8A8);
+	if (!DragImageTexture || !DragImageTexture->GetPlatformData() || DragImageTexture->GetPlatformData()->Mips.Num() == 0)
+	{
+		ReleaseDragTexture();
+		return;
+	}
+
+	DragImageTexture->NeverStream = true;
+	DragImageTexture->SRGB = true;
+	FTexture2DMipMap& Mip = DragImageTexture->GetPlatformData()->Mips[0];
+	void* Destination = Mip.BulkData.Lock(LOCK_READ_WRITE);
+	FMemory::Memcpy(Destination, PixelData.GetData(), PixelData.Num());
+	Mip.BulkData.Unlock();
+	DragImageTexture->AddToRoot();
+	DragImageTexture->UpdateResource();
+
+	DragImagePixelSize = PixelSize;
+	DragImageBrush.SetResourceObject(DragImageTexture);
+	DragImageBrush.ImageSize = FVector2D(PixelSize);
+}
+
+void SWebNativeBrowser::ReleaseDragTexture()
+{
+	bDragImageVisible = false;
+	DragImageBrush.SetResourceObject(nullptr);
+	DragImagePixelSize = FIntPoint::ZeroValue;
+	if (DragImageTexture)
+	{
+		DragImageTexture->RemoveFromRoot();
+		DragImageTexture = nullptr;
+	}
+}
+
+TSharedPtr<FThreadSafeCounter, ESPMode::ThreadSafe> SWebNativeBrowser::AcquireCpuUploadBuffer(int32 Size, uint8*& OutData)
+{
+	for (int32 i = 0; i < CpuUploadPoolSize; ++i)
+	{
+		if (CpuUploadSlots[i].InUse->GetValue() == 0)
+		{
+			CpuUploadSlots[i].InUse->Set(1);
+			WN_SETNUM_UNINITIALIZED_NO_SHRINK(CpuUploadSlots[i].Buffer, Size);
+			OutData = CpuUploadSlots[i].Buffer.GetData();
+			return CpuUploadSlots[i].InUse;
+		}
+	}
+	// All pool slots are in-flight (rare with 60fps + 4 slots) – fall back to Malloc
+	OutData = static_cast<uint8*>(FMemory::Malloc(Size));
+	return nullptr;
+}
+
+
+void SWebNativeBrowser::UpdateTexture(TArray<uint8>&& FrameData, int32 InWidth, int32 InHeight, TArray<FIntRect>&& DirtyRects)
+{
+	if (FrameData.Num() != InWidth * InHeight * 4)
+	{
+		return;
+	}
+
+	bHasFirstFrame = true;
+
+	const bool bNeedsFullUpload = !Texture || TextureSize.X != InWidth || TextureSize.Y != InHeight || DirtyRects.Num() == 0;
+	if (!Texture || TextureSize.X != InWidth || TextureSize.Y != InHeight)
+	{
+		CreateTexture(InWidth, InHeight);
+	}
+
+	if (bEnableMouseTransparency)
+	{
+		StoreHitTestAlpha(FrameData, InWidth, InHeight, bNeedsFullUpload ? TArray<FIntRect>() : DirtyRects);
+	}
+
+	TArray<FIntRect> ValidDirtyRects;
+	int64 DirtyArea = 0;
+	if (!bNeedsFullUpload)
+	{
+		for (const FIntRect& DirtyRect : DirtyRects)
+		{
+			const int32 MinX = FMath::Clamp(DirtyRect.Min.X, 0, InWidth);
+			const int32 MinY = FMath::Clamp(DirtyRect.Min.Y, 0, InHeight);
+			const int32 MaxX = FMath::Clamp(DirtyRect.Max.X, 0, InWidth);
+			const int32 MaxY = FMath::Clamp(DirtyRect.Max.Y, 0, InHeight);
+			if (MaxX > MinX && MaxY > MinY)
+			{
+				const FIntRect ClampedRect(MinX, MinY, MaxX, MaxY);
+				ValidDirtyRects.Add(ClampedRect);
+				DirtyArea += static_cast<int64>(ClampedRect.Width()) * static_cast<int64>(ClampedRect.Height());
+			}
+		}
+	}
+
+	const double DirtyAreaRatio = static_cast<double>(DirtyArea) / static_cast<double>(FMath::Max(1, InWidth * InHeight));
+	const bool bUseFullUpload = bNeedsFullUpload
+		|| ValidDirtyRects.Num() == 0
+		|| ValidDirtyRects.Num() > FAMaxPartialUploadRects
+		|| DirtyAreaRatio > FAMaxPartialUploadAreaRatio;
+
+	if (bUseFullUpload)
+	{
+		uint8* UploadData = nullptr;
+		TSharedPtr<FThreadSafeCounter, ESPMode::ThreadSafe> InUseCounter = AcquireCpuUploadBuffer(FrameData.Num(), UploadData);
+		FMemory::Memcpy(UploadData, FrameData.GetData(), FrameData.Num());
+
+		FUpdateTextureRegion2D* Region = new FUpdateTextureRegion2D(0, 0, 0, 0, InWidth, InHeight);
+		Texture->UpdateTextureRegions(
+			0,
+			1,
+			Region,
+			InWidth * 4,
+			4,
+			UploadData,
+			[InUseCounter](uint8* SrcData, const FUpdateTextureRegion2D* Regions)
+			{
+				if (InUseCounter.IsValid())
+				{
+					InUseCounter->Decrement();
+				}
+				else
+				{
+					FMemory::Free(SrcData);
+				}
+				delete Regions;
+			});
+		return;
+	}
+
+	// Pooled path: allocate one contiguous buffer for all dirty rects.
+	// Malloc fallback: each rect gets its own allocation (only when all 4 slots busy).
+	int32 TotalUploadSize = 0;
+	for (const FIntRect& DirtyRect : ValidDirtyRects)
+	{
+		TotalUploadSize += DirtyRect.Width() * DirtyRect.Height() * 4;
+	}
+	uint8* PoolBuffer = nullptr;
+	TSharedPtr<FThreadSafeCounter, ESPMode::ThreadSafe> InUseCounter = AcquireCpuUploadBuffer(TotalUploadSize, PoolBuffer);
+	const bool bIsPooled = InUseCounter.IsValid();
+
+	if (!bIsPooled)
+	{
+		// Pool exhausted, the unused TotalUploadSize Malloc from AcquireCpuUploadBuffer
+		// must be freed now – each rect will get its own independent Malloc below.
+		FMemory::Free(PoolBuffer);
+		PoolBuffer = nullptr;
+	}
+
+	if (bIsPooled && ValidDirtyRects.Num() > 1)
+	{
+		// Bump refcount: one Decrement per rect, slot freed when all N fire
+		for (int32 i = 1; i < ValidDirtyRects.Num(); ++i)
+		{
+			InUseCounter->Increment();
+		}
+	}
+
+	int32 UploadOffset = 0;
+	for (const FIntRect& DirtyRect : ValidDirtyRects)
+	{
+		const int32 RectWidth = DirtyRect.Width();
+		const int32 RectHeight = DirtyRect.Height();
+		const int32 UploadPitch = RectWidth * 4;
+		const int32 RectSize = UploadPitch * RectHeight;
+		uint8* UploadData;
+		if (bIsPooled)
+		{
+			UploadData = PoolBuffer + UploadOffset;
+			UploadOffset += RectSize;
+		}
+		else
+		{
+			// Malloc fallback: each rect independently allocated & freed by cleanup lambda
+			UploadData = static_cast<uint8*>(FMemory::Malloc(RectSize));
+		}
+
+		for (int32 Row = 0; Row < RectHeight; ++Row)
+		{
+			const uint8* SrcRow = FrameData.GetData() + (((DirtyRect.Min.Y + Row) * InWidth + DirtyRect.Min.X) * 4);
+			uint8* DstRow = UploadData + Row * UploadPitch;
+			FMemory::Memcpy(DstRow, SrcRow, UploadPitch);
+		}
+
+		FUpdateTextureRegion2D* Region = new FUpdateTextureRegion2D(
+			DirtyRect.Min.X, DirtyRect.Min.Y, 0, 0, RectWidth, RectHeight);
+		Texture->UpdateTextureRegions(
+			0,
+			1,
+			Region,
+			UploadPitch,
+			4,
+			UploadData,
+			[InUseCounter](uint8* SrcData, const FUpdateTextureRegion2D* Regions)
+			{
+				if (InUseCounter.IsValid())
+				{
+					InUseCounter->Decrement();
+				}
+				else
+				{
+					FMemory::Free(SrcData);
+				}
+				delete Regions;
+		});
+	}
+}
+
+bool SWebNativeBrowser::CreateAcceleratedTexture(int32 InWidth, int32 InHeight)
+{
+	if (!RHIHelper || InWidth <= 0 || InHeight <= 0)
+	{
+		return false;
+	}
+
+	FScopeLock Lock(&AcceleratedTextureLock);
+	if (AcceleratedTexture && AcceleratedTextureSize == FIntPoint(InWidth, InHeight))
+	{
+		return true;
+	}
+
+	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: CreateAcceleratedTexture %dx%d (old=%dx%d)."),
+		InWidth, InHeight,
+		AcceleratedTextureSize.X, AcceleratedTextureSize.Y);
+
+	FSlateTexture2DRHIRef* OldTexture = AcceleratedTexture;
+	if (OldTexture)
+	{
+		RHIHelper->ReleaseTexture(OldTexture);
+	}
+
+	AcceleratedTexture = RHIHelper->CreateTexture(FIntPoint(InWidth, InHeight));
+	AcceleratedTextureSize = AcceleratedTexture ? FIntPoint(InWidth, InHeight) : FIntPoint::ZeroValue;
+	bHasAcceleratedFrame = false;
+	bAcceleratedFrameDirty = false;
+	ResetHitTestAlphaCache();
+	if (!AcceleratedTexture)
+	{
+		UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: failed to create accelerated texture %dx%d."), InWidth, InHeight);
+	}
+	else
+	{
+		UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: accelerated texture created %dx%d."), InWidth, InHeight);
+	}
+	return AcceleratedTexture != nullptr;
+}
+
+void SWebNativeBrowser::ReleaseAcceleratedTexture()
+{
+	FScopeLock Lock(&AcceleratedTextureLock);
+	if (RHIHelper)
+	{
+		RHIHelper->ReleaseTexture(AcceleratedTexture);
+	}
+	else
+	{
+		AcceleratedTexture = nullptr;
+	}
+
+	AcceleratedTextureSize = FIntPoint::ZeroValue;
+	bHasAcceleratedFrame = false;
+	bAcceleratedFrameDirty = false;
+	ResetHitTestAlphaCache();
+}
+
+#if PLATFORM_WINDOWS
+bool SWebNativeBrowser::CopyAcceleratedFrame(void* SharedHandle, int32 InWidth, int32 InHeight, TArray<FIntRect>&& DirtyRects, bool& bOutRetryLater)
+{
+	bOutRetryLater = false;
+	if (!SharedHandle || InWidth <= 0 || InHeight <= 0 || !RHIHelper)
+	{
+		static bool bLogged = false;
+		if (!bLogged)
+		{
+			bLogged = true;
+			UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: CopyAcceleratedFrame early-out: handle=%p %dx%d helper=%d"),
+				SharedHandle, InWidth, InHeight, RHIHelper ? 1 : 0);
+		}
+		return false;
+	}
+
+	{
+		FScopeLock Lock(&AcceleratedTextureLock);
+		if (!AcceleratedTexture || AcceleratedTextureSize != FIntPoint(InWidth, InHeight))
+		{
+			PendingAcceleratedTextureSize = FIntPoint(InWidth, InHeight);
+			bOutRetryLater = true;
+			static bool bLogged2 = false;
+			if (!bLogged2)
+			{
+				bLogged2 = true;
+				UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: CopyAcceleratedFrame texture not ready: %dx%d (current size=%dx%d), requested resize"),
+					InWidth, InHeight, AcceleratedTextureSize.X, AcceleratedTextureSize.Y);
+			}
+			return false;
+		}
+	}
+
+	const ERHIInterfaceType RHIType = GDynamicRHI ? GDynamicRHI->GetInterfaceType() : ERHIInterfaceType::Hidden;
+	const FIntRect FullFrameRect(0, 0, InWidth, InHeight);
+
+	// CEF recycles the shared-texture kernel handle when OnAcceleratedPaint returns.
+	// Duplicate it now on the CEF IPC thread so the copy below can safely use it.
+	void* DuplicatedHandle = RHIHelper->DuplicateSharedHandle(SharedHandle);
+	if (!DuplicatedHandle)
+	{
+		static bool bLogged = false;
+		if (!bLogged)
+		{
+			bLogged = true;
+			UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: DuplicateSharedHandle failed"));
+		}
+		return false;
+	}
+
+	// Both D3D11 and D3D12 RHI copy synchronously on the CEF IPC thread using the
+	// private D3D11 device. For D3D12 RHI the destination is opened via the NT
+	// shared handle created from the UE D3D12 texture; this avoids submitting work
+	// into UE's D3D12 command queue and corrupting its state tracking.
+	const bool bCopied = RHIHelper->CopySharedTextureSync(AcceleratedTexture, DuplicatedHandle, FullFrameRect);
+	RHIHelper->CloseSharedHandle(DuplicatedHandle);
+
+	if (!bCopied)
+	{
+		static int32 FailCount = 0;
+		if ((++FailCount) % 60 == 1)
+		{
+			UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: CopyAcceleratedFrame CopySharedTextureSync FAILED, count=%d, RHI=%d, %dx%d"),
+				FailCount, (int32)RHIType, InWidth, InHeight);
+		}
+		return false;
+	}
+
+	bHasAcceleratedFrame = true;
+	bHasFirstFrame = true;
+	bAcceleratedFrameDirty = true;
+	InvalidateAcceleratedHitTestAlpha(DirtyRects, FIntPoint(InWidth, InHeight));
+	return true;
+}
+#endif // PLATFORM_WINDOWS
+
+#if PLATFORM_LINUX && WN_USE_VULKAN_DMABUF
+bool SWebNativeBrowser::CopyAcceleratedFrame(const FWebNativeLinuxDmaBufFrame& Frame, int32 InWidth, int32 InHeight, TArray<FIntRect>&& DirtyRects, bool& bOutRetryLater)
+{
+	bOutRetryLater = false;
+	if (Frame.Planes.IsEmpty() || InWidth <= 0 || InHeight <= 0 || !RHIHelper)
+	{
+		return false;
+	}
+
+	// Persistent texture pattern (mirrors Windows):
+	//   1. Check if a persistent AcceleratedTexture exists and matches ContentSize.
+	//   2. If not, set PendingAcceleratedTextureSize → Tick calls CreateAcceleratedTexture.
+	//   3. If yes, call CopyDmaBufToTexture (mmap + RHIUpdateTexture2D).
+	FIntPoint ContentSize(InWidth, InHeight);
+	{
+		FScopeLock Lock(&AcceleratedTextureLock);
+		if (!AcceleratedTexture || AcceleratedTextureSize != ContentSize)
+		{
+			PendingAcceleratedTextureSize = ContentSize;
+			bOutRetryLater = true;
+			static bool bLoggedOnce = false;
+			if (!bLoggedOnce)
+			{
+				bLoggedOnce = true;
+				UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: CopyAcceleratedFrame (Vulkan DMA-BUF) texture not ready: %dx%d (current size=%dx%d), requesting resize."),
+					InWidth, InHeight, AcceleratedTextureSize.X, AcceleratedTextureSize.Y);
+			}
+			return false;
+		}
+	}
+
+	// Plan D: upload DMA-BUF content into the persistent HOST_VISIBLE texture
+	// via mmap + direct vkMapMemory memcpy. This bypasses UE's FStagingManager
+	// entirely (no staging buffer pool growth / memory leak) and avoids any
+	// external VkCommandBuffer submission (which caused Xid 13 on NVIDIA).
+	if (!RHIHelper->UploadDmaBufToHostImage(Frame, AcceleratedTexture, ContentSize))
+	{
+		static int32 FailCount = 0;
+		if ((++FailCount) % 60 == 1)
+		{
+			UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: CopyAcceleratedFrame UploadDmaBufToHostImage FAILED, count=%d, %dx%d"),
+				FailCount, InWidth, InHeight);
+		}
+		return false;
+	}
+
+	bHasAcceleratedFrame = true;
+	bHasFirstFrame = true;
+	bAcceleratedFrameDirty = true;
+	InvalidateAcceleratedHitTestAlpha(DirtyRects, ContentSize);
+	return true;
+}
+#endif
+
+void SWebNativeBrowser::ResetHitTestAlphaCache()
+{
+	FScopeLock Lock(&HitTestAlphaLock);
+	HitTestAlpha.Reset();
+	HitTestAlphaKnown.Reset();
+	HitTestAlphaSize = FIntPoint::ZeroValue;
+	HitTestAlphaSourceSize = FIntPoint::ZeroValue;
+	CachedHitTestAlphaBlockSize = 0;
+	bHitTestAlphaUsesGpu = false;
+	LastGpuAlphaReadbackAttemptSeconds = 0.0;
+}
+
+void SWebNativeBrowser::InvalidateAcceleratedHitTestAlpha(const TArray<FIntRect>& DirtyRects, const FIntPoint& SourceSize) const
+{
+	FScopeLock Lock(&HitTestAlphaLock);
+	if (!bHitTestAlphaUsesGpu || HitTestAlphaKnown.Num() == 0 || HitTestAlphaSize.X <= 0 || HitTestAlphaSize.Y <= 0)
+	{
+		return;
+	}
+
+	if (HitTestAlphaSourceSize != SourceSize || CachedHitTestAlphaBlockSize <= 0)
+	{
+		HitTestAlpha.Reset();
+		HitTestAlphaKnown.Reset();
+		HitTestAlphaSize = FIntPoint::ZeroValue;
+		HitTestAlphaSourceSize = FIntPoint::ZeroValue;
+		CachedHitTestAlphaBlockSize = 0;
+		bHitTestAlphaUsesGpu = false;
+		LastGpuAlphaReadbackAttemptSeconds = 0.0;
+		return;
+	}
+
+	if (DirtyRects.Num() == 0)
+	{
+		FMemory::Memzero(HitTestAlphaKnown.GetData(), HitTestAlphaKnown.Num() * sizeof(uint8));
+		return;
+	}
+
+	const int32 BlockSize = FMath::Max(1, CachedHitTestAlphaBlockSize);
+	for (const FIntRect& DirtyRect : DirtyRects)
+	{
+		const int32 MinX = FMath::Clamp((DirtyRect.Min.X - 1) / BlockSize, 0, HitTestAlphaSize.X - 1);
+		const int32 MinY = FMath::Clamp((DirtyRect.Min.Y - 1) / BlockSize, 0, HitTestAlphaSize.Y - 1);
+		const int32 MaxX = FMath::Clamp(FMath::DivideAndRoundUp(DirtyRect.Max.X + 1, BlockSize), 0, HitTestAlphaSize.X);
+		const int32 MaxY = FMath::Clamp(FMath::DivideAndRoundUp(DirtyRect.Max.Y + 1, BlockSize), 0, HitTestAlphaSize.Y);
+		for (int32 Y = MinY; Y < MaxY; ++Y)
+		{
+			uint8* KnownRow = HitTestAlphaKnown.GetData() + Y * HitTestAlphaSize.X;
+			for (int32 X = MinX; X < MaxX; ++X)
+			{
+				KnownRow[X] = 0;
+			}
+		}
+	}
+}
+
+void SWebNativeBrowser::StoreHitTestAlpha(const TArray<uint8>& FrameData, int32 InWidth, int32 InHeight, const TArray<FIntRect>& DirtyRects)
+{
+	if (FrameData.Num() != InWidth * InHeight * 4)
+	{
+		return;
+	}
+
+	FScopeLock Lock(&HitTestAlphaLock);
+	bHitTestAlphaUsesGpu = false;
+	HitTestAlphaKnown.Reset();
+
+	const int32 BlockSize = FMath::Clamp(HitTestAlphaBlockSize, 1, 16);
+	const FIntPoint NewAlphaSize(
+		FMath::DivideAndRoundUp(InWidth, BlockSize),
+		FMath::DivideAndRoundUp(InHeight, BlockSize));
+
+	const bool bFullRebuild = DirtyRects.Num() == 0
+		|| HitTestAlphaSourceSize != FIntPoint(InWidth, InHeight)
+		|| HitTestAlphaSize != NewAlphaSize
+		|| CachedHitTestAlphaBlockSize != BlockSize
+		|| HitTestAlpha.Num() != NewAlphaSize.X * NewAlphaSize.Y;
+
+	if (bFullRebuild)
+	{
+		HitTestAlpha.SetNumZeroed(NewAlphaSize.X * NewAlphaSize.Y);
+		HitTestAlphaSize = NewAlphaSize;
+		HitTestAlphaSourceSize = FIntPoint(InWidth, InHeight);
+		CachedHitTestAlphaBlockSize = BlockSize;
+	}
+
+	auto UpdateMaskRect = [this, &FrameData, InWidth, InHeight, BlockSize](const FIntRect& SourceRect)
+	{
+		const int32 MinX = FMath::Clamp(SourceRect.Min.X, 0, InWidth);
+		const int32 MinY = FMath::Clamp(SourceRect.Min.Y, 0, InHeight);
+		const int32 MaxX = FMath::Clamp(SourceRect.Max.X, 0, InWidth);
+		const int32 MaxY = FMath::Clamp(SourceRect.Max.Y, 0, InHeight);
+		if (MaxX <= MinX || MaxY <= MinY)
+		{
+			return;
+		}
+
+		const int32 MaskMinX = FMath::Clamp(MinX / BlockSize, 0, HitTestAlphaSize.X);
+		const int32 MaskMinY = FMath::Clamp(MinY / BlockSize, 0, HitTestAlphaSize.Y);
+		const int32 MaskMaxX = FMath::Clamp(FMath::DivideAndRoundUp(MaxX, BlockSize), 0, HitTestAlphaSize.X);
+		const int32 MaskMaxY = FMath::Clamp(FMath::DivideAndRoundUp(MaxY, BlockSize), 0, HitTestAlphaSize.Y);
+
+		for (int32 MaskY = MaskMinY; MaskY < MaskMaxY; ++MaskY)
+		{
+			for (int32 MaskX = MaskMinX; MaskX < MaskMaxX; ++MaskX)
+			{
+				const int32 SourceMinX = MaskX * BlockSize;
+				const int32 SourceMinY = MaskY * BlockSize;
+				const int32 SourceMaxX = FMath::Min(SourceMinX + BlockSize, InWidth);
+				const int32 SourceMaxY = FMath::Min(SourceMinY + BlockSize, InHeight);
+
+				uint8 MaxAlpha = 0;
+				for (int32 SourceY = SourceMinY; SourceY < SourceMaxY; ++SourceY)
+				{
+					const uint8* Row = FrameData.GetData() + (SourceY * InWidth + SourceMinX) * 4 + 3;
+					for (int32 SourceX = SourceMinX; SourceX < SourceMaxX; ++SourceX)
+					{
+						MaxAlpha = FMath::Max(MaxAlpha, *Row);
+						Row += 4;
+					}
+				}
+
+				HitTestAlpha[MaskY * HitTestAlphaSize.X + MaskX] = MaxAlpha;
+			}
+		}
+	};
+
+	if (bFullRebuild)
+	{
+		UpdateMaskRect(FIntRect(0, 0, InWidth, InHeight));
+		return;
+	}
+
+	for (const FIntRect& DirtyRect : DirtyRects)
+	{
+		UpdateMaskRect(DirtyRect);
+	}
+}
+
+bool SWebNativeBrowser::ReadAcceleratedHitTestAlpha(const FIntPoint& BrowserPoint, uint8& OutAlpha, bool bAllowReadbackRequest, bool bBlockingReadback) const
+{
+	OutAlpha = 255;
+	if (!RHIHelper || !bHasAcceleratedFrame)
+	{
+		return false;
+	}
+
+	FSlateTexture2DRHIRef* TextureForRead = nullptr;
+	FIntPoint SourceSize = FIntPoint::ZeroValue;
+	{
+		FScopeLock Lock(&AcceleratedTextureLock);
+		TextureForRead = AcceleratedTexture;
+		SourceSize = AcceleratedTextureSize;
+	}
+
+	if (!TextureForRead || SourceSize.X <= 0 || SourceSize.Y <= 0)
+	{
+		return false;
+	}
+
+	const int32 BlockSize = FMath::Clamp(FMath::Max(HitTestAlphaBlockSize, 8), 1, 16);
+	const FIntPoint NewAlphaSize(
+		FMath::DivideAndRoundUp(SourceSize.X, BlockSize),
+		FMath::DivideAndRoundUp(SourceSize.Y, BlockSize));
+
+	const int32 BlockX = FMath::Clamp(BrowserPoint.X / BlockSize, 0, NewAlphaSize.X - 1);
+	const int32 BlockY = FMath::Clamp(BrowserPoint.Y / BlockSize, 0, NewAlphaSize.Y - 1);
+	const int32 AlphaIndex = BlockY * NewAlphaSize.X + BlockX;
+
+	{
+		FScopeLock Lock(&HitTestAlphaLock);
+		const bool bNeedsCacheReset = !bHitTestAlphaUsesGpu
+			|| HitTestAlphaSourceSize != SourceSize
+			|| HitTestAlphaSize != NewAlphaSize
+			|| CachedHitTestAlphaBlockSize != BlockSize
+			|| HitTestAlpha.Num() != NewAlphaSize.X * NewAlphaSize.Y
+			|| HitTestAlphaKnown.Num() != NewAlphaSize.X * NewAlphaSize.Y;
+
+		if (bNeedsCacheReset)
+		{
+			HitTestAlpha.SetNumZeroed(NewAlphaSize.X * NewAlphaSize.Y);
+			HitTestAlphaKnown.SetNumZeroed(NewAlphaSize.X * NewAlphaSize.Y);
+			HitTestAlphaSourceSize = SourceSize;
+			HitTestAlphaSize = NewAlphaSize;
+			CachedHitTestAlphaBlockSize = BlockSize;
+			bHitTestAlphaUsesGpu = true;
+		}
+
+		if (HitTestAlphaKnown.IsValidIndex(AlphaIndex) && HitTestAlphaKnown[AlphaIndex] != 0)
+		{
+			OutAlpha = HitTestAlpha[AlphaIndex];
+			return true;
+		}
+	}
+
+	if (!bAllowReadbackRequest)
+	{
+		return false;
+	}
+
+	const int32 SampleX = FMath::Clamp(BlockX * BlockSize + BlockSize / 2, 0, SourceSize.X - 1);
+	const int32 SampleY = FMath::Clamp(BlockY * BlockSize + BlockSize / 2, 0, SourceSize.Y - 1);
+
+	const double CurrentSeconds = FPlatformTime::Seconds();
+	if (CurrentSeconds - LastGpuAlphaReadbackAttemptSeconds < (1.0 / 240.0))
+	{
+		return false;
+	}
+	LastGpuAlphaReadbackAttemptSeconds = CurrentSeconds;
+
+	uint8 SampleAlpha = 255;
+	if (!RHIHelper->ReadTextureAlpha(TextureForRead, SampleX, SampleY, BlockSize, SampleAlpha, bBlockingReadback))
+	{
+		return false;
+	}
+
+	{
+		FScopeLock Lock(&HitTestAlphaLock);
+		if (!bHitTestAlphaUsesGpu
+			|| HitTestAlphaSourceSize != SourceSize
+			|| HitTestAlphaSize != NewAlphaSize
+			|| CachedHitTestAlphaBlockSize != BlockSize
+			|| !HitTestAlpha.IsValidIndex(AlphaIndex)
+			|| !HitTestAlphaKnown.IsValidIndex(AlphaIndex))
+		{
+			return false;
+		}
+
+		HitTestAlpha[AlphaIndex] = SampleAlpha;
+		HitTestAlphaKnown[AlphaIndex] = 1;
+		OutAlpha = SampleAlpha;
+	}
+
+	return true;
+}
+
+bool SWebNativeBrowser::ShouldMouseEventPassThrough(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent, bool bRequireAccurateAlpha) const
+{
+	if (!bEnableMouseTransparency || HasMouseCapture())
+	{
+		return false;
+	}
+
+	const FIntPoint BrowserPoint = GetBrowserPoint(MyGeometry, MouseEvent.GetScreenSpacePosition());
+	uint8 AcceleratedAlpha = 255;
+	if (ReadAcceleratedHitTestAlpha(BrowserPoint, AcceleratedAlpha, bRequireAccurateAlpha, bRequireAccurateAlpha))
+	{
+		return AcceleratedAlpha <= MouseTransparencyAlphaThreshold;
+	}
+
+	FScopeLock Lock(&HitTestAlphaLock);
+	if (bHitTestAlphaUsesGpu)
+	{
+		if (HitTestAlpha.Num() == 0 || HitTestAlphaKnown.Num() == 0 || HitTestAlphaSize.X <= 0 || HitTestAlphaSize.Y <= 0)
+		{
+			return false;
+		}
+
+		const int32 BlockSize = FMath::Max(1, CachedHitTestAlphaBlockSize);
+		const int32 X = FMath::Clamp(BrowserPoint.X / BlockSize, 0, HitTestAlphaSize.X - 1);
+		const int32 Y = FMath::Clamp(BrowserPoint.Y / BlockSize, 0, HitTestAlphaSize.Y - 1);
+		const int32 AlphaIndex = Y * HitTestAlphaSize.X + X;
+		if (!HitTestAlpha.IsValidIndex(AlphaIndex) || !HitTestAlphaKnown.IsValidIndex(AlphaIndex) || HitTestAlphaKnown[AlphaIndex] == 0)
+		{
+			return false;
+		}
+
+		return HitTestAlpha[AlphaIndex] <= MouseTransparencyAlphaThreshold;
+	}
+
+	if (HitTestAlpha.Num() == 0 || HitTestAlphaSize.X <= 0 || HitTestAlphaSize.Y <= 0)
+	{
+		return false;
+	}
+
+	const int32 BlockSize = FMath::Max(1, CachedHitTestAlphaBlockSize);
+	const int32 X = FMath::Clamp(BrowserPoint.X / BlockSize, 0, HitTestAlphaSize.X - 1);
+	const int32 Y = FMath::Clamp(BrowserPoint.Y / BlockSize, 0, HitTestAlphaSize.Y - 1);
+	const uint8 Alpha = HitTestAlpha[Y * HitTestAlphaSize.X + X];
+	return Alpha <= MouseTransparencyAlphaThreshold;
+}
+
+FIntPoint SWebNativeBrowser::GetBrowserPoint(const FGeometry& MyGeometry, const FVector2D& ScreenPosition) const
+{
+	const FVector2D Local = MyGeometry.AbsoluteToLocal(ScreenPosition);
+	const FVector2D LocalSize = MyGeometry.GetLocalSize();
+	const float ScaleX = LocalSize.X > 0.0f ? static_cast<float>(ViewSize.X) / LocalSize.X : 1.0f;
+	const float ScaleY = LocalSize.Y > 0.0f ? static_cast<float>(ViewSize.Y) / LocalSize.Y : 1.0f;
+
+	return FIntPoint(
+		FMath::Clamp(FMath::RoundToInt(Local.X * ScaleX), 0, FMath::Max(0, ViewSize.X - 1)),
+		FMath::Clamp(FMath::RoundToInt(Local.Y * ScaleY), 0, FMath::Max(0, ViewSize.Y - 1)));
+}
+
+void SWebNativeBrowser::SendMouseMove(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent, bool bLeaving)
+{
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->SendMouseMove(GetBrowserPoint(MyGeometry, MouseEvent.GetScreenSpacePosition()), GetMouseModifiers(MouseEvent), bLeaving);
+	}
+#endif
+}
+
+void SWebNativeBrowser::SendMouseClick(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent, bool bMouseUp, int32 ClickCount)
+{
+#if WITH_WN
+	if (Impl)
+	{
+		const FIntPoint Pt = GetBrowserPoint(MyGeometry, MouseEvent.GetScreenSpacePosition());
+		UE_LOG(LogWebNative, Verbose, TEXT("WebNativeBrowser: SendMouseClick forwarding pos=(%d,%d) btn=%s up=%d click=%d"),
+			Pt.X, Pt.Y, *MouseEvent.GetEffectingButton().ToString(), bMouseUp ? 1 : 0, ClickCount);
+		Impl->SendMouseClick(Pt, MouseEvent.GetEffectingButton(), GetMouseModifiers(MouseEvent), bMouseUp, ClickCount);
+	}
+	else
+	{
+		UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: SendMouseClick SKIPPED (Impl==null)"));
+	}
+#else
+	UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: SendMouseClick SKIPPED (WITH_WN=0)"));
+#endif
+}
+
+FReply SWebNativeBrowser::MakeInputHandledReply()
+{
+	// Return Handled without CaptureMouse.
+	// CaptureMouse implicitly SetUserFocus on the webview via bLockMouseToWidget,
+	// which blocks subsequent pass-through clicks from reaching the pre-processor.
+	// The first opaque click goes through normal Slate routing (no capture needed),
+	// and subsequent opaque clicks are handled by the pre-processor.
+	return FReply::Handled();
+}

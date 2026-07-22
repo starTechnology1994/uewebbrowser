@@ -763,11 +763,13 @@ docker exec fa-cef-build-v3 python3 /tmp/patch_video_consumer.py
 | ------------------------ | ------------------- | ------------------------------ |
 | `use_sysroot`          | `false`           | `true`                       |
 | 编译用 GLIBC             | Ubuntu 22.04 (2.35) | Debian Bullseye sysroot (2.31) |
-| `libcef.so` 最低 GLIBC | 2.35                | **2.31**                 |
+| `libcef.so` 最高 GLIBC 需求 | 2.35 | **2.25** |
 | 麒麟 V10 (2.31)          | ❌                  | ✅                             |
 | UOS Server 20 A版 (2.31) | ❌                  | ✅                             |
 
 > **注意**：修改 `use_sysroot` 后 **必须全量重编**（`rm -rf out/Release_GN_x64 && gn gen && ninja`），无法增量编译。
+>
+> 实际验证结果：x86\_64 和 arm64 的 `libcef.so` **最高仅需 GLIBC 2.25**，低于 sysroot 的 GLIBC 2.31，原因是 CEF/Chromium 实际调用的 GLIBC 符号函数版本上限即 2.25（`GLIBC_2.18` 的 `getrandom` 和 `GLIBC_2.25` 的 `getentropy`）。
 
 ### 11.3 验证 GLIBC 版本
 
@@ -777,7 +779,11 @@ docker exec fa-cef-build-v3 python3 /tmp/patch_video_consumer.py
 readelf -V out/Release_GN_x64/libcef.so | grep GLIBC_ | sort -Vu
 ```
 
-预期输出**最高只到 `GLIBC_2.31`**，不应出现 `GLIBC_2.32` 及以上版本。
+预期输出**最高只到 `GLIBC_2.25`**，不应出现 `GLIBC_2.28` 及以上版本。
+
+> **验证记录**（2026-07-21）：
+> - **x86\_64**: GLIBC 2.2.5~2.25，最高 2.25
+> - **arm64**: GLIBC 2.17~2.25，最高 2.25
 
 ### 11.4 兼容的 Linux 发行版
 
@@ -790,18 +796,18 @@ readelf -V out/Release_GN_x64/libcef.so | grep GLIBC_ | sort -Vu
 | CentOS Stream 9 / RHEL 9             | 2.34           | ✅                  |
 | 麒麟 V10 SP1 (2503)                  | 2.31           | ✅                  |
 | UOS Server 20 (A版/Debian系)         | 2.31           | ✅                  |
-| **CentOS 8 / RHEL 8**          | **2.28** | **❌ 不支持** |
-| **麒麟 V10 SP1 (基础版)**      | **2.28** | **❌ 不支持** |
-| **UOS Server 20 (E版/欧拉版)** | **2.28** | **❌ 不支持** |
+| CentOS 8 / RHEL 8                    | 2.28           | ✅（仅需 2.25）     |
+| 麒麟 V10 SP1 (基础版)                | 2.28           | ✅（仅需 2.25）     |
+| UOS Server 20 (E版/欧拉版)           | 2.28           | ✅（仅需 2.25）     |
 | **CentOS 7 / RHEL 7**          | **2.17** | **❌ 不支持** |
 
-### 11.5 GLIBC 2.28 系统的兼容方案
+### 11.5 CentOS 7 / RHEL 7 (GLIBC 2.17) 的兼容方案
 
-若必须在 GLIBC 2.28 系统上运行，有以下选项：
+CentOS 7 的 GLIBC 2.17 低于 `getentropy`（2.25）和 `getrandom`（2.18）的要求，无法直接运行。有以下选项：
 
-1. **隔离安装 GLIBC 2.31**（推荐）：在 `/opt/glibc-2.31` 编译安装新 GLIBC，通过 `LD_LIBRARY_PATH` 指向运行，不影响系统。
-2. **升级系统版本**：UOS Server 20 E版可升级至 A版（GLIBC 2.31）。
-3. **更换 Docker 基础镜像**：使用 Rocky Linux 8 (GLIBC 2.28) 重新适配编译环境（工作量大，不推荐）。
+1. **隔离安装 GLIBC 2.25+**：在 `/opt/glibc-2.25` 编译安装新 GLIBC，通过 `LD_LIBRARY_PATH` 指向运行，不影响系统。
+2. **升级系统版本**：迁移至 CentOS Stream 9 / RHEL 9 或 Rocky Linux 9。
+3. **容器化部署**：在 Docker 容器中使用较新的基础镜像（如 `ubuntu:20.04`）运行。
 
 ### 11.6 Docker 编译环境说明
 
