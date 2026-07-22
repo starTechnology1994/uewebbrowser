@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>授权文件解码工具 - WebNativeBrowser License Server</title>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+body{font-family:"Segoe UI","Microsoft YaHei",sans-serif;background:#f5f7fa;color:#1e293b;}
+.sidebar{position:fixed;top:0;left:0;width:220px;height:100vh;background:#1e293b;display:flex;flex-direction:column;padding:20px 0;z-index:100;}
+.sidebar-logo{color:#fff;font-size:16px;font-weight:700;padding:0 24px 24px;border-bottom:1px solid #334155;}
+.sidebar-nav{flex:1;padding:16px 0;display:flex;flex-direction:column;}
+.sidebar-nav a{color:#94a3b8;text-decoration:none;font-size:14px;padding:10px 24px;transition:all .15s;border-left:3px solid transparent;}
+.sidebar-nav a:hover{color:#fff;background:#334155;}
+.sidebar-nav a.active{color:#fff;background:#334155;border-left-color:#2563eb;}
+.sidebar-footer{padding:16px 24px;border-top:1px solid #334155;}
+.logout-link{color:#ef4444;text-decoration:none;font-size:13px;}
+.logout-link:hover{color:#f87171;}
+.main-content{margin-left:220px;padding:32px;min-height:100vh;}
+.card{background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:24px;margin-bottom:24px;box-shadow:0 1px 3px rgba(0,0,0,0.1);}
+.page-title{font-size:22px;font-weight:700;color:#1e293b;margin-bottom:24px;}
+.section-title{font-size:16px;font-weight:600;color:#1e293b;margin-bottom:16px;}
+.btn{display:inline-block;padding:8px 18px;border-radius:6px;font-size:13px;text-decoration:none;border:1px solid #e2e8f0;color:#475569;cursor:pointer;background:#fff;transition:all .15s;}
+.btn:hover{background:#f1f5f9;border-color:#cbd5e1;}
+.btn.primary{background:#2563eb;border-color:#2563eb;color:#fff;}
+.btn.primary:hover{background:#1d4ed8;}
+.flash{padding:12px 16px;border-radius:6px;margin-bottom:16px;font-size:13px;}
+.flash.error{background:#fef2f2;border:1px solid #fecaca;color:#dc2626;}
+.flash.success{background:#f0fdf4;border:1px solid #bbf7d0;color:#16a34a;}
+.flash.warning{background:#fffbeb;border:1px solid #fde68a;color:#d97706;}
+input[type="text"],input[type="email"],input[type="password"],input[type="number"],input[type="date"],textarea,select{width:100%;padding:9px 13px;background:#fff;border:1px solid #e2e8f0;border-radius:6px;color:#1e293b;font-size:14px;outline:none;transition:border-color .15s;}
+input:focus,textarea:focus,select:focus{border-color:#2563eb;box-shadow:0 0 0 3px rgba(37,99,235,0.1);}
+label{display:block;font-size:13px;color:#64748b;margin-bottom:6px;font-weight:500;}
+.decoder-form{margin-bottom:24px;}
+textarea{font-family:monospace;resize:vertical;min-height:150px;}
+.decode-result{background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:24px;margin-top:24px;box-shadow:0 1px 3px rgba(0,0,0,0.1);}
+.decode-result h3{font-size:14px;color:#64748b;margin-bottom:16px;font-weight:600;}
+.info-row{display:flex;justify-content:space-between;padding:8px 0;font-size:14px;border-bottom:1px solid #f1f5f9;}
+.info-row:last-child{border-bottom:none;}
+.info-row .key{color:#64748b;}
+.info-row .val{color:#1e293b;font-weight:500;font-family:monospace;font-size:12px;text-align:right;max-width:400px;word-break:break-all;}
+.signature-valid{color:#16a34a;font-weight:600;}
+.signature-invalid{color:#ef4444;font-weight:600;}
+.features-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;}
+.feature-tag{background:#eff6ff;border:1px solid #bfdbfe;border-radius:4px;padding:3px 10px;font-size:11px;color:#2563eb;}
+</style>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="sidebar-logo">WebNativeBrowser</div>
+  <nav class="sidebar-nav">
+    <a href="/" class="{% if request.path == '/' %}active{% endif %}">仪表盘</a>
+    <a href="/customers" class="{% if '/customers' in request.path %}active{% endif %}">客户管理</a>
+    <a href="/keys" class="{% if '/keys' in request.path %}active{% endif %}">密钥管理</a>
+    <a href="/audit" class="{% if '/audit' in request.path %}active{% endif %}">审计日志</a>
+    <a href="/settings" class="{% if '/settings' in request.path %}active{% endif %}">设置</a>
+    <a href="/tools/decoder" class="{% if '/tools' in request.path %}active{% endif %}">工具</a>
+  </nav>
+  <div class="sidebar-footer">
+    <a href="/logout" class="logout-link">退出登录</a>
+  </div>
+</aside>
+<div class="main-content">
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}
+      <div class="flash {{ category }}">{{ message }}</div>
+    {% endfor %}
+  {% endwith %}
+
+  <div class="page-title">授权文件解码工具</div>
+  <p style="color:#64748b;font-size:14px;margin-bottom:20px;">粘贴 .license 文件内容以解码和验证授权信息。</p>
+
+  <form method="POST" action="/tools/decode" class="decoder-form">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+    <textarea name="license_content" placeholder="在此粘贴 .license 文件内容..."></textarea>
+    <div style="margin-top:12px;">
+      <button type="submit" class="btn primary">解码授权</button>
+    </div>
+  </form>
+
+  {% if decoded %}
+  <div class="decode-result">
+    <h3>解码的授权信息</h3>
+
+    <div class="info-row">
+      <span class="key">签名</span>
+      <span class="val">
+        {% if decoded.signature_valid %}
+        <span class="signature-valid">有效</span>
+        {% else %}
+        <span class="signature-invalid">无效</span>
+        {% endif %}
+      </span>
+    </div>
+    <div class="info-row">
+      <span class="key">授权码</span>
+      <span class="val">{{ decoded.license_key }}</span>
+    </div>
+    <div class="info-row">
+      <span class="key">客户名称</span>
+      <span class="val">{{ decoded.customer_name }}</span>
+    </div>
+    <div class="info-row">
+      <span class="key">客户公司</span>
+      <span class="val">{{ decoded.customer_company }}</span>
+    </div>
+    <div class="info-row">
+      <span class="key">邮箱</span>
+      <span class="val">{{ decoded.customer_email }}</span>
+    </div>
+    <div class="info-row">
+      <span class="key">发行时间</span>
+      <span class="val">{{ decoded.issue_date }}</span>
+    </div>
+    <div class="info-row">
+      <span class="key">到期时间</span>
+      <span class="val">{{ decoded.expire_date }}</span>
+    </div>
+    <div class="info-row">
+      <span class="key">机器码</span>
+      <span class="val">{{ decoded.machine_id }}</span>
+    </div>
+    <div class="info-row">
+      <span class="key">时间锚点</span>
+      <span class="val">{{ decoded.time_anchor }}</span>
+    </div>
+    <div class="info-row">
+      <span class="key">随机数</span>
+      <span class="val">{{ decoded.nonce }}</span>
+    </div>
+    {% if decoded.features %}
+    <div class="info-row" style="flex-direction:column;align-items:flex-start;">
+      <span class="key" style="margin-bottom:8px;">功能列表</span>
+      <div class="features-list">
+        {% for feature in decoded.features %}
+        <span class="feature-tag">{{ feature }}</span>
+        {% endfor %}
+      </div>
+    </div>
+    {% endif %}
+  </div>
+  {% endif %}
+</div>
+</body>
+</html>

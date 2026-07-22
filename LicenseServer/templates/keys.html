@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>密钥管理 - WebNativeBrowser License Server</title>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+body{font-family:"Segoe UI","Microsoft YaHei",sans-serif;background:#f5f7fa;color:#1e293b;}
+.sidebar{position:fixed;top:0;left:0;width:220px;height:100vh;background:#1e293b;display:flex;flex-direction:column;padding:20px 0;z-index:100;}
+.sidebar-logo{color:#fff;font-size:16px;font-weight:700;padding:0 24px 24px;border-bottom:1px solid #334155;}
+.sidebar-nav{flex:1;padding:16px 0;display:flex;flex-direction:column;}
+.sidebar-nav a{color:#94a3b8;text-decoration:none;font-size:14px;padding:10px 24px;transition:all .15s;border-left:3px solid transparent;}
+.sidebar-nav a:hover{color:#fff;background:#334155;}
+.sidebar-nav a.active{color:#fff;background:#334155;border-left-color:#2563eb;}
+.sidebar-footer{padding:16px 24px;border-top:1px solid #334155;}
+.logout-link{color:#ef4444;text-decoration:none;font-size:13px;}
+.logout-link:hover{color:#f87171;}
+.main-content{margin-left:220px;padding:32px;min-height:100vh;}
+.card{background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:24px;margin-bottom:24px;box-shadow:0 1px 3px rgba(0,0,0,0.1);}
+.page-title{font-size:22px;font-weight:700;color:#1e293b;margin-bottom:24px;}
+.section-title{font-size:16px;font-weight:600;color:#1e293b;margin-bottom:16px;}
+.btn{display:inline-block;padding:8px 18px;border-radius:6px;font-size:13px;text-decoration:none;border:1px solid #e2e8f0;color:#475569;cursor:pointer;background:#fff;transition:all .15s;}
+.btn:hover{background:#f1f5f9;border-color:#cbd5e1;}
+.btn.primary{background:#2563eb;border-color:#2563eb;color:#fff;}
+.btn.primary:hover{background:#1d4ed8;}
+.btn.danger{color:#ef4444;border-color:#fecaca;}
+.btn.danger:hover{background:#fef2f2;}
+.btn.small{padding:5px 12px;font-size:12px;}
+table{width:100%;border-collapse:collapse;background:#fff;border-radius:8px;overflow:hidden;border:1px solid #e2e8f0;box-shadow:0 1px 3px rgba(0,0,0,0.1);}
+th{background:#f8fafc;color:#64748b;font-weight:600;padding:12px 16px;text-align:left;font-size:13px;border-bottom:1px solid #e2e8f0;}
+td{padding:12px 16px;font-size:13px;border-bottom:1px solid #f1f5f9;}
+tr:last-child td{border-bottom:none;}
+tr:hover td{background:#f8fafc;}
+.flash{padding:12px 16px;border-radius:6px;margin-bottom:16px;font-size:13px;}
+.flash.error{background:#fef2f2;border:1px solid #fecaca;color:#dc2626;}
+.flash.success{background:#f0fdf4;border:1px solid #bbf7d0;color:#16a34a;}
+.flash.warning{background:#fffbeb;border:1px solid #fde68a;color:#d97706;}
+input[type="text"],input[type="email"],input[type="password"],input[type="number"],input[type="date"],textarea,select{width:100%;padding:9px 13px;background:#fff;border:1px solid #e2e8f0;border-radius:6px;color:#1e293b;font-size:14px;outline:none;transition:border-color .15s;}
+input:focus,textarea:focus,select:focus{border-color:#2563eb;box-shadow:0 0 0 3px rgba(37,99,235,0.1);}
+label{display:block;font-size:13px;color:#64748b;margin-bottom:6px;font-weight:500;}
+.info-card{background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:24px;margin-bottom:24px;box-shadow:0 1px 3px rgba(0,0,0,0.1);}
+.info-card h3{font-size:14px;color:#64748b;margin-bottom:16px;font-weight:600;}
+.info-card p{font-size:13px;color:#64748b;line-height:1.6;margin-bottom:10px;}
+.key-box{background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:16px;font-size:12px;font-family:Consolas,monospace;overflow-x:auto;color:#1e293b;max-height:300px;overflow-y:auto;word-break:break-all;}
+.actions-bar{display:flex;gap:10px;margin-bottom:24px;flex-wrap:wrap;align-items:center;}
+.warning-box{background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:16px;margin-bottom:24px;}
+.warning-box h4{color:#d97706;font-size:13px;margin-bottom:8px;}
+.warning-box p{color:#64748b;font-size:12px;line-height:1.5;}
+.badge{display:inline-block;padding:2px 8px;border-radius:12px;font-size:11px;font-weight:600;}
+.badge.encrypted{background:#f0fdf4;color:#16a34a;}
+.badge.plaintext{background:#fffbeb;color:#d97706;}
+code{background:#f1f5f9;color:#2563eb;padding:2px 6px;border-radius:3px;font-size:12px;}
+.confirm-input{width:200px;margin-right:8px;}
+</style>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="sidebar-logo">WebNativeBrowser</div>
+  <nav class="sidebar-nav">
+    <a href="/" class="{% if request.path == '/' %}active{% endif %}">仪表盘</a>
+    <a href="/customers" class="{% if '/customers' in request.path %}active{% endif %}">客户管理</a>
+    <a href="/keys" class="{% if '/keys' in request.path %}active{% endif %}">密钥管理</a>
+    <a href="/audit" class="{% if '/audit' in request.path %}active{% endif %}">审计日志</a>
+    <a href="/settings" class="{% if '/settings' in request.path %}active{% endif %}">设置</a>
+    <a href="/tools/decoder" class="{% if '/tools' in request.path %}active{% endif %}">工具</a>
+  </nav>
+  <div class="sidebar-footer">
+    <a href="/logout" class="logout-link">退出登录</a>
+  </div>
+</aside>
+<div class="main-content">
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}
+      <div class="flash {{ category }}">{{ message }}</div>
+    {% endfor %}
+  {% endwith %}
+
+  <div class="page-title">RSA密钥管理</div>
+
+  <div class="warning-box">
+    <h4>警告</h4>
+    <p>
+      RSA私钥是授权系统的根密钥,必须严格保密。如果私钥泄露,任何人都可以生成授权文件。<br>
+      密钥对一旦生成不可更换,请妥善备份 keys/ 目录。<br>
+      公钥头文件 (LicensePublicKey.h) 在首次生成时自动写入UE插件目录,编译后嵌入二进制文件中。
+    </p>
+  </div>
+
+  {% if has_keys %}
+  <div class="info-card">
+    <h3>当前密钥状态</h3>
+    <p>
+      RSA-2048 密钥对已生成
+      {% if is_encrypted %}
+        <span class="badge encrypted">私钥已加密</span>
+      {% else %}
+        <span class="badge plaintext">私钥明文</span>
+      {% endif %}
+    </p>
+  </div>
+
+  <div class="info-card">
+    <h3>公钥 (PEM)</h3>
+    <div class="key-box">{{ public_key }}</div>
+  </div>
+
+  <div class="info-card">
+    <h3>UE插件集成</h3>
+    <p>公钥头文件路径: <code>Source/WebNativeBrowser/Private/LicensePublicKey.h</code></p>
+    <p>此文件在首次生成密钥时自动写入插件目录,包含RSA公钥的模数和指数(小端字节数组)。</p>
+    <p>插件中的LicenseManager使用此公钥验证 .license 文件的RSA签名。</p>
+    <p style="color:#d97706;font-weight:600;">注意: 密钥对一旦生成不可更换,请妥善备份 keys/ 目录。</p>
+  </div>
+
+  {% else %}
+  <div class="info-card">
+    <h3>密钥未生成</h3>
+    <p>首次使用需要生成RSA-2048密钥对。私钥将使用管理员密码加密,公钥将编译到UE插件中。</p>
+    <form method="POST" action="/keys/generate">
+      <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+      <button type="submit" class="btn primary">生成RSA密钥对</button>
+    </form>
+  </div>
+  {% endif %}
+</div>
+</body>
+</html>

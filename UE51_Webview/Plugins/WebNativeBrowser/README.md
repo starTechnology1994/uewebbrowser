@@ -1,0 +1,762 @@
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
+
+Unreal Engine 5 的 Chromium Embedded Framework (CEF) 集成插件，提供原生浏览器渲染能力，支持 Windows 和 Linux (x86_64, arm64) 双平台。Linux 最低要求 **GLIBC 2.31**，详见[技术规格 → Linux 发行版兼容性](#linux-发行版兼容性)。
+
+---
+
+## 核心特性
+
+### 高性能 GPU 加速渲染
+
+- 基于 GPU 共享内存的跨进程纹理传输，画面直通 UE5 渲染管线，无 CPU 拷贝开销
+- 多渲染后端自适应：根据平台自动选择最优 GPU 加速方案
+- 持久纹理复用机制，每帧渲染零额外显存分配
+
+### 智能帧率调节
+
+- **静态画面零开销**：页面静止时自动暂停渲染，GPU/CPU 无额外消耗
+- **动态内容按需渲染**：动画、滚动等场景实时唤醒，流畅响应
+- **视频播放自适应帧率**：自动匹配视频帧率，避免无效重复合成
+
+### 跨平台
+
+| 平台    | 状态   |
+| ------- | ------ |
+| Windows | 稳定   |
+| Linux   | 稳定   |
+| macOS   | 计划中 |
+
+### 原生浏览器体验
+
+- 完整 Chromium 内核，支持 WebRTC、WebGL、MediaSource、Canvas 等全部 Web API
+- 4K 视频流畅播放,最高支持8k
+- 透明背景支持（UI 叠加层场景）
+- 完整的键盘 / 鼠标 / 触摸输入支持
+- 鼠标透明穿透（Alpha 阈值可控）
+- 内置 DevTools 远程调试器
+- 权限管理（摄像头、麦克风、剪贴板、通知等 16 项权限策略）
+- 全局 alert/confirm/prompt 注入（Google 风格白色对话框，所有网页自动生效）
+- 文件选择器（`<input type="file">`，系统原生窗口）
+- 文件下载器（系统保存对话框）
+- 网页加载占位动画（首帧到达前显示旋转加载圈）
+
+### UE-Blueprint 双向通信
+
+- **UE → JS**：执行任意 JavaScript 脚本；JSON 消息桥接
+- **JS → UE**：JS 端发送消息，UE 端通过 `OnMessageReceived` 委托接收
+- **事件驱动**：JS 端 `on()` / `off()` 订阅模式 + CustomEvent
+- 支持 C++ 委托和 Blueprint 动态委托，消息批量合并以优化性能
+
+### 导航控制
+
+| 蓝图函数      | 功能                           |
+| ------------- | ------------------------------ |
+| `LoadURL`   | 加载指定 URL                   |
+| `GoBack`    | 后退到上一页                   |
+| `GoForward` | 前进到下一页                   |
+| `Reload`    | 重新加载当前页（可选忽略缓存） |
+
+### 输入增强
+
+| 属性                    | 说明                                                                         |
+| ----------------------- | ---------------------------------------------------------------------------- |
+| `bForwardUEKeyEvents` | 开启后，焦点在 UE 场景中时键盘事件也转发给 CEF（用于撤销重做等双重处理场景） |
+
+---
+
+## 快速开始
+
+### 安装
+
+1. 将插件放入项目的 `Plugins/` 目录
+2. 启动引擎，启用插件
+3. UI 控件库中拖入 **WebNative Browser** 控件
+4. 设置 `InitialURL` 即可加载网页
+
+### 授权流程
+
+插件采用授权文件机制，编辑器环境需要有效授权才能使用：
+
+| 步骤 | 操作                                                                                                  |
+| ---- | ----------------------------------------------------------------------------------------------------- |
+| 1    | 启动编辑器运行一次，插件自动在 `Saved/Licenses/` 生成 `计算机名_用户名_machine_id.dat` 机器码文件 |
+| 2    | 将该机器码文件发送给授权方，获取 `.license` 授权文件                                                |
+| 3    | 将 `.license` 文件放入 `Plugins/WebNativeBrowser/Content/Licenses/`                               |
+| 4    | 重启编辑器，授权生效                                                                                  |
+
+*打包后的程序续期，只需将 `.license` 放入 `<项目>/Saved/Licenses/` 即可续期，无需重新打包。
+
+### 收费标准
+
+| 授权类型 | 年费     | 永久      | 开票           |
+| -------- | -------- | --------- | -------------- |
+| 个人授权 | 500 RMB  | 5,000 RMB | 不开票         |
+| 企业授权 | 1000 RMB | 10000 RMB | 可开增值税专票 |
+
+**授权说明：**
+
+- **个人授权**：仅限个人开发者本人使用，不得用于企业/团队商业项目，不得转让、转售或共享授权文件。违反者将永久取消授权资格。
+- **企业授权**：以企业名义购买，不限项目、不限使用人数、支持多设备、打包分发。可开具增值税专用发票（需提供企业开票信息：名称、税号、地址电话、开户行及账号）。
+- **永久授权**：一次性买断，永久使用当前及后续所有版本。永久授权同样受上述使用范围限制，且不包含源代码。
+- **续费**：年费到期后需重新购买授权。到期未续费的插件将无法在编辑器中使用，已打包发布的项目不受影响。
+- **退款**：授权文件为数字商品，一经交付不支持退款。
+
+**法律声明：**
+
+- 未经授权使用、复制、传播本插件源代码或二进制文件，均属侵权行为。
+- 禁止逆向工程、反编译、反汇编本插件。
+- 授权方不对插件适用于特定用途做任何明示或暗示的保证。
+- 因使用本插件造成的任何直接或间接损失，授权方不承担责任。
+
+---
+
+## JS ↔ UE 双向通信
+
+插件通过 `functionName` + `messageBody` 消息通道实现 UE 与 JS 之间的双向通信。
+
+### JS 端 API
+
+插件自动注入全局对象 `window.WebNative`，提供以下方法：
+
+```javascript
+// ========== 发送消息到 UE ==========
+WebNative.send("FunctionName", "MessageBody");
+
+// ========== 监听 UE 发来的消息 ==========
+
+// 方式: on/off（按 FunctionName 订阅）
+function handleMessage(body) {
+    console.log("收到:", body);
+}
+WebNative.on("EventName", handleMessage);
+WebNative.off("EventName", handleMessage);
+
+```
+
+### UE 端 API
+
+**发送消息到 JS：**
+
+```cpp
+// C++ — 发送消息给 JS
+WebView->SendMessageToJavaScript(TEXT("OnGameScore"), TEXT(R"({"score": 9999, "level": 42})"));
+
+// Blueprint — 调用 SendMessageToJS 节点
+//   FunctionName: "OnPlayerData"
+//   MessageBody:  '{"name":"Player1","hp":100}'
+```
+
+**接收 JS 发来的消息：**
+
+```cpp
+// C++ — 绑定委托
+WebView->OnMessageReceived.AddDynamic(this, &UMyWidget::OnWebViewMessage);
+
+void UMyWidget::OnWebViewMessage(const FString& FunctionName, const FString& MessageBody)
+{
+    if (FunctionName == TEXT("OnLogin"))
+    {
+        // 解析 JSON
+        TSharedPtr<FJsonObject> JsonObj;
+        TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(MessageBody);
+        FJsonSerializer::Deserialize(Reader, JsonObj);
+
+        FString Username = JsonObj->GetStringField(TEXT("username"));
+        UE_LOG(LogTemp, Log, TEXT("User logged in: %s"), *Username);
+    }
+}
+```
+
+**Blueprint：** 在 Details 面板绑定 `OnMessageReceived` 事件，`FunctionName` 和 `MessageBody` 作为参数传入。
+
+### 消息类型兼容性
+
+#### JS → UE（`WebNative.send()`）
+
+`WebNative.send(functionName, messageBody)` 的 `messageBody` 参数兼容以下类型：
+
+| 类型                     | 示例                              | JS 端处理                 | UE 端收到                                        |
+| ------------------------ | --------------------------------- | ------------------------- | ------------------------------------------------ |
+| JS 对象                  | `{score: 100, name: "Player1"}` | 自动 `JSON.stringify()` | JSON 字符串 `'{"score":100,"name":"Player1"}'` |
+| 字符串                   | `"hello"`                       | 直接传递                  | 原始字符串 `"hello"`                           |
+| 数字                     | `42`                            | `String(42)`            | 字符串 `"42"`                                  |
+| 布尔值                   | `true`                          | `String(true)`          | 字符串 `"true"`                                |
+| `null` / `undefined` | —                                | 转为空字符串              | 空字符串 `""`                                  |
+
+> **推荐用法**：直接传 JS 对象，插件会自动处理 JSON 序列化。UE 端通过 `FJsonSerializer` 解析即可。
+
+```javascript
+// 推荐：直接传对象
+WebNative.send("OnPlayerScore", { score: 9999, combo: 42 });
+
+// 也可以：传 JSON 字符串
+WebNative.send("OnPlayerScore", JSON.stringify({ score: 9999, combo: 42 }));
+
+// 简单场景：传纯文本
+WebNative.send("OnChat", "队伍准备好了");
+```
+
+#### UE → JS（`SendMessageToJS`）
+
+UE 端发送 `FString` 类型的 `MessageBody`，JS 端接收时自动智能解析：
+
+| UE 端发送        | JS 端 `WebNative.on()` 收到         | JS 端 `CustomEvent` 收到 |
+| ---------------- | ------------------------------------- | -------------------------- |
+| 有效 JSON 字符串 | 解析后的 JS 值（对象/数组/数字/布尔） | 原始 JSON 字符串           |
+| 纯文本字符串     | 原始字符串（不解析）                  | 原始字符串                 |
+| 空字符串         | `{}` 空对象                         | 空字符串                   |
+
+```cpp
+// UE 端：发送 JSON
+WebView->SendMessageToJS(TEXT("OnGameData"), TEXT(R"({"players":32,"map":"Dust2"})"));
+// JS 回调收到: { players: 32, map: "Dust2" }  ← 自动解析为对象
+
+// UE 端：发送纯文本
+WebView->SendMessageToJS(TEXT("OnTips"), TEXT("新的挑战者出现了!"));
+// JS 回调收到: "新的挑战者出现了!"  ← 保持字符串
+
+// UE 端：发送数字
+WebView->SendMessageToJS(TEXT("OnCountdown"), TEXT("10"));
+// JS 回调收到: 10  ← 自动解析为数字
+```
+
+### 完整示例：网页登录
+
+**网页端（login.html）：**
+
+```html
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>Login</title></head>
+<body>
+  <input id="username" type="text" placeholder="用户名">
+  <input id="password" type="password" placeholder="密码">
+  <button onclick="doLogin()">登录</button>
+  <div id="status"></div>
+
+  <script>
+    function doLogin() {
+      const user = document.getElementById('username').value;
+      const pass = document.getElementById('password').value;
+      WebNative.send('OnLogin', JSON.stringify({
+        username: user,
+        password: pass
+      }));
+    }
+
+    // 监听 UE 返回的登录结果
+    WebNative.on('LoginResult', function(body) {
+      document.getElementById('status').innerText =
+        body.success ? '登录成功! ' + body.message : '登录失败: ' + body.message;
+    });
+  </script>
+</body>
+</html>
+```
+
+**UE 端：**
+
+```cpp
+void UMyLoginWidget::OnWebViewMessage(const FString& FunctionName, const FString& MessageBody)
+{
+    if (FunctionName == TEXT("OnLogin"))
+    {
+        TSharedPtr<FJsonObject> Json;
+        TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(MessageBody);
+        FJsonSerializer::Deserialize(Reader, Json);
+
+        FString Username = Json->GetStringField(TEXT("username"));
+        FString Password = Json->GetStringField(TEXT("password"));
+
+        bool bSuccess = ValidateLogin(Username, Password);
+
+        // 把结果返回给网页
+        FString ResultJson = FString::Printf(
+            TEXT(R"({"success":%s,"message":"%s"})"),
+            bSuccess ? TEXT("true") : TEXT("false"),
+            bSuccess ? TEXT("欢迎回来!") : TEXT("用户名或密码错误")
+        );
+        WebView->SendMessageToJavaScript(TEXT("LoginResult"), ResultJson);
+    }
+}
+```
+
+---
+
+## 文件下载
+
+插件内置 CEF 原生下载流程，支持 Windows/Linux 双平台。用户点击网页下载链接（`<a download>`、`blob:` URL、HTTP 下载等）后：
+
+1. 弹出系统保存对话框（Windows 原生 `GetSaveFileNameW` / Linux 固定 `Saved/Downloads/` 目录）
+2. CEF 开始下载，实时注入 `WebNative` 下载事件
+3. 可选显示内置下载进度条和完成通知 toast（白色 Material 风格）
+
+### 内置 UI 开关
+
+通过 config 控制是否显示内置进度条/通知（事件始终广播，不受此开关影响）：
+
+```ini
+[WebNative]
+show_download_notification=true   ; 默认显示内置 UI
+; show_download_notification=false ; 关闭内置 UI，仅广播事件，开发者自行监听绘制
+```
+
+### JS 监听下载事件
+
+无论 `show_download_notification` 是否开启，以下事件都会通过 `window.WebNative.emit()` 广播，网页可订阅自定义 UI：
+
+```javascript
+// 下载进度（每个整数百分点触发一次）
+WebNative.on('downloadProgress', function(body) {
+    const data = JSON.parse(body);
+    console.log(`下载中: ${data.filename} ${data.percent}% (${data.received}/${data.total})`);
+    // data: { filename, received, total, percent }
+});
+
+// 下载完成
+WebNative.on('downloadComplete', function(body) {
+    const data = JSON.parse(body);
+    console.log(`完成: ${data.filename} 大小: ${data.size} 路径: ${data.path}`);
+    // data: { filename, path, size }
+});
+
+// 下载失败/取消
+WebNative.on('downloadFailed', function(body) {
+    const data = JSON.parse(body);
+    console.log(`失败: ${data.filename}`);
+    // data: { filename }
+});
+```
+
+### 事件数据格式
+
+| 事件               | 字段                       | 类型   | 说明                          |
+| ------------------ | -------------------------- | ------ | ----------------------------- |
+| `downloadProgress` | `filename`                 | string | 下载文件名                    |
+|                    | `received`                 | number | 已接收字节数                  |
+|                    | `total`                    | number | 总字节数（未知时为 0）        |
+|                    | `percent`                  | number | 进度百分比（0-100）           |
+| `downloadComplete` | `filename`                 | string | 下载文件名                    |
+|                    | `path`                     | string | 保存绝对路径（正斜杠格式）    |
+|                    | `size`                     | number | 已下载字节数                  |
+| `downloadFailed`   | `filename`                 | string | 下载文件名                    |
+
+### 平台差异
+
+| 平台    | 保存对话框                                     | 默认目录               |
+| ------- | ---------------------------------------------- | ---------------------- |
+| Windows | Win32 `GetSaveFileNameW` 原生对话框            | `<Project>/Downloads/` |
+| Linux   | 固定目录（后续可接入 GTK/SDL 文件对话框）      | `<Project>/Downloads/` |
+
+> **注意**：Linux 云渲染环境下，Win32 对话框不可用，当前降级为固定目录保存。如需自定义保存路径，可监听 `downloadComplete` 事件获取文件后自行移动。
+
+---
+
+## 调试与日志
+
+### CEF 性能监视器
+
+三种方式开启：
+
+**1. Widget 属性：**
+选中 UMG 中的 `UWebNativeBrowserWidget`，在 Details 面板勾选：
+
+```
+CEF | Rendering → Show Cef Performance Monitor
+```
+
+**2. ini 配置（[DefaultGame.ini](file:Config/DefaultGame.ini)）：**
+
+```ini
+[WebNative]
+show_cef_performance_monitor=true
+```
+
+**3. 蓝图：**
+调用 `ExecuteJavaScript` 节点，输入：
+
+```javascript
+"WebNativePerf && WebNativePerf.show();"
+```
+
+开启后效果：
+
+左上角显示自定义 Slate 性能叠加层（半透明黑底绿字），包含以下实时指标：
+
+| 指标    | 说明                                                                                                             |
+| ------- | ---------------------------------------------------------------------------------------------------------------- |
+| CEF FPS | CEF 合成器实际画面产出频率（基于 `OnAcceleratedPaint` 回调计数的滑动窗口平均值）                               |
+| Frames  | 自浏览器创建以来的累计合成帧数                                                                                   |
+| View    | 当前 CEF 渲染视口分辨率（像素）                                                                                  |
+| Mem     | UE 进程当前占用的物理内存（MB），包含 CEF 子进程开销                                                             |
+| Accel   | 渲染加速模式：`SharedTex`（Windows D3D11 共享纹理）、`DMA-BUF`（Linux Vulkan 零拷贝）、`CPU`（软渲染回退） |
+
+> **注意**：CEF FPS 是全页面合成频率，不等于视频帧率。视频播放由 GPU 内部解码管线独立处理，帧率不受限制。
+
+### 日志文件
+
+插件的 UE_LOG 输出（`LogWebNative` 类别）会自动写入独立日志文件：
+
+```
+<Project>/Saved/Logs/cef/WebNativeBrowser.log          # 插件日志
+<Project>/Saved/Logs/cef/cef.log                    # CEF Chromium 日志（如果有）
+```
+
+**受支持的日志详细度级别：**
+
+| 级别    | 说明                 | 示例                                                              |
+| ------- | -------------------- | ----------------------------------------------------------------- |
+| Error   | 必须关注的故障       | `CopyDmaBufToTexture FAILED`、`VK_ERROR_DEVICE_LOST`          |
+| Warning | 异常但可恢复         | `DMA-BUF copy fence wait TIMED OUT`、`SendMouseClick SKIPPED` |
+| Display | 关键状态变化（默认） | `CEF initialized`、`Browser created`                          |
+| Verbose | 高频调试信息         | 鼠标事件、每帧纹理提交、FPS 计数                                  |
+
+**运行时调整日志级别（控制台命令）：**
+
+```
+Log LogWebNative Verbose         # 开启最高详细度（含鼠标事件等所有日志）
+Log LogWebNative Display         # 恢复默认详细度
+Log LogWebNative Warning         # 仅显示警告和错误
+```
+
+**`Verbose` 级别会输出的内容包括：**
+
+- `SendMouseMove` — 鼠标移动事件
+- `SendMouseClick` — 鼠标点击事件
+- `OnMouseButtonDown` — 鼠标按下路由
+- `OnAcceleratedPaint` — 每 60 帧的渲染帧信息（Linux DMA-BUF / Windows）
+- `SendExternalBeginFrame` — 外部帧同步调用
+
+### DevTools 调试器
+
+```cpp
+// C++
+WebView->ShowDevTools();     // 打开 DevTools
+WebView->CloseDevTools();    // 关闭 DevTools
+WebView->ToggleDevTools();   // 切换开关
+```
+
+---
+
+## 高级功能
+
+### 透明背景叠加层
+
+用于将网页 UI 叠加在 3D 场景上：
+
+```ini
+[WebNative]
+cef_args=show-background-color background-color=0x00000000
+```
+
+```cpp
+// Widget 属性
+bTransparentBackground = true;
+```
+
+### 视频/音频权限
+
+支持完整的 WebRTC 媒体权限管理：
+
+```ini
+[WebNative]
+media_permission_policy=allow          # allow | deny | prompt
+permission_prompt_policy=allow
+allow_microphone=true
+allow_camera=true
+allow_desktop_capture=true
+allow_protected_media=true
+```
+
+### 鼠标透明穿透
+
+网页透明区域的鼠标事件穿透到 UE 场景：
+
+| 属性                            | 值    | 说明                              |
+| ------------------------------- | ----- | --------------------------------- |
+| bEnableMouseTransparency        | true  | 启用透明穿透                      |
+| MouseTransparencyAlphaThreshold | 0-255 | 透明度阈值，低于此值穿透          |
+| MouseTransparencyMaskBlockSize  | 1-16  | 透明掩码块大小（性能 / 精度平衡） |
+
+## 配置参考
+
+所有配置项位于 `Config/DefaultGame.ini` 的 `[WebNative]` 节点下。以下列出插件读取的全部 **32 个配置项**，按功能分类说明。
+
+> **配置优先级**：打包后可在 `<Project>/Saved/Config/Windows/Game.ini`（或 `Linux/Game.ini`）中覆盖默认值。只需添加 `[WebNative]` 节点并写入要覆盖的键即可，未写入的键保持 `DefaultGame.ini` 的默认值。
+>
+> **示例**：假设默认禁用了性能监视器，打包后需要开启：
+>
+> ```ini
+> ; <Project>/Saved/Config/Windows/Game.ini
+> [WebNative]
+> show_cef_performance_monitor=true
+> ```
+>
+> 这样就只覆盖了 `show_cef_performance_monitor`，其余 31 项仍使用 `DefaultGame.ini` 的默认值。
+
+### 常规设置
+
+| 配置键           | 类型 | 默认值    | 说明                                                          |
+| ---------------- | ---- | --------- | ------------------------------------------------------------- |
+| `clear_cache`  | bool | `false` | 启动时清除 CEF 浏览器缓存（Cookie、LocalStorage 等）          |
+| `clear_log`    | bool | `true`  | 启动时清除 CEF 日志文件                                       |
+| `offgpu`       | bool | `false` | 禁用 GPU 加速渲染，强制使用 CPU 软渲染。仅在 GPU 不可用时开启 |
+| `touch_events` | bool | `false` | 启用触摸输入支持（移动端/触屏设备）                           |
+| `keyboard_f5`  | bool | `false` | 允许 F5 键刷新网页                                            |
+| `ctrl_scale`   | bool | `false` | 允许 Ctrl + 鼠标滚轮缩放网页                                  |
+| `multi_open`   | bool | `false` | 允许同时创建多个 WebNative Browser Widget 实例                |
+
+### 调试与性能
+
+| 配置键                           | 类型 | 默认值   | 说明                                                                                                                       |
+| -------------------------------- | ---- | -------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `show_cef_performance_monitor` | bool | `true` | 在浏览器左上角显示实时性能叠加层（FPS、内存、渲染模式）                                                                    |
+| `show_download_notification`   | bool | `true` | 显示内置下载进度条和完成/失败通知（白色 Material 风格 toast）。设为 `false` 则仅广播 `WebNative` 下载事件，由开发者自行监听绘制 UI |
+| `debugging_port_min`           | int  | `9223` | 远程 DevTools 调试端口范围最小值。设为 0 则禁用远程调试                                                                    |
+| `debugging_port_max`           | int  | `9262` | 远程 DevTools 调试端口范围最大值。插件会在此范围内选择首个可用端口。设定后可通过 `http://localhost:<端口>` 访问 DevTools |
+
+### 媒体权限策略
+
+| 配置键                       | 类型   | 可选值                            | 说明                                  |
+| ---------------------------- | ------ | --------------------------------- | ------------------------------------- |
+| `media_permission_policy`  | string | `allow` / `deny` / `prompt` | 媒体设备（摄像头/麦克风）全局权限策略 |
+| `permission_prompt_policy` | string | `allow` / `deny` / `prompt` | 权限弹窗（通知/地理位置等）全局策略   |
+
+### 单项权限开关（16 项）
+
+以下配置键均为 `bool` 类型，`true` = 允许，`false` = 禁止。
+
+| 配置键                             | 默认值    | 权限说明                                   |
+| ---------------------------------- | --------- | ------------------------------------------ |
+| `allow_microphone`               | `true`  | 麦克风访问                                 |
+| `allow_camera`                   | `true`  | 摄像头访问                                 |
+| `allow_desktop_capture`          | `true`  | 屏幕/窗口捕获（getDisplayMedia）           |
+| `allow_clipboard`                | `true`  | 剪贴板读写                                 |
+| `allow_geolocation`              | `true`  | 地理位置                                   |
+| `allow_notifications`            | `true`  | 桌面通知                                   |
+| `allow_local_network_access`     | `true`  | 本地网络请求（局域网资源）                 |
+| `allow_file_system_access`       | `true`  | 本地文件系统访问（File System Access API） |
+| `allow_pointer_lock`             | `true`  | 鼠标指针锁定（Pointer Lock API，游戏用）   |
+| `allow_keyboard_lock`            | `true`  | 键盘锁定（Keyboard Lock API）              |
+| `allow_storage_access`           | `true`  | 第三方存储访问（Storage Access API）       |
+| `allow_protected_media`          | `true`  | 受保护内容播放（EME/Widevine DRM）         |
+| `allow_local_fonts`              | `true`  | 本地字体枚举（Local Font Access API）      |
+| `allow_midi_sysex`               | `false` | MIDI System Exclusive 消息                 |
+| `allow_multiple_downloads`       | `true`  | 多文件并发下载                             |
+| `allow_window_management`        | `true`  | 多屏幕/窗口管理（Window Management API）   |
+| `allow_extended_reality`         | `false` | WebXR 扩展现实（VR/AR）                    |
+| `allow_other_permission_prompts` | `false` | 其他未分类权限弹窗                         |
+
+### CEF 命令行参数
+
+| 配置键       | 类型   | 说明                                                                                                                                                                                            |
+| ------------ | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cefcore`  | string | CEF 核心进程参数（CEF Core Args），影响所有子进程。常用：`disable-web-security`、`no-proxy-server`、`allow-file-access-from-files`、`allow-universal-access-from-files`                 |
+| `cef_args` | string | CEF 浏览器进程参数（CEF Extra Args），仅影响渲染进程。常用：`show-background-color`、`background-color=0x00000000`（透明背景）、`disable-features=SitePerProcess`（禁用站点隔离降低内存） |
+
+> **注意**：`cefcore` 和 `cef_args` 的区别：
+>
+> - `cefcore` → CEF 核心命令行，所有 CEF 子进程（GPU、网络、渲染等）共用
+> - `cef_args` → 仅传递给渲染进程（Renderer Process），如背景色、Feature Flag 等
+
+### 推荐配置示例
+
+**开发环境（调试全开）：**
+
+```ini
+[WebNative]
+clear_cache=true
+clear_log=true
+offgpu=false
+touch_events=false
+keyboard_f5=false
+ctrl_scale=false
+show_cef_performance_monitor=true
+show_download_notification=true
+debugging_port_min=9223
+debugging_port_max=9262
+media_permission_policy=allow
+permission_prompt_policy=allow
+allow_microphone=true
+allow_camera=true
+allow_desktop_capture=true
+allow_clipboard=true
+allow_geolocation=true
+allow_notifications=true
+allow_local_network_access=true
+allow_file_system_access=true
+allow_pointer_lock=true
+allow_keyboard_lock=true
+allow_storage_access=true
+allow_protected_media=true
+allow_local_fonts=true
+allow_midi_sysex=false
+allow_multiple_downloads=true
+allow_window_management=true
+allow_extended_reality=false
+allow_other_permission_prompts=false
+cefcore=disable-web-security no-proxy-server allow-file-access-from-files allow-universal-access-from-files
+cef_args=disable-features=SitePerProcess
+```
+
+**生产环境（安全加固）：**
+
+```ini
+[WebNative]
+clear_cache=false
+clear_log=true
+offgpu=false
+touch_events=false
+keyboard_f5=false
+ctrl_scale=false
+multi_open=false
+show_cef_performance_monitor=false
+show_download_notification=true
+debugging_port_min=0
+debugging_port_max=0
+media_permission_policy=allow
+permission_prompt_policy=prompt
+allow_microphone=true
+allow_camera=true
+allow_desktop_capture=false
+allow_clipboard=true
+allow_geolocation=true
+allow_notifications=true
+allow_local_network_access=true
+allow_file_system_access=false
+allow_pointer_lock=true
+allow_keyboard_lock=false
+allow_storage_access=true
+allow_protected_media=true
+allow_local_fonts=false
+allow_midi_sysex=false
+allow_multiple_downloads=true
+allow_window_management=true
+allow_extended_reality=false
+allow_other_permission_prompts=false
+cefcore=no-proxy-server
+cef_args=disable-features=SitePerProcess
+```
+
+---
+
+## 技术规格
+
+| 项目            | 说明                                         |
+| --------------- | -------------------------------------------- |
+| 引擎版本        | Unreal Engine 5.1-UE5.8                      |
+| CEF 版本        | Chromium 144 (CEF 131)                       |
+| 支持平台        | Windows 10+, Linux (Vulkan, GLIBC ≥ 2.31)   |
+| 渲染后端        | D3D11/D3D12 (Windows), Vulkan (Linux)        |
+| 最大帧率        | 120 FPS                                      |
+| C++ 标准        | C++17                                        |
+
+### Linux 发行版兼容性
+
+> **最低要求：GLIBC 2.31**。低于此版本将无法启动，报 `GLIBC_X.XX not found` 错误。
+
+| 发行版                         | GLIBC  | 兼容状态   | 备注                                       |
+| ------------------------------ | ------ | ---------- | ------------------------------------------ |
+| Ubuntu 22.04 / 24.04           | 2.35+  | ✅ 支持    |                                            |
+| Ubuntu 20.04                   | 2.31   | ✅ 支持    |                                            |
+| Debian 11 (Bullseye)           | 2.31   | ✅ 支持    |                                            |
+| Debian 12 (Bookworm)           | 2.36   | ✅ 支持    |                                            |
+| CentOS Stream 9 / RHEL 9       | 2.34   | ✅ 支持    |                                            |
+| 麒麟 V10 SP1 (2503)            | 2.31   | ✅ 支持    | x86_64 版本，需确认 GLIBC ≥ 2.31           |
+| UOS Server 20 (A版/Debian系)   | 2.31   | ✅ 支持    | 内核 5.x 版本                              |
+| CentOS 8 / RHEL 8              | 2.28   | ❌ 不支持  | GLIBC 过低，已 EOL                         |
+| 麒麟 V10 SP1 (基础版)          | 2.28   | ❌ 不支持  | GLIBC 过低                                  |
+| UOS Server 20 (E版/欧拉版)     | 2.28   | ❌ 不支持  | GLIBC 过低，建议升级至 A版 或隔离安装 GLIBC 2.31 |
+| CentOS 7 / RHEL 7              | 2.17   | ❌ 不支持  | GLIBC 过低，已 EOL                         |
+
+> **提示**：若目标系统 GLIBC 低于 2.31，可考虑在 `/opt` 隔离安装 GLIBC 2.31（不影响系统），通过 `LD_LIBRARY_PATH` 指向新 GLIBC 运行。不建议直接替换系统 GLIBC，可能导致系统崩溃。
+
+---
+
+## 常见问题
+
+**Q: 透明背景已设置，但点击仍然有概率被阻挡无法穿透到 UE 场景？**
+
+A: CEF 中透明穿透有三个常见陷阱，按以下规则设置 CSS 即可避免：
+
+1. **不要用全屏 `<div>` 做视觉效果**（如闪屏）。用 `body` 伪元素替代，只覆盖需要的区域：
+
+```css
+/* 错误 — 全屏 div 阻挡点击 */
+.flash { position:fixed; inset:0; }
+
+/* 正确 — 伪元素只覆盖两侧 */
+body.flash::before, body.flash::after {
+  content:''; position:fixed; top:0; bottom:0; width:60px; pointer-events:none;
+}
+```
+
+2. **`backdrop-filter` 必须显式加 `pointer-events:none`**，且透明度为 0 时设为 `none`（不是 `blur(0px)`）：
+
+```css
+.overlay-bg {
+  backdrop-filter: blur(10px);
+  pointer-events: none;  /* 必须显式声明 */
+}
+```
+
+```js
+bg.style.backdropFilter = (alpha > 0) ? `blur(${px}px)` : 'none';
+```
+
+3. **全屏遮罩容器设 `pointer-events:none`**，只给需要交互的子元素设 `pointer-events:auto`：
+
+```css
+.overlay-panel { pointer-events: none; }   /* 全屏不拦截 */
+.panel-card    { pointer-events: auto; }   /* 卡片可交互 */
+```
+
+**原则**：少创建全屏 DOM 元素，每层都显式声明 `pointer-events`，`backdrop-filter` 不用就关掉。
+
+**Q: 网页无法正确渲染？**
+A: 确保 `bUseGpuAcceleratedRendering = true`，并检查 CEF 初始化日志 `LogWebNative`。
+
+**Q: 如何查看 CEF 自身版本和日志？**
+A: CEF 日志在 `Saved/Logs/cef/cef.log`，也可通过 `ShowDevTools()` 打开浏览器控制台查看。
+
+**Q: JS 消息延迟多少？**
+A: 单条消息 <1ms（进程内 IPC）。批量发送延迟如下：
+
+| 消息数     | 耗时    |
+| ---------- | ------- |
+|            |         |
+| 10 条      | ~5 ms   |
+| 100 条     | ~5 ms   |
+| 1,000 条   | ~6 ms   |
+| 10,000 条  | ~30 ms  |
+| 100,000 条 | ~220 ms |
+
+**Q: Linux 下长时间运行内存（RSS）持续增长怎么办？**
+A: 这是 UE5.x Linux 引擎的已知行为，与 插件无关。在 Linux 上，UE5 的 `FMallocBinned2` 使用 `FPooledVirtualMemoryAllocator` 管理内存池，默认配置下 `madvise(MADV_DONTNEED)` 从不调用（`GMemoryRangeDecommitIsNoOp=true`），导致 free 后的物理页不归还 OS。8MB 池在碎片化后几乎不会完全清空，RSS 只增不减。
+
+**解决方案（降低 70-78% 增长）：**
+
+在启动脚本中添加 `-vmapoolevict -vmapoolscale=1.0` 参数：
+
+```sh
+#!/bin/sh
+UE_TRUE_SCRIPT_NAME=$(echo "$0" | xargs readlink -f)
+UE_PROJECT_ROOT=$(dirname "$UE_TRUE_SCRIPT_NAME")
+chmod +x "$UE_PROJECT_ROOT/YourProject/Binaries/Linux/YourProject"
+exec "$UE_PROJECT_ROOT/YourProject/Binaries/Linux/YourProject" YourProject \
+    -vmapoolevict -vmapoolscale=1.0 "$@"
+```
+
+| 参数                  | 作用                                                                  |
+| --------------------- | --------------------------------------------------------------------- |
+| `-vmapoolevict`     | 启用 decommit，free 时调用 `madvise(MADV_DONTNEED)` 归还物理页给 OS |
+| `-vmapoolscale=1.0` | 阻止内存池指数增长（默认 Editor 为 1.4）                              |
+
+**效果对比**（EmptyProject 12 分钟测试）：
+
+| 指标            | 不加参数    | 加参数     | 改善   |
+| --------------- | ----------- | ---------- | ------ |
+| 8MB anon 增长率 | 1.5/min     | 0.45/min   | ↓ 70% |
+| RSS 增长率      | 13.2 MB/min | 2.9 MB/min | ↓ 78% |
+
+> **注意**：这些参数会影响 free 性能（每次 free 多一次系统调用），但实测对帧率影响可忽略不计。`FMemory::Trim()` 和 `r.Vulkan.*` cvar 对 Linux 池内存释放无效。

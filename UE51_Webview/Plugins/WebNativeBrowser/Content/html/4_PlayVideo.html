@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Play Video Demo</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    color: #e0e0e0;
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background: transparent;
+    user-select: none;
+    -webkit-user-select: none;
+    display: flex;
+    flex-direction: column;
+  }
+input,textarea{user-select:text;-webkit-user-select:text;}
+
+  /* ========== 顶部标题栏 ========== */
+  .title-bar {
+    flex-shrink: 0;
+    height: 46px;
+    background: rgba(20, 22, 28, 0.85);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 20px;
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    position: relative;
+    z-index: 100;
+  }
+  .title-bar h1 {
+    font-size: 17px;
+    font-weight: 600;
+    letter-spacing: 0.5px;
+    background: linear-gradient(135deg, #ff6e6e, #ff9a3c, #ffc93c);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+  }
+  .title-bar .platform-tag {
+    font-size: 11px;
+    padding: 3px 10px;
+    border-radius: 12px;
+    background: rgba(255,255,255,0.08);
+    color: rgba(255,255,255,0.5);
+  }
+
+  /* ========== 主体区域 ========== */
+  .main-area {
+    flex: 1;
+    display: flex;
+    overflow: hidden;
+  }
+
+  /* ========== 视频区域 ========== */
+  .video-section {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: stretch;
+    padding: 0;
+    position: relative;
+    z-index: 0;
+  }
+
+  .video-wrapper {
+    width: 100%;
+    height: 100%;
+    background: #000;
+    overflow: hidden;
+    position: relative;
+    z-index: 0;
+  }
+  .video-wrapper iframe {
+    width: 100%;
+    height: 100%;
+    border: none;
+  }
+
+  .video-placeholder {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    color: rgba(255,255,255,0.25);
+  }
+  .video-placeholder .icon {
+    font-size: 64px;
+    margin-bottom: 12px;
+  }
+  .video-placeholder .text {
+    font-size: 15px;
+    letter-spacing: 1px;
+  }
+
+  /* ========== 右侧信息面板 ========== */
+  .info-panel {
+    width: 300px;
+    background: rgba(20, 22, 28, 0.75);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border-left: 1px solid rgba(255,255,255,0.06);
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    z-index: 50;
+    padding: 16px;
+    overflow-y: auto;
+  }
+  .info-panel::-webkit-scrollbar { width: 4px; }
+  .info-panel::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.15); border-radius: 2px; }
+
+  .panel-section { margin-bottom: 20px; }
+  .panel-section:last-child { margin-bottom: 0; }
+
+  .panel-section-title {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 1.5px;
+    color: rgba(255,255,255,0.35);
+    margin-bottom: 8px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+  }
+
+  /* 提示卡片 */
+  .tip-card {
+    background: rgba(255,255,255,0.04);
+    border: 1px solid rgba(255,255,255,0.06);
+    border-radius: 8px;
+    padding: 12px;
+    font-size: 12px;
+    line-height: 1.7;
+    color: rgba(255,255,255,0.55);
+  }
+  .tip-card .code {
+    font-family: "SF Mono", "Consolas", "Monaco", monospace;
+    font-size: 11px;
+    background: rgba(255,255,255,0.06);
+    padding: 1px 5px;
+    border-radius: 3px;
+    color: #ff9a3c;
+  }
+
+  /* 日志 */
+  .log-area {
+    flex: 1;
+    min-height: 80px;
+    max-height: 200px;
+    overflow-y: auto;
+    font-family: "SF Mono", "Consolas", "Monaco", monospace;
+    font-size: 11px;
+    line-height: 1.6;
+    background: rgba(0,0,0,0.2);
+    border-radius: 8px;
+    padding: 8px;
+  }
+  .log-area::-webkit-scrollbar { width: 4px; }
+  .log-area::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 2px; }
+
+  .log-item {
+    padding: 2px 6px;
+    border-radius: 3px;
+    margin-bottom: 1px;
+  }
+  .log-item.send { color: #64b5f6; }
+  .log-item.recv { color: #81c784; }
+  .log-item.info { color: rgba(255,255,255,0.4); }
+  .log-item .ts { float: right; opacity: 0.4; font-size: 10px; }
+
+  /* ========== 底部控制栏 ========== */
+  .control-bar {
+    flex-shrink: 0;
+    height: 56px;
+    background: rgba(20, 22, 28, 0.85);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 0 20px;
+    border-top: 1px solid rgba(255,255,255,0.08);
+    position: relative;
+    z-index: 100;
+  }
+
+  /* URL 输入 */
+  .url-input-wrap {
+    flex: 1;
+    position: relative;
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+  .url-input {
+    flex: 1;
+    padding: 8px 14px;
+    background: rgba(255,255,255,0.06);
+    border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 8px;
+    color: #e0e0e0;
+    font-size: 13px;
+    font-family: "SF Mono", "Consolas", "Monaco", monospace;
+    outline: none;
+    transition: border-color 0.15s;
+  }
+  .url-input:focus { border-color: rgba(255,154,60,0.5); }
+  .url-input::placeholder { color: rgba(255,255,255,0.2); }
+
+  /* 按钮 */
+  .btn {
+    padding: 8px 20px;
+    border: none;
+    border-radius: 8px;
+    font-size: 13px;
+    font-family: inherit;
+    cursor: pointer;
+    transition: all 0.15s;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .btn:hover { filter: brightness(1.15); transform: translateY(-1px); }
+  .btn:active { transform: translateY(0); }
+  .btn:disabled { opacity: 0.4; cursor: not-allowed; filter: none; transform: none; }
+
+  .btn-load {
+    background: linear-gradient(135deg, #ff6e6e, #ff9a3c);
+    color: #fff;
+  }
+  .btn-reset {
+    background: rgba(255,255,255,0.08);
+    color: rgba(255,255,255,0.6);
+    font-weight: 400;
+  }
+  .btn-clear {
+    font-size: 11px;
+    padding: 4px 10px;
+    background: rgba(255,255,255,0.06);
+    color: rgba(255,255,255,0.4);
+    border-radius: 4px;
+    border: none;
+    cursor: pointer;
+    font-family: inherit;
+    margin-top: 6px;
+  }
+
+  /* 响应式 */
+  @media (max-width: 800px) {
+    .main-area { flex-direction: column; }
+    .info-panel { width: 100%; max-height: 200px; border-left: none; border-top: 1px solid rgba(255,255,255,0.06); }
+    .video-wrapper { max-width: 100%; }
+    .control-bar { gap: 8px; padding: 0 10px; }
+    .platform-btn { padding: 6px 10px; font-size: 12px; }
+  }
+</style>
+</head>
+<body>
+
+<!-- ===== 顶部标题栏 ===== -->
+<div class="title-bar">
+  <h1>Play Video Demo</h1>
+  <span class="platform-tag" id="platformTag">Bilibili</span>
+</div>
+
+<!-- ===== 主体区域 ===== -->
+<div class="main-area">
+
+  <!-- 视频播放区 -->
+  <div class="video-section">
+    <div class="video-wrapper" id="videoWrapper">
+      <div class="video-placeholder" id="videoPlaceholder">
+        <span class="icon">🎬</span>
+        <span class="text">Enter a video URL below</span>
+      </div>
+      <iframe id="videoFrame" style="display:none;" allow="autoplay; encrypted-media; picture-in-picture" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-presentation"></iframe>
+    </div>
+  </div>
+
+  <!-- 右侧信息面板 -->
+  <div class="info-panel" id="infoPanel">
+    <div class="panel-section">
+      <div class="panel-section-title">How to Use</div>
+      <div class="tip-card">
+        <p>1. Paste a video URL or BV/Video ID</p>
+        <p>2. Click <b>Load Video</b> to play</p>
+        <p style="margin-top:6px;">Or enter any web URL — it will navigate directly in the video area</p>
+      </div>
+    </div>
+
+    <div class="panel-section">
+      <div class="panel-section-title">Current Source</div>
+      <div class="tip-card">
+        <p style="word-break:break-all;font-family:'SF Mono','Consolas','Monaco',monospace;font-size:11px;" id="currentUrl">—</p>
+      </div>
+    </div>
+
+    <div class="panel-section">
+      <div class="panel-section-title">Message Log</div>
+      <div class="log-area" id="logArea">
+        <div class="log-item info">等待操作...</div>
+      </div>
+      <button class="btn-clear" onclick="clearLog()">Clear</button>
+    </div>
+
+    <div class="panel-section">
+      <div class="panel-section-title">Keyboard Shortcuts</div>
+      <div class="tip-card">
+        <p><span class="code">Enter</span> — Load video</p>
+        <p><span class="code">Ctrl+L</span> — Focus URL input</p>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ===== 底部控制栏 ===== -->
+<div class="control-bar">
+  <!-- URL 输入 -->
+  <div class="url-input-wrap">
+    <input
+      type="text"
+      class="url-input"
+      id="urlInput"
+      placeholder="Paste any video URL or web link..."
+      autocomplete="off"
+    >
+  </div>
+
+  <!-- 按钮 -->
+  <button class="btn btn-load" id="btnLoad">Load Video</button>
+  <button class="btn btn-reset" id="btnReset">Reset</button>
+</div>
+
+<script>
+(function() {
+  // ========== DOM 引用 ==========
+  const urlInput       = document.getElementById('urlInput');
+  const btnLoad        = document.getElementById('btnLoad');
+  const btnReset       = document.getElementById('btnReset');
+  const videoWrapper   = document.getElementById('videoWrapper');
+  const videoFrame     = document.getElementById('videoFrame');
+  const videoHolder    = document.getElementById('videoPlaceholder');
+  const platformTag    = document.getElementById('platformTag');
+  const currentUrlEl   = document.getElementById('currentUrl');
+  const logArea        = document.getElementById('logArea');
+
+  // ========== 默认视频 ==========
+  var DEFAULT_VIDEO_URL = 'https://www.bilibili.com/video/BV1R1e4zKEh1';
+  var DEFAULT_VIDEO_TEXT = 'Bilibili: BV1R1e4zKEh1';
+
+  // ========== 日志 ==========
+  function escapeHtml(str) {
+    var div = document.createElement('div');
+    div.textContent = String(str);
+    return div.innerHTML;
+  }
+
+  function addLog(type, msg) {
+    var div = document.createElement('div');
+    div.className = 'log-item ' + type;
+    var now = new Date();
+    var ts = now.toLocaleTimeString('zh-CN', { hour12: false }) + '.' +
+             String(now.getMilliseconds()).padStart(3, '0');
+    div.innerHTML = escapeHtml(msg) + '<span class="ts">' + ts + '</span>';
+    logArea.appendChild(div);
+    logArea.scrollTop = logArea.scrollHeight;
+    while (logArea.children.length > 100) {
+      logArea.removeChild(logArea.firstChild);
+    }
+  }
+
+  window.clearLog = function() {
+    logArea.innerHTML = '<div class="log-item info">Cleared</div>';
+  };
+
+  // ========== 补全协议 ==========
+  function ensureProtocol(rawUrl) {
+    if (/^https?:\/\//i.test(rawUrl)) return rawUrl;
+    if (/^\/\//.test(rawUrl)) return 'https:' + rawUrl;
+    return 'https://' + rawUrl;
+  }
+
+  // ========== 加载页面 ==========
+  function loadPage(url, label) {
+    videoHolder.style.display = 'none';
+    videoFrame.style.display = 'block';
+    videoFrame.src = url;
+    currentUrlEl.textContent = label || url;
+  }
+
+  function loadDefaultVideo() {
+    loadPage(DEFAULT_VIDEO_URL, DEFAULT_VIDEO_TEXT);
+    platformTag.textContent = 'Bilibili';
+    addLog('info', 'Loaded default video');
+  }
+
+  // ========== 按钮：加载 ==========
+  btnLoad.addEventListener('click', function() {
+    var rawUrl = urlInput.value.trim();
+    if (!rawUrl) {
+      addLog('info', 'No URL entered, loading default video');
+      loadDefaultVideo();
+      return;
+    }
+
+    var url = ensureProtocol(rawUrl);
+    addLog('info', 'Navigating to: ' + url);
+    loadPage(url, url);
+    platformTag.textContent = 'Web';
+  });
+
+  // ========== 按钮：重置 ==========
+  btnReset.addEventListener('click', function() {
+    urlInput.value = '';
+    loadDefaultVideo();
+    addLog('info', 'Reset to default video');
+  });
+
+  // ========== 键盘快捷键 ==========
+  document.addEventListener('keydown', function(e) {
+    if (e.key === 'Enter' && document.activeElement === urlInput) {
+      e.preventDefault();
+      btnLoad.click();
+    }
+    if (e.ctrlKey && e.key === 'l') {
+      e.preventDefault();
+      urlInput.focus();
+      urlInput.select();
+    }
+  });
+
+  // ========== 监听 UE 消息 ==========
+  if (window.WebNative && window.WebNative.on) {
+    window.WebNative.on('PlayVideo', function(body) {
+      var data = typeof body === 'string' ? JSON.parse(body) : body;
+      var urlToPlay = data.url;
+      if (urlToPlay) {
+        addLog('recv', 'UE请求加载: ' + urlToPlay);
+        var url = ensureProtocol(urlToPlay);
+        loadPage(url, urlToPlay);
+        platformTag.textContent = 'Web';
+        addLog('recv', '已加载');
+      }
+    });
+  }
+
+ 
+  // ========== 启动 ==========
+  // 不自动播放，只填入默认地址
+  urlInput.value = DEFAULT_VIDEO_URL;
+
+  // 通知 UE 页面就绪
+  if (window.WebNative && window.WebNative.send) {
+    window.WebNative.send('PlayVideoPageReady', JSON.stringify({
+      time: Date.now()
+    }));
+  }
+
+  // 暴露 API 供外部调用
+  window.playVideoAPI = {
+    loadUrl: function(url) {
+      var finalUrl = ensureProtocol(url);
+      loadPage(finalUrl, url);
+      platformTag.textContent = 'Web';
+    },
+    loadDefault: loadDefaultVideo,
+    reset: function() {
+      urlInput.value = '';
+      loadDefaultVideo();
+    }
+  };
+
+})();
+</script>
+
+</body>
+</html>

@@ -1,0 +1,8 @@
+# Python 虚拟环境
+venv/
+
+# 日志
+server.log
+
+# 授权文件 - 每次生成不同,不入库
+licenses/

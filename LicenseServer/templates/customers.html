@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>客户管理 - WebNativeBrowser License Server</title>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+body{font-family:"Segoe UI","Microsoft YaHei",sans-serif;background:#f5f7fa;color:#1e293b;}
+.sidebar{position:fixed;top:0;left:0;width:220px;height:100vh;background:#1e293b;display:flex;flex-direction:column;padding:20px 0;z-index:100;}
+.sidebar-logo{color:#fff;font-size:16px;font-weight:700;padding:0 24px 24px;border-bottom:1px solid #334155;}
+.sidebar-nav{flex:1;padding:16px 0;display:flex;flex-direction:column;}
+.sidebar-nav a{color:#94a3b8;text-decoration:none;font-size:14px;padding:10px 24px;transition:all .15s;border-left:3px solid transparent;}
+.sidebar-nav a:hover{color:#fff;background:#334155;}
+.sidebar-nav a.active{color:#fff;background:#334155;border-left-color:#2563eb;}
+.sidebar-footer{padding:16px 24px;border-top:1px solid #334155;}
+.logout-link{color:#ef4444;text-decoration:none;font-size:13px;}
+.logout-link:hover{color:#f87171;}
+.main-content{margin-left:220px;padding:32px;min-height:100vh;}
+.card{background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:24px;margin-bottom:24px;box-shadow:0 1px 3px rgba(0,0,0,0.1);}
+.page-title{font-size:22px;font-weight:700;color:#1e293b;margin-bottom:24px;}
+.section-title{font-size:16px;font-weight:600;color:#1e293b;margin-bottom:16px;}
+.btn{display:inline-block;padding:8px 18px;border-radius:6px;font-size:13px;text-decoration:none;border:1px solid #e2e8f0;color:#475569;cursor:pointer;background:#fff;transition:all .15s;}
+.btn:hover{background:#f1f5f9;border-color:#cbd5e1;}
+.btn.primary{background:#2563eb;border-color:#2563eb;color:#fff;}
+.btn.primary:hover{background:#1d4ed8;}
+.btn.danger{color:#ef4444;border-color:#fecaca;}
+.btn.danger:hover{background:#fef2f2;}
+.btn.small{padding:5px 12px;font-size:12px;}
+table{width:100%;border-collapse:collapse;background:#fff;border-radius:8px;overflow:hidden;border:1px solid #e2e8f0;box-shadow:0 1px 3px rgba(0,0,0,0.1);}
+th{background:#f8fafc;color:#64748b;font-weight:600;padding:12px 16px;text-align:left;font-size:13px;border-bottom:1px solid #e2e8f0;}
+td{padding:12px 16px;font-size:13px;border-bottom:1px solid #f1f5f9;}
+tr:last-child td{border-bottom:none;}
+tr:hover td{background:#f8fafc;}
+.flash{padding:12px 16px;border-radius:6px;margin-bottom:16px;font-size:13px;}
+.flash.error{background:#fef2f2;border:1px solid #fecaca;color:#dc2626;}
+.flash.success{background:#f0fdf4;border:1px solid #bbf7d0;color:#16a34a;}
+.flash.warning{background:#fffbeb;border:1px solid #fde68a;color:#d97706;}
+input[type="text"],input[type="email"],input[type="password"],input[type="number"],input[type="date"],textarea,select{width:100%;padding:9px 13px;background:#fff;border:1px solid #e2e8f0;border-radius:6px;color:#1e293b;font-size:14px;outline:none;transition:border-color .15s;}
+input:focus,textarea:focus,select:focus{border-color:#2563eb;box-shadow:0 0 0 3px rgba(37,99,235,0.1);}
+input[type="date"]{color:#1e293b;background:#fff;}
+input[type="date"]::-webkit-calendar-picker-indicator{filter:invert(0);cursor:pointer;opacity:0.6;}
+input[type="date"]::-webkit-calendar-picker-indicator:hover{opacity:1;}
+label{display:block;font-size:13px;color:#64748b;margin-bottom:6px;font-weight:500;}
+.form-group{margin-bottom:16px;}
+.modal-overlay{display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.4);z-index:200;align-items:center;justify-content:center;}
+.modal-overlay.show{display:flex;}
+.modal{background:#fff;border-radius:12px;padding:32px;width:760px;max-width:95vw;max-height:90vh;overflow-y:auto;box-shadow:0 20px 60px rgba(0,0,0,0.2);}
+.modal h2{font-size:18px;color:#1e293b;margin-bottom:24px;}
+.modal .actions{display:flex;gap:10px;justify-content:flex-end;margin-top:24px;}
+.search-bar{margin-bottom:24px;}
+.search-bar form{display:flex;gap:8px;max-width:500px;}
+.search-bar input{flex:1;}
+.actions-bar{display:flex;gap:10px;margin-bottom:24px;flex-wrap:wrap;align-items:center;}
+.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px 24px;}
+.form-grid .full{grid-column:1/-1;}
+.badge{display:inline-block;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:600;}
+.badge.individual{background:#dbeafe;color:#1e40af;}
+.badge.company{background:#dcfce7;color:#166534;}
+</style>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="sidebar-logo">WebNativeBrowser</div>
+  <nav class="sidebar-nav">
+    <a href="/" class="{% if request.path == '/' %}active{% endif %}">仪表盘</a>
+    <a href="/customers" class="{% if '/customers' in request.path %}active{% endif %}">客户管理</a>
+    <a href="/keys" class="{% if '/keys' in request.path %}active{% endif %}">密钥管理</a>
+    <a href="/audit" class="{% if '/audit' in request.path %}active{% endif %}">审计日志</a>
+    <a href="/settings" class="{% if '/settings' in request.path %}active{% endif %}">设置</a>
+    <a href="/tools/decoder" class="{% if '/tools' in request.path %}active{% endif %}">工具</a>
+  </nav>
+  <div class="sidebar-footer">
+    <a href="/logout" class="logout-link">退出登录</a>
+  </div>
+</aside>
+<div class="main-content">
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}
+      <div class="flash {{ category }}">{{ message }}</div>
+    {% endfor %}
+  {% endwith %}
+
+  <div class="page-title">客户管理</div>
+
+  <div class="actions-bar">
+    <form method="GET" action="/customers" style="display:flex;gap:8px;">
+      <input type="text" name="q" value="{{ search or '' }}" placeholder="搜索客户、客户端..." style="width:250px;">
+      <button type="submit" class="btn small">搜索</button>
+      {% if search %}<a href="/customers" class="btn small">清除</a>{% endif %}
+    </form>
+    <div style="margin-left:auto;">
+      <button class="btn primary" onclick="showAddModal()">+ 添加客户</button>
+    </div>
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>名称</th>
+        <th>类型</th>
+        <th>联系方式</th>
+        <th>税号</th>
+        <th>授权周期</th>
+        <th>用户数</th>
+        <th>创建时间</th>
+        <th>操作</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for c in customers %}
+      <tr>
+        <td><a href="/customers/{{ c.id }}" style="color:#2563eb;text-decoration:none;font-weight:600;">{{ c.name }}</a></td>
+        <td>
+          {% if c.customer_type == 'individual' %}
+            <span class="badge individual">个人</span>
+          {% else %}
+            <span class="badge company">企业</span>
+          {% endif %}
+        </td>
+        <td>{{ c.email or c.phone or '-' }}</td>
+        <td>{{ c.tax_id or '-' }}</td>
+        <td>{{ c.license_start_date or '-' }} ~ {{ c.license_expire_date or '-' }}</td>
+        <td>{{ c.client_count or 0 }}</td>
+        <td>{{ c.created_at[:10] }}</td>
+        <td>
+          <a href="/customers/{{ c.id }}" class="btn small primary">管理用户</a>
+          <button class="btn small" onclick='showEditModal(this)'
+            data-id="{{ c.id }}"
+            data-name="{{ c.name }}"
+            data-type="{{ c.customer_type or 'company' }}"
+            data-company="{{ c.company or '' }}"
+            data-email="{{ c.email or '' }}"
+            data-phone="{{ c.phone or '' }}"
+            data-tax-id="{{ c.tax_id or '' }}"
+            data-start="{{ c.license_start_date or '' }}"
+            data-expire="{{ c.license_expire_date or '' }}"
+            data-notes="{{ c.notes or '' }}">编辑</button>
+          <form method="POST" action="/customers/{{ c.id }}/delete" style="display:inline;" onsubmit="return confirm('确定删除此客户?')">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+            <button class="btn small danger" type="submit">删除</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<!-- Add Customer Modal -->
+<div class="modal-overlay" id="addModal">
+  <div class="modal">
+    <h2>添加客户</h2>
+    <form method="POST" action="/customers/add">
+      <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+      <div class="form-grid">
+        <div class="form-group"><label>客户类型 *</label>
+          <select name="customer_type" id="add_type">
+            <option value="company">企业</option>
+            <option value="individual">个人</option>
+          </select>
+        </div>
+        <div class="form-group"><label>客户名称 *</label><input type="text" name="name" required></div>
+        <div class="form-group"><label>组织/公司</label><input type="text" name="company"></div>
+        <div class="form-group"><label>邮箱</label><input type="email" name="email"></div>
+        <div class="form-group"><label>电话</label><input type="text" name="phone"></div>
+        <div class="form-group"><label>税号</label><input type="text" name="tax_id"></div>
+        <div class="form-group"><label>授权开始时间</label><input type="datetime-local" name="license_start_date" step="1"></div>
+        <div class="form-group"><label>授权到期时间</label><input type="datetime-local" name="license_expire_date" step="1"></div>
+        <div class="form-group full"><label>备注</label><textarea name="notes" rows="3"></textarea></div>
+      </div>
+      <div class="actions">
+        <button type="button" class="btn" onclick="closeModal('addModal')">取消</button>
+        <button type="submit" class="btn primary">创建</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Edit Customer Modal -->
+<div class="modal-overlay" id="editModal">
+  <div class="modal">
+    <h2>编辑客户</h2>
+    <form method="POST" action="" id="editForm">
+      <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+      <div class="form-grid">
+        <div class="form-group"><label>客户类型 *</label>
+          <select name="customer_type" id="edit_type">
+            <option value="company">企业</option>
+            <option value="individual">个人</option>
+          </select>
+        </div>
+        <div class="form-group"><label>客户名称 *</label><input type="text" name="name" id="edit_name" required></div>
+        <div class="form-group"><label>组织/公司</label><input type="text" name="company" id="edit_company"></div>
+        <div class="form-group"><label>邮箱</label><input type="email" name="email" id="edit_email"></div>
+        <div class="form-group"><label>电话</label><input type="text" name="phone" id="edit_phone"></div>
+        <div class="form-group"><label>税号</label><input type="text" name="tax_id" id="edit_tax_id"></div>
+        <div class="form-group"><label>授权开始时间</label><input type="datetime-local" name="license_start_date" id="edit_license_start_date" step="1"></div>
+        <div class="form-group"><label>授权到期时间</label><input type="datetime-local" name="license_expire_date" id="edit_license_expire_date" step="1"></div>
+        <div class="form-group full"><label>备注</label><textarea name="notes" id="edit_notes" rows="3"></textarea></div>
+      </div>
+      <div class="actions">
+        <button type="button" class="btn" onclick="closeModal('editModal')">取消</button>
+        <button type="submit" class="btn primary">保存</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<script>
+function showAddModal(){ document.getElementById('addModal').classList.add('show'); }
+function showEditModal(btn){
+  var d = btn.dataset;
+  document.getElementById('edit_name').value = d.name || '';
+  document.getElementById('edit_type').value = d.type || 'company';
+  document.getElementById('edit_company').value = d.company || '';
+  document.getElementById('edit_email').value = d.email || '';
+  document.getElementById('edit_phone').value = d.phone || '';
+  document.getElementById('edit_tax_id').value = d.taxId || '';
+  document.getElementById('edit_license_start_date').value = (d.start || '').replace(' ', 'T');
+  document.getElementById('edit_license_expire_date').value = (d.expire || '').replace(' ', 'T');
+  document.getElementById('edit_notes').value = d.notes || '';
+  document.getElementById('editForm').action = '/customers/' + d.id + '/edit';
+  document.getElementById('editModal').classList.add('show');
+}
+function closeModal(id){ document.getElementById(id).classList.remove('show'); }
+</script>
+</body>
+</html>

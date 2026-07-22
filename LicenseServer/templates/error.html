@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Error {{ code }} - WebNativeBrowser License Server</title>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+body{font-family:"Segoe UI","Microsoft YaHei",sans-serif;background:#f5f7fa;color:#1e293b;}
+.error-wrapper{display:flex;align-items:center;justify-content:center;min-height:100vh;background:#f5f7fa;}
+.error-box{text-align:center;}
+.error-box .code{font-size:72px;font-weight:700;color:#ef4444;margin-bottom:12px;}
+.error-box .message{font-size:16px;color:#64748b;margin-bottom:28px;}
+.error-box a{display:inline-block;padding:10px 24px;background:#2563eb;color:#fff;text-decoration:none;border-radius:6px;font-size:14px;}
+</style>
+</head>
+<body>
+<div class="error-wrapper">
+  <div class="error-box">
+    <div class="code">{{ code }}</div>
+    <div class="message">{{ message }}</div>
+    <a href="/">返回首页</a>
+  </div>
+</div>
+</body>
+</html>

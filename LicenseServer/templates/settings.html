@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>设置 - WebNativeBrowser License Server</title>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+body{font-family:"Segoe UI","Microsoft YaHei",sans-serif;background:#f5f7fa;color:#1e293b;}
+.sidebar{position:fixed;top:0;left:0;width:220px;height:100vh;background:#1e293b;display:flex;flex-direction:column;padding:20px 0;z-index:100;}
+.sidebar-logo{color:#fff;font-size:16px;font-weight:700;padding:0 24px 24px;border-bottom:1px solid #334155;}
+.sidebar-nav{flex:1;padding:16px 0;display:flex;flex-direction:column;}
+.sidebar-nav a{color:#94a3b8;text-decoration:none;font-size:14px;padding:10px 24px;transition:all .15s;border-left:3px solid transparent;}
+.sidebar-nav a:hover{color:#fff;background:#334155;}
+.sidebar-nav a.active{color:#fff;background:#334155;border-left-color:#2563eb;}
+.sidebar-footer{padding:16px 24px;border-top:1px solid #334155;}
+.logout-link{color:#ef4444;text-decoration:none;font-size:13px;}
+.logout-link:hover{color:#f87171;}
+.main-content{margin-left:220px;padding:32px;min-height:100vh;}
+.card{background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:24px;margin-bottom:24px;box-shadow:0 1px 3px rgba(0,0,0,0.1);}
+.page-title{font-size:22px;font-weight:700;color:#1e293b;margin-bottom:24px;}
+.section-title{font-size:16px;font-weight:600;color:#1e293b;margin-bottom:16px;}
+.btn{display:inline-block;padding:8px 18px;border-radius:6px;font-size:13px;text-decoration:none;border:1px solid #e2e8f0;color:#475569;cursor:pointer;background:#fff;transition:all .15s;}
+.btn:hover{background:#f1f5f9;border-color:#cbd5e1;}
+.btn.primary{background:#2563eb;border-color:#2563eb;color:#fff;}
+.btn.primary:hover{background:#1d4ed8;}
+.btn.danger{color:#ef4444;border-color:#fecaca;}
+.btn.danger:hover{background:#fef2f2;}
+.flash{padding:12px 16px;border-radius:6px;margin-bottom:16px;font-size:13px;}
+.flash.error{background:#fef2f2;border:1px solid #fecaca;color:#dc2626;}
+.flash.success{background:#f0fdf4;border:1px solid #bbf7d0;color:#16a34a;}
+.flash.warning{background:#fffbeb;border:1px solid #fde68a;color:#d97706;}
+.flash.info{background:#eff6ff;border:1px solid #bfdbfe;color:#2563eb;}
+input[type="text"],input[type="email"],input[type="password"],input[type="number"],input[type="date"],textarea,select{width:100%;padding:9px 13px;background:#fff;border:1px solid #e2e8f0;border-radius:6px;color:#1e293b;font-size:14px;outline:none;transition:border-color .15s;}
+input:focus,textarea:focus,select:focus{border-color:#2563eb;box-shadow:0 0 0 3px rgba(37,99,235,0.1);}
+label{display:block;font-size:13px;color:#64748b;margin-bottom:6px;font-weight:500;}
+.form-group{margin-bottom:16px;}
+.info-card{background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:24px;margin-bottom:24px;box-shadow:0 1px 3px rgba(0,0,0,0.1);}
+.info-card h3{font-size:14px;color:#64748b;margin-bottom:16px;font-weight:600;}
+.warning-box{background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:16px;margin-bottom:24px;}
+.warning-box p{color:#64748b;font-size:12px;line-height:1.5;}
+</style>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="sidebar-logo">WebNativeBrowser</div>
+  <nav class="sidebar-nav">
+    <a href="/" class="{% if request.path == '/' %}active{% endif %}">仪表盘</a>
+    <a href="/customers" class="{% if '/customers' in request.path %}active{% endif %}">客户管理</a>
+    <a href="/keys" class="{% if '/keys' in request.path %}active{% endif %}">密钥管理</a>
+    <a href="/audit" class="{% if '/audit' in request.path %}active{% endif %}">审计日志</a>
+    <a href="/settings" class="{% if '/settings' in request.path %}active{% endif %}">设置</a>
+    <a href="/tools/decoder" class="{% if '/tools' in request.path %}active{% endif %}">工具</a>
+  </nav>
+  <div class="sidebar-footer">
+    <a href="/logout" class="logout-link">退出登录</a>
+  </div>
+</aside>
+<div class="main-content">
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for category, message in messages %}
+      <div class="flash {{ category }}">{{ message }}</div>
+    {% endfor %}
+  {% endwith %}
+
+  <div class="page-title">修改密码</div>
+  <div class="warning-box">
+    <p>修改密码后,加密的RSA私钥将使用新密码重新加密。请务必记住新密码,否则将无法生成新的授权文件。</p>
+  </div>
+  <div class="info-card">
+    <form method="POST" action="/settings">
+      <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+      <div class="form-group">
+        <label>新密码 (最少12个字符)</label>
+        <input type="password" name="new_password" minlength="12" placeholder="输入新密码">
+      </div>
+      <div class="form-group">
+        <label>确认密码</label>
+        <input type="password" name="confirm_password" minlength="12" placeholder="再次输入新密码">
+      </div>
+      <button type="submit" class="btn primary">更新密码</button>
+    </form>
+  </div>
+</div>
+</body>
+</html>
