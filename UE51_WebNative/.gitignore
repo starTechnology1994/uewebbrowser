@@ -32,23 +32,27 @@ DerivedDataCache/*
 
 # CEF large binaries (exceed Gitee 50MB limit)
 Plugins/WebNativeBrowser/Source/ThirdParty/CEF/Linux/
+Plugins/WebNativeBrowser/Source/ThirdParty/CEF/Win64/
+Plugins/WebNativeBrowser/Source/ThirdParty/CEF/Win32/
+
+# VS / IDE
+.vs/
+.idea/
 
 # dtstudio
-Content/StarterContent/
-StreamingAssets/
-Plugins/Developer/
-Content/Assets/CustomEditor/Entity/
-Script/
 /Plugins/CefBase
 /Plugins/WebView
 Samples/
+
+# Project Content (engine resources, not needed in git)
+/Content/
+
+# Release / Packaging
 /webview.machine.code.dat
 /Paks
 /Release
 /Releases
 /Packaged
 /Package
-/Content/license/*.dat
 /CosmoSim
-/Content/NaniteData
 /WebNativeBrowser

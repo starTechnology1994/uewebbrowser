@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
 
 Unreal Engine 5 的 Chromium Embedded Framework (CEF) 集成插件，提供原生浏览器渲染能力，支持 Windows 和 Linux (x86_64, arm64) 双平台。Linux 最低要求 **GLIBC 2.31**，详见[技术规格 → Linux 发行版兼容性](#linux-发行版兼容性)。
 
@@ -558,6 +558,21 @@ allow_protected_media=true
 >
 > - `cefcore` → CEF 核心命令行，所有 CEF 子进程（GPU、网络、渲染等）共用
 > - `cef_args` → 仅传递给渲染进程（Renderer Process），如背景色、Feature Flag 等
+
+### Linux 内置默认参数
+
+插件在 Linux 平台内置以下 CEF 参数（无需配置，自动生效）：
+
+| 参数 | 说明 |
+| ---- | ---- |
+| `--single-process` | 强制 CEF 单进程模式，所有子进程（渲染/GPU/网络）与主进程合并 |
+| `--disable-features=NetworkService` | 禁用 Chromium 进程外网络服务，网络请求在主进程直接处理 |
+
+**为什么需要这些参数？**
+
+Chromium 144 默认将网络栈拆分为独立的 `NetworkService` 子进程，通过 Mojo IPC 与主进程通信。在国内 CPU（如飞腾、鲲鹏）+ 国产 GPU（如砺算）等硬件组合上，Mojo IPC 的 Unix domain socket / eventfd 机制可能卡死，导致后续 HTTP 请求全部 Pending，表现为网页图片加载不全、视频脚本加载失败等问题。
+
+这两个参数将 NetworkService 降级为进程内模式，绕过 IPC 通信，兼容性更好，且对此类嵌入场景无实际性能损失。
 
 ### 推荐配置示例
 

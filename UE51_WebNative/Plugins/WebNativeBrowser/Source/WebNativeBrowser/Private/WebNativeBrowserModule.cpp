@@ -17,6 +17,7 @@
 #include "Framework/Application/SlateApplication.h"
 
 #if PLATFORM_LINUX
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -449,6 +450,29 @@ void AppendCefArgs(CefRefPtr<CefCommandLine> CommandLine, const FString& ArgsTex
 	}
 }
 
+#if PLATFORM_LINUX
+/** Detect whether VA-API hardware video acceleration is available at runtime.
+ *  Uses dlopen/dlsym to probe libva without introducing a link-time dependency. */
+static bool IsVaApiAvailable()
+{
+	void* VaHandle = dlopen("libva.so.2", RTLD_NOW | RTLD_GLOBAL);
+	if (!VaHandle)
+	{
+		return false;
+	}
+	using VaInitFn = int (*)(void*, int*, int*);
+	VaInitFn VaInit = reinterpret_cast<VaInitFn>(dlsym(VaHandle, "vaInitialize"));
+	bool bAvailable = false;
+	if (VaInit)
+	{
+		int Major = 0, Minor = 0;
+		bAvailable = (VaInit(nullptr, &Major, &Minor) == 0);
+	}
+	dlclose(VaHandle);
+	return bAvailable;
+}
+#endif
+
 class FWebNativeBrowserBrowserApp final : public CefApp, public CefBrowserProcessHandler
 {
 public:
@@ -520,7 +544,14 @@ private:
 		}
 
 		CommandLine->AppendSwitch("enable-begin-frame-scheduling");
+#if PLATFORM_LINUX
+		if (IsVaApiAvailable())
+		{
+			CommandLine->AppendSwitch("enable-accelerated-video-decode");
+		}
+#else
 		CommandLine->AppendSwitch("enable-accelerated-video-decode");
+#endif
 		CommandLine->AppendSwitch("disable-pinch");
 		CommandLine->AppendSwitch("disable-background-networking");
 		CommandLine->AppendSwitch("disable-component-update");
@@ -531,7 +562,14 @@ private:
 		CommandLine->AppendSwitchWithValue("touch-events", Options.bTouch ? "enabled" : "disabled");
 		CommandLine->AppendSwitchWithValue("autoplay-policy", "no-user-gesture-required");
 #if PLATFORM_LINUX
-		CommandLine->AppendSwitchWithValue("enable-features", "PlatformHEVCDecoderSupport,VaapiVideoDecoder,VaapiVideoEncoder,Vulkan");
+		{
+			FString Features = TEXT("PlatformHEVCDecoderSupport,Vulkan");
+			if (IsVaApiAvailable())
+			{
+				Features += TEXT(",VaapiVideoDecoder,VaapiVideoEncoder");
+			}
+			CommandLine->AppendSwitchWithValue("enable-features", TCHAR_TO_UTF8(*Features));
+		}
 #else
 		CommandLine->AppendSwitchWithValue("enable-features", "PlatformHEVCDecoderSupport");
 #endif
@@ -558,6 +596,14 @@ private:
 		AppendCefArgs(CommandLine, TEXT("allow-universal-access-from-files"));
 		AppendCefArgs(CommandLine, TEXT("allow-running-insecure-content"));
 		AppendCefArgs(CommandLine, TEXT("allow-insecure-localhost"));
+
+#if PLATFORM_LINUX
+		// On Linux, keep CEF single-process to avoid NetworkService IPC failures
+		// on certain hardware combinations (e.g. Kylin + domestic CPUs + Lisuan GPU).
+		// NetworkService runs in-process, bypassing Mojo IPC that can hang.
+		CommandLine->AppendSwitch("single-process");
+		AppendCefArgs(CommandLine, TEXT("disable-features=NetworkService"));
+#endif
 
 		AppendCefArgs(CommandLine, Options.CefCoreArgs);
 		AppendCefArgs(CommandLine, Options.CefArgs);

@@ -1,4 +1,4 @@
-﻿using System.IO;
+using System.IO;
 using UnrealBuildTool;
 
 public class WebNativeBrowserVulkanBootstrap : ModuleRules
@@ -7,6 +7,7 @@ public class WebNativeBrowserVulkanBootstrap : ModuleRules
 	{
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 		PublicDependencyModuleNames.Add("Core");
+		PrivateDependencyModuleNames.Add("Projects");
 
 		if (Target.Platform == UnrealTargetPlatform.Linux || Target.Platform == UnrealTargetPlatform.LinuxArm64)
 		{
