@@ -3,13 +3,13 @@
 using UnrealBuildTool;
 using System.Collections.Generic;
 
-public class UE51_WebviewEditorTarget : TargetRules
+public class UE51_WebNativeEditorTarget : TargetRules
 {
-	public UE51_WebviewEditorTarget( TargetInfo Target) : base(Target)
+	public UE51_WebNativeEditorTarget( TargetInfo Target) : base(Target)
 	{
 		Type = TargetType.Editor;
 		DefaultBuildSettings = BuildSettingsVersion.V2;
 		IncludeOrderVersion = EngineIncludeOrderVersion.Unreal5_1;
-		ExtraModuleNames.Add("UE51_Webview");
+		ExtraModuleNames.Add("UE51_WebNative");
 	}
 }

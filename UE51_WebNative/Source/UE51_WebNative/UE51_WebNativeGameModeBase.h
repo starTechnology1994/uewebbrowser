@@ -4,13 +4,13 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/GameModeBase.h"
-#include "UE51_WebviewGameModeBase.generated.h"
+#include "UE51_WebNativeGameModeBase.generated.h"
 
 /**
  * 
  */
 UCLASS()
-class UE51_WEBVIEW_API AUE51_WebviewGameModeBase : public AGameModeBase
+class UE51_WEBNATIVE_API AUE51_WebNativeGameModeBase : public AGameModeBase
 {
 	GENERATED_BODY()
 	

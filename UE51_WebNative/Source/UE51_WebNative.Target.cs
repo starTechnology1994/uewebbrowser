@@ -3,13 +3,13 @@
 using UnrealBuildTool;
 using System.Collections.Generic;
 
-public class UE51_WebviewTarget : TargetRules
+public class UE51_WebNativeTarget : TargetRules
 {
-	public UE51_WebviewTarget( TargetInfo Target) : base(Target)
+	public UE51_WebNativeTarget( TargetInfo Target) : base(Target)
 	{
 		Type = TargetType.Game;
 		DefaultBuildSettings = BuildSettingsVersion.V2;
 		IncludeOrderVersion = EngineIncludeOrderVersion.Unreal5_1;
-		ExtraModuleNames.Add("UE51_Webview");
+		ExtraModuleNames.Add("UE51_WebNative");
 	}
 }

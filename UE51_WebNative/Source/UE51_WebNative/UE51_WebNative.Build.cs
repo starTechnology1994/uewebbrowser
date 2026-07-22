@@ -2,9 +2,9 @@
 
 using UnrealBuildTool;
 
-public class UE51_Webview : ModuleRules
+public class UE51_WebNative : ModuleRules
 {
-	public UE51_Webview(ReadOnlyTargetRules Target) : base(Target)
+	public UE51_WebNative(ReadOnlyTargetRules Target) : base(Target)
 	{
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 	

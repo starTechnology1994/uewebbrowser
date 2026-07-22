@@ -5,7 +5,7 @@
 	"Description": "",
 	"Modules": [
 		{
-			"Name": "UE51_Webview",
+			"Name": "UE51_WebNative",
 			"Type": "Runtime",
 			"LoadingPhase": "Default"
 		}
