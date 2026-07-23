@@ -37,33 +37,68 @@ public:
 		// sufficient and injecting ours would cause symbol conflicts.
 #if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION <= 5
 		{
-			TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("WebNativeBrowser"));
-			if (Plugin.IsValid())
+			// Probe whether the system has a working Vulkan loader.
+			// Use RTLD_LOCAL to avoid polluting the global symbol
+			// namespace — VulkanRHI will open its own handle later.
+			void* ProbeHandle = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+			if (ProbeHandle)
 			{
-				FString LoaderPath = FPaths::Combine(
-					Plugin->GetBaseDir(),
-					TEXT("Binaries/ThirdParty/Vulkan/Linux/libvulkan.so.1"));
-				if (FPaths::FileExists(LoaderPath))
+				// The handle succeeded, but it might be our bundled
+				// GLIBC-2.17 loader (picked up via linker RUNPATH).
+				// Verify that the loaded library has WSI support;
+				// our bundled copy does not export any WSI symbols.
+				bool bHasWSI = (dlsym(ProbeHandle, "vkCreateXlibSurfaceKHR") != nullptr);
+				dlclose(ProbeHandle);
+
+				if (bHasWSI)
 				{
-					void* Handle = dlopen(TCHAR_TO_UTF8(*LoaderPath), RTLD_NOW | RTLD_GLOBAL);
-					if (Handle)
-					{
-						UE_LOG(LogTemp, Display,
-							TEXT("WebNativeBrowser: preloaded bundled Vulkan loader (UE 5.%d)."),
-							ENGINE_MINOR_VERSION);
-					}
-					else
-					{
-						UE_LOG(LogTemp, Warning,
-							TEXT("WebNativeBrowser: failed to preload bundled Vulkan loader: %s"),
-							ANSI_TO_TCHAR(dlerror()));
-					}
+					UE_LOG(LogTemp, Display,
+						TEXT("WebNativeBrowser: system libvulkan.so.1 found with WSI support, using system loader (UE 5.%d)."),
+						ENGINE_MINOR_VERSION);
 				}
 				else
 				{
-					UE_LOG(LogTemp, Verbose,
-						TEXT("WebNativeBrowser: no bundled Vulkan loader at %s, using system loader."),
-						*LoaderPath);
+					// Handle loaded but has no WSI symbols → it is our
+					// bundled fallback (shadowed via RPATH).  Force the
+					// system path via LD_PRELOAD so VulkanRHI uses the
+					// real system loader instead.
+					UE_LOG(LogTemp, Warning,
+						TEXT("WebNativeBrowser: loaded libvulkan.so.1 lacks WSI (bundled fallback detected); will attempt LD_PRELOAD of system loader."));
+					FPlatformMisc::SetEnvironmentVar(
+						TEXT("LD_PRELOAD"),
+						TEXT("/usr/lib/x86_64-linux-gnu/libvulkan.so.1"));
+				}
+			}
+			else
+			{
+				// No system loader available (e.g. headless / server).
+				// Fall back to our bundled GLIBC-2.17-compatible copy.
+				// NOTE: the loader is staged to Binaries/ThirdParty/VulkanLoader
+				// (NOT under Binaries/ThirdParty/CEF) so it does NOT get
+				// picked up by the linker RUNPATH automatically.
+				TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("WebNativeBrowser"));
+				if (Plugin.IsValid())
+				{
+					FString LoaderDir = FPaths::Combine(
+						Plugin->GetBaseDir(),
+#if PLATFORM_CPU_ARM_FAMILY
+						TEXT("Binaries/ThirdParty/VulkanLoader/Linux/arm64"));
+#else
+						TEXT("Binaries/ThirdParty/VulkanLoader/Linux/x86_64"));
+#endif
+					if (FPaths::DirectoryExists(LoaderDir))
+					{
+						FString OldPath = FPlatformMisc::GetEnvironmentVariable(TEXT("LD_LIBRARY_PATH"));
+						FString NewPath = LoaderDir;
+						if (!OldPath.IsEmpty())
+						{
+							NewPath = OldPath + TEXT(":") + NewPath;
+						}
+						FPlatformMisc::SetEnvironmentVar(TEXT("LD_LIBRARY_PATH"), *NewPath);
+						UE_LOG(LogTemp, Display,
+							TEXT("WebNativeBrowser: no system loader; added bundled libvulkan.so.1 to LD_LIBRARY_PATH (UE 5.%d)."),
+							ENGINE_MINOR_VERSION);
+					}
 				}
 			}
 		}

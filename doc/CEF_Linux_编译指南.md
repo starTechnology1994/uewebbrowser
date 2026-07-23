@@ -256,7 +256,7 @@ use_sysroot = true
 # 确保 libcef.so 不依赖宿主系统的 GLIBC 2.35，兼容麒麟 V10 (2.31)、
 # UOS Server 20 A版 (2.31)、Ubuntu 20.04 (2.31) 等常见 Linux 发行版。
 # 如需在 GLIBC 更老的系统上运行（如 CentOS 8 GLIBC 2.28），
-# 请参考第十一章"GLIBC 兼容性"。
+# 请参考第十二章"GLIBC 兼容性"。
 forbid_non_component_debug_builds = false
 
 # === 视频/音频编解码 ===
@@ -458,8 +458,9 @@ ninja -C out/Release_GN_x64 -j10 cefsimple chrome_sandbox
 | OOM (-j2/-j4 时)                                        | 链接器 (lld) 内存峰值 25GB                                                                                                                | 降为`-j1`，保证稳定                                                                |
 | **CEF GPU 进程崩溃 (error_code=1002)**            | Helper 用`g++` 编译，链接 `libstdc++`，与 CEF 的 `libc++` ABI 不兼容                                                                | 改用 Chromium 自带的`clang++` + `libc++` 编译（见第九章）                        |
 | **DMA-BUF 不跟随 resize 重分配（NVIDIA Xid 13）** | `CefVideoConsumerOSR::SizeChanged()` 只调用 `SetResolutionConstraints()` 更新 oracle，未重启 capturer → DMA-BUF 缓冲池停留在初始尺寸 | 在`SizeChanged()` 末尾添加 `Stop()` + `Start()` 强制重建缓冲池（见第十章）     |
-| **麒麟/统信 GLIBC 版本过低无法启动**              | `libcef.so` 编译时依赖宿主 Ubuntu 22.04 的 GLIBC 2.35，麒麟 V10 (2.31) 等系统报 `GLIBC_X.XX not found`                                | 设置`use_sysroot=true`，用 Debian Bullseye sysroot (GLIBC 2.31) 编译（见第十一章） |
+| **麒麟/统信 GLIBC 版本过低无法启动**              | `libcef.so` 编译时依赖宿主 Ubuntu 22.04 的 GLIBC 2.35，麒麟 V10 (2.31) 等系统报 `GLIBC_X.XX not found`                                | 设置`use_sysroot=true`，用 Debian Bullseye sysroot (GLIBC 2.31) 编译（见第十二章） |
 | **Helper `__libc_start_main@GLIBC_2.34` 不兼容** | Helper x86_64 编译时未指定 `--gcc-toolchain`，`crt1.o` 从宿主系统取，引入 `GLIBC_2.34` 符号，导致在麒麟/UOS 上无法启动 | 添加 `--sysroot` + `--gcc-toolchain` 指向 Debian Bullseye amd64 sysroot（见第九章 x86_64 编译命令） |
+| **Vulkan Loader 被 RPATH 拦截, WSI 缺失 → 窗口创建失败** | UE 二进制 RUNPATH 包含 `Binaries/ThirdParty/CEF/`，自带 `libvulkan.so.1` 无 WSI 符号被优先加载 | 三层修复：① Build.cs 移出 RPATH 目录 ② VulkanBootstrap dlsym WSI 验证 + LD_PRELOAD 纠正 ③ Docker 重新编译含 WSI 符号的 loader（x86_64 + arm64）（见第十一章） |
 
 ---
 
@@ -740,9 +741,122 @@ docker exec fa-cef-build-v3 python3 /tmp/patch_video_consumer.py
 
 ---
 
-## 十一、GLIBC 兼容性 (2026-07-21)
+## 十一、Vulkan Loader RPATH 冲突修复 (2026-07-23)
 
-### 11.1 背景
+### 11.1 问题背景
+
+WebNativeBrowser 插件需要一个新的 UE 模块 (VulkanBootstrap)，在 VulkanRHI 初始化前预加载 Vulkan loader。为了让 GLIBC 2.28 以下的老 Linux 系统也能运行，插件附带了一个 GLIBC 2.17 兼容的 `libvulkan.so.1`（Docker 编译）。该 loader 存放在插件目录中，打包时随 CEF 运行时文件一同 stage 到 release 目录。
+
+**症状**：在原本能正常运行的 Deepin 25 (haier-PC, NVIDIA RTX 3060) 上，打包后的 UE5 程序崩溃：
+
+```
+LogLinux: Error: Unable to create a Vulkan window - make sure an up-to-date libvulkan.so.1 is installed.
+```
+
+`vulkaninfo` 正常、`vkCreateXlibSurfaceKHR` 可用，但 UE5 窗口创建失败。
+
+### 11.2 根因：RPATH 优先级
+
+UE5 Linux 二进制的 `RUNPATH`（类似 `RPATH`）中包含插件 CEF 文件的目录：
+
+```
+$ORIGIN/../../Plugins/WebNativeBrowser/Binaries/ThirdParty/CEF/Linux/x86_64
+```
+
+我们的 `libvulkan.so.1` 曾被 stage 到这个目录。Linux 动态链接器搜索顺序为：
+
+```
+LD_LIBRARY_PATH → RUNPATH → /etc/ld.so.cache → /usr/lib
+```
+
+**RUNPATH 优先于系统路径**，动态链接器在 RUNPATH 目录中找到了我们的 GLIBC 2.17 loader，就不再搜索系统目录。而我们当时的 loader **没有 WSI 符号**（`vkCreateXlibSurfaceKHR`、`vkCreateXcbSurfaceKHR` 等），导致 Vulkan 窗口创建失败。
+
+注意：`LD_LIBRARY_PATH` 方式也同样有这个问题——只要我们的 loader 被 linker 优先找到，就会替代系统 loader。
+
+### 11.3 修复方案（三层防护）
+
+#### 第一层：Build.cs — RPATH 隔离
+
+`WebNativeBrowser.Build.cs` 中，`libvulkan.so.1` 不再 stage 到 RPATH 目录 (`Binaries/ThirdParty/CEF/`)，改为独立的 `Binaries/ThirdParty/VulkanLoader/` 目录：
+
+```csharp
+// Stage our bundled libvulkan.so.1 to a SEPARATE directory OUTSIDE
+// the CEF RPATH (Binaries/ThirdParty/CEF is in the linker's RUNPATH,
+// which takes priority over system paths and would shadow the system
+// loader on distributions that already ship one).
+// VulkanBootstrap.cpp will add this directory to LD_LIBRARY_PATH at
+// runtime ONLY when the system has no working loader.
+{
+    string VulkanSource = Path.Combine(CefStageSource, "libvulkan.so.1");
+    if (File.Exists(VulkanSource))
+    {
+        string VulkanDest = Path.Combine("$(PluginDir)/Binaries/ThirdParty/VulkanLoader", CefArch, "libvulkan.so.1");
+        RuntimeDependencies.Add(VulkanDest, VulkanSource, StagedFileType.NonUFS);
+    }
+}
+```
+
+#### 第二层：VulkanBootstrap.cpp — 三态探测
+
+在 `StartupModule()` 中（UE 5.1-5.5），实现三步探测：
+
+1. `dlopen("libvulkan.so.1", RTLD_NOW|RTLD_LOCAL)` — 探测系统 loader
+2. `dlsym(handle, "vkCreateXlibSurfaceKHR")` — **验证 WSI 符号**，排除被 RUNPATH 意外捕获的残缺 loader
+3. 根据结果决定策略：
+
+| 探测结果                | 处理                                                     |
+| ----------------------- | -------------------------------------------------------- |
+| 找到 + 有 WSI           | 使用系统 loader，不做任何干预                             |
+| 找到 + 无 WSI（意外）   | `LD_PRELOAD` 指向 `/usr/lib/*/libvulkan.so.1` 强制纠正 |
+| 未找到（无系统 loader） | `LD_LIBRARY_PATH` 添加 `VulkanLoader` 目录，使用自带 loader |
+
+#### 第三层：Docker 重新编译 — WSI 符号补全
+
+之前 Docker 编译的 `libvulkan.so.1` 虽然传了 `-DBUILD_WSI_XCB_SUPPORT=ON` 和 `-DBUILD_WSI_XLIB_SUPPORT=ON`，但产物缺乏 WSI 符号。两个原因：
+
+**x86_64**：构建脚本 bug。产物位于 `out/x86_64/loader/libvulkan.so.1.3.280`（有 WSI），脚本的 `find` 命令先找到了 `out/x86_64/libvulkan.so.1`（旧副本，无 WSI）。修复：直接用固定路径 `out/x86_64/loader/libvulkan.so.1.3.280`。
+
+**arm64**：Chromium sysroot 不含 X11 开发头文件，cmake 无法检测到 X11。修复：
+- 安装 arm64 多架构 X11/XCB 包：`libx11-dev:arm64 libxcb1-dev:arm64`（从 `ports.ubuntu.com`）
+- 设置 `PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig`
+- 去掉 `--sysroot` 参数，使用系统 multiarch 路径编译
+
+### 11.4 最终状态
+
+| 架构   | 大小   | WSI 符号                                | GLIBC  | 用途                            |
+| ------ | ------ | --------------------------------------- | ------ | ------------------------------- |
+| x86_64 | 598 KB | vkCreateXlibSurfaceKHR / XcbSurfaceKHR ✓ | 2.17   | 无系统 loader 时兜底            |
+| arm64  | 644 KB | vkCreateXlibSurfaceKHR / XcbSurfaceKHR ✓ | 2.17   | 无系统 loader 时兜底            |
+
+**运行时策略**：系统有 loader 且 WSI 完整 → 用系统的；系统无 loader → 用我们的。两者均能正确创建 Vulkan 窗口。
+
+### 11.5 验证方法
+
+在目标机器上检查实际加载的 loader：
+
+```bash
+cd <Release目录>/UE51_WebNative/Binaries/Linux
+LD_DEBUG=libs ./UE51_WebNative --help 2>&1 | grep libvulkan
+# 应该看到 /usr/lib/x86_64-linux-gnu/libvulkan.so.1（系统 loader）
+# 不应该是 Binaries/ThirdParty/.../libvulkan.so.1（我们的）
+```
+
+日志中应有：
+
+```
+LogTemp: Display: WebNativeBrowser: system libvulkan.so.1 found with WSI support, using system loader (UE 5.1).
+```
+
+### 11.6 经验教训
+
+1. **不要将非 CEF 的 .so 放入 RUNPATH 目录**。打包脚本 `Builds.cs` 中的 `RuntimeDependencies` 的 `$(PluginDir)/Binaries/ThirdParty/CEF/` 目录已经编入了 RUNPATH，任何放入此目录的共享库都可能被动态链接器优先加载。
+2. **dlopen 无法绕过 RUNPATH**。`dlopen` 和直接链接的搜索顺序一致，RPATH/RUNPATH 都会优先生效。
+3. **交叉编译需要完整的 sysroot 或 multiarch 包**。arm64 交叉编译 X11 相关库时，必须通过 `ports.ubuntu.com` + `dpkg --add-architecture` 或完整的 sysroot 获取目标架构的 X11 开发文件。
+
+---
+## 十二、GLIBC 兼容性 (2026-07-21)
+
+### 12.1 背景
 
 最早编译时 `use_sysroot=false`，`libcef.so` 直接链接宿主 Ubuntu 22.04 的 GLIBC 2.35 符号。在麒麟 V10 (GLIBC 2.31) 上运行时报错：
 
@@ -755,7 +869,7 @@ docker exec fa-cef-build-v3 python3 /tmp/patch_video_consumer.py
 
 **根因**：GLIBC 向前兼容（新版兼容旧版），但**不向后兼容**——新版 GLIBC 上编译的二进制无法在旧版 GLIBC 系统上运行。
 
-### 11.2 解决方案：`use_sysroot=true`
+### 12.2 解决方案：`use_sysroot=true`
 
 将 GN 参数 `use_sysroot` 从 `false` 改为 `true`，Chromium 会自动使用源码自带的 `debian_bullseye_amd64-sysroot`（GLIBC **2.31**）进行编译，编译出的 `libcef.so` 不依赖宿主 Ubuntu 22.04 的 GLIBC 2.35。
 
@@ -771,7 +885,7 @@ docker exec fa-cef-build-v3 python3 /tmp/patch_video_consumer.py
 >
 > 实际验证结果：x86\_64 和 arm64 的 `libcef.so` **最高仅需 GLIBC 2.25**，低于 sysroot 的 GLIBC 2.31，原因是 CEF/Chromium 实际调用的 GLIBC 符号函数版本上限即 2.25（`GLIBC_2.18` 的 `getrandom` 和 `GLIBC_2.25` 的 `getentropy`）。
 
-### 11.3 验证 GLIBC 版本
+### 12.3 验证 GLIBC 版本
 
 编译完成后，检查 `libcef.so` 依赖的最高 GLIBC 版本：
 
@@ -785,7 +899,7 @@ readelf -V out/Release_GN_x64/libcef.so | grep GLIBC_ | sort -Vu
 > - **x86\_64**: GLIBC 2.2.5~2.25，最高 2.25
 > - **arm64**: GLIBC 2.17~2.25，最高 2.25
 
-### 11.4 兼容的 Linux 发行版
+### 12.4 兼容的 Linux 发行版
 
 | 发行版                               | GLIBC          | 兼容？              |
 | ------------------------------------ | -------------- | ------------------- |
@@ -801,7 +915,7 @@ readelf -V out/Release_GN_x64/libcef.so | grep GLIBC_ | sort -Vu
 | UOS Server 20 (E版/欧拉版)           | 2.28           | ✅（仅需 2.25）     |
 | **CentOS 7 / RHEL 7**          | **2.17** | **❌ 不支持** |
 
-### 11.5 CentOS 7 / RHEL 7 (GLIBC 2.17) 的兼容方案
+### 12.5 CentOS 7 / RHEL 7 (GLIBC 2.17) 的兼容方案
 
 CentOS 7 的 GLIBC 2.17 低于 `getentropy`（2.25）和 `getrandom`（2.18）的要求，无法直接运行。有以下选项：
 
@@ -809,6 +923,6 @@ CentOS 7 的 GLIBC 2.17 低于 `getentropy`（2.25）和 `getrandom`（2.18）�
 2. **升级系统版本**：迁移至 CentOS Stream 9 / RHEL 9 或 Rocky Linux 9。
 3. **容器化部署**：在 Docker 容器中使用较新的基础镜像（如 `ubuntu:20.04`）运行。
 
-### 11.6 Docker 编译环境说明
+### 12.6 Docker 编译环境说明
 
 当前 `Dockerfile` 基于 `ubuntu:22.04`，其 GLIBC 2.35 仅影响**编译宿主**的运行时。通过 `use_sysroot=true` 隔离后，编译产物与宿主 GLIBC 新版本**完全解耦**。宿主系统只需足够新以运行 Chromium 工具链（clang 22），无需与目标运行时 GLIBC 一致。

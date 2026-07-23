@@ -3,11 +3,14 @@
     "port": 22,
     "username": "haier",
     "password": "hello222",
+    "ssh_alias": "haier-linux",
+    "ssh_server": "dropbear_2018.76",
+    "ssh_note": "Dropbear only supports RSA keys (no ed25519). Requires PubkeyAcceptedAlgorithms +ssh-rsa in ~/.ssh/config.",
     "ssh_key": {
-        "local_private_key": "~/.ssh/id_ed25519",
-        "local_public_key": "~/.ssh/id_ed25519.pub",
+        "local_private_key": "~/.ssh/id_rsa",
+        "local_public_key": "~/.ssh/id_rsa.pub",
         "remote_authorized_keys": "~/.ssh/authorized_keys",
-        "login_command": "ssh haier@172.16.13.124",
+        "login_command": "ssh haier-linux",
         "windows_ssh_path": "C:\\Program Files\\Git\\usr\\bin\\ssh.exe"
     }
 }

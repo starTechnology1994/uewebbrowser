@@ -37,33 +37,38 @@ public:
 		// sufficient and injecting ours would cause symbol conflicts.
 #if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION <= 5
 		{
+			// Do NOT dlopen libvulkan.so.1 here.  Preloading with
+			// RTLD_GLOBAL causes symbol conflicts with VulkanRHI's
+			// own loader initialization (the engine needs to set up
+			// layer paths before the loader is loaded).
+			//
+			// Instead we append our bundled loader directory to
+			// LD_LIBRARY_PATH.  If the system has a working loader
+			// it will be found first; our copy acts as a pure
+			// fallback for server / headless environments that have
+			// no Vulkan loader installed at all.
 			TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("WebNativeBrowser"));
 			if (Plugin.IsValid())
 			{
-				FString LoaderPath = FPaths::Combine(
+				FString LoaderDir = FPaths::Combine(
 					Plugin->GetBaseDir(),
-					TEXT("Binaries/ThirdParty/Vulkan/Linux/libvulkan.so.1"));
-				if (FPaths::FileExists(LoaderPath))
+#if PLATFORM_CPU_ARM_FAMILY
+					TEXT("Binaries/ThirdParty/CEF/Linux/arm64"));
+#else
+					TEXT("Binaries/ThirdParty/CEF/Linux/x86_64"));
+#endif
+				if (FPaths::DirectoryExists(LoaderDir))
 				{
-					void* Handle = dlopen(TCHAR_TO_UTF8(*LoaderPath), RTLD_NOW | RTLD_GLOBAL);
-					if (Handle)
+					FString OldPath = FPlatformMisc::GetEnvironmentVariable(TEXT("LD_LIBRARY_PATH"));
+					FString NewPath = LoaderDir;
+					if (!OldPath.IsEmpty())
 					{
-						UE_LOG(LogTemp, Display,
-							TEXT("WebNativeBrowser: preloaded bundled Vulkan loader (UE 5.%d)."),
-							ENGINE_MINOR_VERSION);
+						NewPath = OldPath + TEXT(":") + NewPath;
 					}
-					else
-					{
-						UE_LOG(LogTemp, Warning,
-							TEXT("WebNativeBrowser: failed to preload bundled Vulkan loader: %s"),
-							ANSI_TO_TCHAR(dlerror()));
-					}
-				}
-				else
-				{
+					FPlatformMisc::SetEnvironmentVar(TEXT("LD_LIBRARY_PATH"), *NewPath);
 					UE_LOG(LogTemp, Verbose,
-						TEXT("WebNativeBrowser: no bundled Vulkan loader at %s, using system loader."),
-						*LoaderPath);
+						TEXT("WebNativeBrowser: appended bundled loader dir to LD_LIBRARY_PATH (UE 5.%d)."),
+						ENGINE_MINOR_VERSION);
 				}
 			}
 		}

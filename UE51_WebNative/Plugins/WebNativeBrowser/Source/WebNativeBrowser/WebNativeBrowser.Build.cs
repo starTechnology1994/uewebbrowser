@@ -252,31 +252,30 @@ public class WebNativeBrowser : ModuleRules
 			if (Directory.Exists(CefStageSource))
 			{
 				string[] StageTopFiles = new[]
-				{
-					"libcef.so",
-					"libEGL.so",
-					"libGLESv2.so",
-					"libvulkan.so.1",
-					"libvk_swiftshader.so",
-					"vk_swiftshader_icd.json",
-					"chrome_100_percent.pak",
-					"chrome_200_percent.pak",
-					"headless_command_resources.pak",
-					"resources.pak",
-					"icudtl.dat",
-					"snapshot_blob.bin",
-					"v8_context_snapshot.bin",
-					"chrome_crashpad_handler",
-					"chrome_sandbox",
-				};
+			{
+				"libcef.so",
+				"libEGL.so",
+				"libGLESv2.so",
+				"libvk_swiftshader.so",
+				"vk_swiftshader_icd.json",
+				"chrome_100_percent.pak",
+				"chrome_200_percent.pak",
+				"headless_command_resources.pak",
+				"resources.pak",
+				"icudtl.dat",
+				"snapshot_blob.bin",
+				"v8_context_snapshot.bin",
+				"chrome_crashpad_handler",
+				"chrome_sandbox",
+			};
 
-				foreach (string FileName in StageTopFiles)
+			foreach (string FileName in StageTopFiles)
+			{
+				string SourcePath = Path.Combine(CefStageSource, FileName);
+				if (File.Exists(SourcePath))
 				{
-					string SourcePath = Path.Combine(CefStageSource, FileName);
-					if (File.Exists(SourcePath))
-					{
-						string DestPath = Path.Combine("$(PluginDir)/Binaries/ThirdParty/CEF", CefArch, FileName);
-						RuntimeDependencies.Add(DestPath, SourcePath, StagedFileType.NonUFS);
+					string DestPath = Path.Combine("$(PluginDir)/Binaries/ThirdParty/CEF", CefArch, FileName);
+					RuntimeDependencies.Add(DestPath, SourcePath, StagedFileType.NonUFS);
 					}
 				}
 
@@ -290,6 +289,21 @@ public class WebNativeBrowser : ModuleRules
 						string DestPath = Path.Combine("$(PluginDir)/Binaries/ThirdParty/CEF", CefArch, "locales", LocaleFileName);
 						RuntimeDependencies.Add(DestPath, LocaleFile, StagedFileType.NonUFS);
 					}
+				}
+			}
+
+			// Stage our bundled libvulkan.so.1 to a SEPARATE directory OUTSIDE
+			// the CEF RPATH (Binaries/ThirdParty/CEF is in the linker's RUNPATH,
+			// which takes priority over system paths and would shadow the system
+			// loader on distributions that already ship one).
+			// VulkanBootstrap.cpp will add this directory to LD_LIBRARY_PATH at
+			// runtime ONLY when the system has no working loader.
+			{
+				string VulkanSource = Path.Combine(CefStageSource, "libvulkan.so.1");
+				if (File.Exists(VulkanSource))
+				{
+					string VulkanDest = Path.Combine("$(PluginDir)/Binaries/ThirdParty/VulkanLoader", CefArch, "libvulkan.so.1");
+					RuntimeDependencies.Add(VulkanDest, VulkanSource, StagedFileType.NonUFS);
 				}
 			}
 
