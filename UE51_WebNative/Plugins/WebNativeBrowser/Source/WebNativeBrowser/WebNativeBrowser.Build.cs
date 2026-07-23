@@ -105,10 +105,14 @@ public class WebNativeBrowser : ModuleRules
 			PublicSystemLibraries.AddRange(new[] { "d3d11.lib", "dxgi.lib" });
 			PublicDelayLoadDLLs.Add("libcef.dll");
 
-			// Only stage the CEF runtime files actually required at runtime.
-			// Skip libcef.lib (static lib), debug.log, bootstrap.exe,
-			// bootstrapc.exe — none of these are needed at runtime.
-			if (Directory.Exists(CefRuntime))
+		// Stage CEF runtime files from Source/ThirdParty/CEF/Win64/
+			// to Binaries/ThirdParty/CEF/Win64/ (same pattern as Linux).
+			// Using Source/ as the staging source avoids FilePatternException
+			// (source != dest), which would occur if we used Binaries/ as source.
+			// Skip libcef.lib, debug.log, bootstrap.exe, bootstrapc.exe —
+			// none of these are needed at runtime.
+			string CefStageSource = CefRoot;
+			if (Directory.Exists(CefStageSource))
 			{
 				// Top-level runtime files (DLLs, dat, bin, pak, json)
 				string[] StageTopFiles = new[]
@@ -127,25 +131,29 @@ public class WebNativeBrowser : ModuleRules
 					"chrome_200_percent.pak",
 					"resources.pak",
 					"icudtl.dat",
+					"snapshot_blob.bin",
 					"v8_context_snapshot.bin",
 				};
 
 				foreach (string FileName in StageTopFiles)
 				{
-					string FullPath = Path.Combine(CefRuntime, FileName);
-					if (File.Exists(FullPath))
+					string SourcePath = Path.Combine(CefStageSource, FileName);
+					if (File.Exists(SourcePath))
 					{
-						RuntimeDependencies.Add(FullPath);
+						string DestPath = Path.Combine("$(PluginDir)/Binaries/ThirdParty/CEF", "Win64", FileName);
+						RuntimeDependencies.Add(DestPath, SourcePath, StagedFileType.NonUFS);
 					}
 				}
 
 				// Locales directory (language packs)
-				string LocalesDir = Path.Combine(CefRuntime, "locales");
+				string LocalesDir = Path.Combine(CefStageSource, "locales");
 				if (Directory.Exists(LocalesDir))
 				{
 					foreach (string LocaleFile in Directory.EnumerateFiles(LocalesDir, "*.pak"))
 					{
-						RuntimeDependencies.Add(LocaleFile);
+						string LocaleFileName = Path.GetFileName(LocaleFile);
+						string DestPath = Path.Combine("$(PluginDir)/Binaries/ThirdParty/CEF", "Win64", "locales", LocaleFileName);
+						RuntimeDependencies.Add(DestPath, LocaleFile, StagedFileType.NonUFS);
 					}
 				}
 			}

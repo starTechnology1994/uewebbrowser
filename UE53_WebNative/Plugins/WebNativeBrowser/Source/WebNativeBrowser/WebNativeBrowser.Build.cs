@@ -105,10 +105,14 @@ public class WebNativeBrowser : ModuleRules
 			PublicSystemLibraries.AddRange(new[] { "d3d11.lib", "dxgi.lib" });
 			PublicDelayLoadDLLs.Add("libcef.dll");
 
-			// Only stage the CEF runtime files actually required at runtime.
-			// Skip libcef.lib (static lib), debug.log, bootstrap.exe,
-			// bootstrapc.exe — none of these are needed at runtime.
-			if (Directory.Exists(CefRuntime))
+		// Stage CEF runtime files from Source/ThirdParty/CEF/Win64/
+			// to Binaries/ThirdParty/CEF/Win64/ (same pattern as Linux).
+			// Using Source/ as the staging source avoids FilePatternException
+			// (source != dest), which would occur if we used Binaries/ as source.
+			// Skip libcef.lib, debug.log, bootstrap.exe, bootstrapc.exe —
+			// none of these are needed at runtime.
+			string CefStageSource = CefRoot;
+			if (Directory.Exists(CefStageSource))
 			{
 				// Top-level runtime files (DLLs, dat, bin, pak, json)
 				string[] StageTopFiles = new[]
@@ -127,25 +131,29 @@ public class WebNativeBrowser : ModuleRules
 					"chrome_200_percent.pak",
 					"resources.pak",
 					"icudtl.dat",
+					"snapshot_blob.bin",
 					"v8_context_snapshot.bin",
 				};
 
 				foreach (string FileName in StageTopFiles)
 				{
-					string FullPath = Path.Combine(CefRuntime, FileName);
-					if (File.Exists(FullPath))
+					string SourcePath = Path.Combine(CefStageSource, FileName);
+					if (File.Exists(SourcePath))
 					{
-						RuntimeDependencies.Add(FullPath);
+						string DestPath = Path.Combine("$(PluginDir)/Binaries/ThirdParty/CEF", "Win64", FileName);
+						RuntimeDependencies.Add(DestPath, SourcePath, StagedFileType.NonUFS);
 					}
 				}
 
 				// Locales directory (language packs)
-				string LocalesDir = Path.Combine(CefRuntime, "locales");
+				string LocalesDir = Path.Combine(CefStageSource, "locales");
 				if (Directory.Exists(LocalesDir))
 				{
 					foreach (string LocaleFile in Directory.EnumerateFiles(LocalesDir, "*.pak"))
 					{
-						RuntimeDependencies.Add(LocaleFile);
+						string LocaleFileName = Path.GetFileName(LocaleFile);
+						string DestPath = Path.Combine("$(PluginDir)/Binaries/ThirdParty/CEF", "Win64", "locales", LocaleFileName);
+						RuntimeDependencies.Add(DestPath, LocaleFile, StagedFileType.NonUFS);
 					}
 				}
 			}
@@ -315,6 +323,21 @@ public class WebNativeBrowser : ModuleRules
 			else
 			{
 				System.Console.WriteLine("WARNING: WebNativeBrowserHelper (Linux) not found. CEF subprocess will not be included in packaged builds.");
+			}
+
+			// Stage our bundled libvulkan.so.1 to a SEPARATE directory OUTSIDE
+			// the CEF RPATH (Binaries/ThirdParty/CEF is in the linker's RUNPATH,
+			// which takes priority over system paths and would shadow the system
+			// loader on distributions that already ship one).
+			// VulkanBootstrap.cpp will add this directory to LD_LIBRARY_PATH at
+			// runtime ONLY when the system has no working loader.
+			{
+				string VulkanSource = Path.Combine(CefStageSource, "libvulkan.so.1");
+				if (File.Exists(VulkanSource))
+				{
+					string VulkanDest = Path.Combine("$(PluginDir)/Binaries/ThirdParty/VulkanLoader", CefArch, "libvulkan.so.1");
+					RuntimeDependencies.Add(VulkanDest, VulkanSource, StagedFileType.NonUFS);
+				}
 			}
 		}
 		else

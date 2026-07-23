@@ -6630,6 +6630,14 @@ bool SWebNativeBrowser::CreateAcceleratedTexture(int32 InWidth, int32 InHeight)
 	{
 		UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: accelerated texture created %dx%d."), InWidth, InHeight);
 	}
+
+	// CRITICAL: Invalidate the widget paint cache so that Slate discards any
+	// cached draw elements referencing the old (now-freed) D3D12 resource and
+	// regenerates them with the new texture. Without this invalidation, Slate
+	// may submit GPU commands that reference freed memory, causing a GPU
+	// PageFault (observed on RTX 5080 with fast page navigation).
+	Invalidate(EInvalidateWidgetReason::Paint);
+
 	return AcceleratedTexture != nullptr;
 }
 

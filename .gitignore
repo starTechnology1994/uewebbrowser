@@ -58,3 +58,4 @@ __pycache__/
 commit_logs.txt
 获取当前项目所有分支提交日志.sh
 /Downloads
+/backup
