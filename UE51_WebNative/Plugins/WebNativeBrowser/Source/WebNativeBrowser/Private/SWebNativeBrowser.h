@@ -4,6 +4,9 @@
 #include "Rendering/RenderingCommon.h"
 #include "Widgets/SLeafWidget.h"
 #include "Engine/Texture2D.h"
+#if PLATFORM_LINUX
+#include "WNBMessageBridge.h"
+#endif
 
 DECLARE_DELEGATE_TwoParams(FWebNativeBrowserNativeMessageDelegate, const FString& /*FunctionName*/, const FString& /*MessageBody*/);
 DECLARE_DELEGATE_ThreeParams(FWebNativeBrowserLoadStateDelegate, bool /*bIsLoading*/, bool /*bCanGoBack*/, bool /*bCanGoForward*/);
@@ -110,6 +113,9 @@ public:
 	/** UE应用失去焦点时(Alt+Tab等), 向活动浏览器实例注入清理事件释放所有按键状态 */
 	static void InjectInputResetToActiveBrowser();
 
+	/** 控制活动浏览器实例的CEF渲染: bHidden=true停止渲染, bHidden=false恢复渲染 */
+	static void SetActiveBrowserHidden(bool bHidden);
+
 	virtual int32 OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements, int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const override;
 	virtual FVector2D ComputeDesiredSize(float LayoutScaleMultiplier) const override;
 	virtual void Tick(const FGeometry& AllottedGeometry, const double InCurrentTime, const float InDeltaTime) override;
@@ -138,6 +144,10 @@ public:
 	bool ShouldMouseEventPassThrough(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent, bool bRequireAccurateAlpha = false) const;
 
 private:
+#if PLATFORM_LINUX
+	// Allow the single-process bridge function to access FImpl.
+	friend void WNBEnqueueMessagesBatchDirect(WNBImplHandle, const std::vector<std::pair<std::string, std::string>>&);
+#endif
 	struct FImpl;
 
 	void CreateTexture(int32 InWidth, int32 InHeight);

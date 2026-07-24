@@ -127,6 +127,13 @@ const TCHAR* RHIInterfaceTypeToString(ERHIInterfaceType InType)
 #endif
 THIRD_PARTY_INCLUDES_START
 #include "cef_app.h"
+#include "cef_browser.h"
+#include "cef_frame.h"
+#include "cef_process_message.h"
+#include "cef_render_process_handler.h"
+#include "cef_shared_process_message_builder.h"
+#include "cef_v8.h"
+#include "cef_values.h"
 #include "cef_version.h"
 THIRD_PARTY_INCLUDES_END
 #ifdef UpdateResource
@@ -475,7 +482,474 @@ static bool IsVaApiAvailable()
 }
 #endif
 
-class FWebNativeBrowserBrowserApp final : public CefApp, public CefBrowserProcessHandler
+//
+// ============================================================================
+// Single-process V8 bridge & RenderProcessHandler
+// (mirrors WebNativeBrowserHelper.cpp for Linux --single-process mode)
+// ============================================================================
+// In single-process mode on Linux there is no standalone helper process,
+// so the browser CefApp must also act as CefRenderProcessHandler.
+// This code injects the WebNativeNativeFlush V8 function and the
+// WNNativeBridgeScript JS bridge, and handles incoming UE->JS messages.
+//
+
+constexpr char WNBRMessageUEToJs[] = "WN::UE_TO_JS";
+constexpr char WNBRMessageUEToJsBatch[] = "WN::UE_TO_JS_BATCH";
+constexpr uint32_t WNBRUEToJSBatchMagic = 0x4A534255; // UBJS
+constexpr uint32_t WNBRUEToJSBatchVersion = 1;
+constexpr size_t WNBRMaxBatchScriptBytes = 16ull * 1024ull * 1024ull;
+constexpr size_t WNBRBatchChunkSize = 20000;
+
+constexpr char WNBridgeScript[] = R"JS(
+(() => {
+  const nativeFlush = window.WebNativeNativeFlush;
+  if (typeof nativeFlush !== 'function') {
+    return;
+  }
+  const existing = window.WebNative;
+  if (existing && existing.__facefReady && existing.__facefNative) {
+    return;
+  }
+
+  const listeners = Object.create(null);
+  const pendingNames = [];
+  const pendingBodies = [];
+  let pendingChars = 0;
+  let flushScheduled = false;
+  const maxMessagesPerFlush = 4096;
+  const maxCharsPerFlush = 4 * 1024 * 1024;
+
+  const flush = () => {
+    flushScheduled = false;
+    if (pendingNames.length === 0) {
+      return;
+    }
+
+    const names = pendingNames.splice(0, pendingNames.length);
+    const bodies = pendingBodies.splice(0, pendingBodies.length);
+    pendingChars = 0;
+    nativeFlush(names, bodies);
+  };
+
+  const scheduleFlush = () => {
+    if (flushScheduled) {
+      return;
+    }
+    flushScheduled = true;
+    if (typeof queueMicrotask === 'function') {
+      queueMicrotask(flush);
+    } else {
+      Promise.resolve().then(flush);
+    }
+  };
+
+  const emit = (functionName, messageBody) => {
+    const name = String(functionName || '');
+    const raw = messageBody == null ? '' : String(messageBody);
+    let body = raw;
+    if (raw.length === 0) {
+      body = {};
+    } else {
+      try {
+        body = JSON.parse(raw);
+      } catch (_) {
+      }
+    }
+    const callbacks = listeners[name] ? listeners[name].slice() : [];
+    for (const callback of callbacks) {
+      try {
+        callback(body);
+      } catch (error) {
+        console.error(error);
+      }
+    }
+    const detail = { functionName: name, messageBody: raw };
+  };
+
+  window.WebNative = {
+    __facefReady: true,
+    __facefNative: true,
+    on(functionName, callback) {
+      const name = String(functionName || '');
+      if (typeof callback !== 'function') {
+        return;
+      }
+      listeners[name] = listeners[name] || [];
+      listeners[name].push(callback);
+    },
+    off(functionName, callback) {
+      const name = String(functionName || '');
+      if (!listeners[name]) {
+        return;
+      }
+      listeners[name] = listeners[name].filter((entry) => entry !== callback);
+    },
+    send(functionName, messageBody) {
+      const name = String(functionName || '');
+      let body;
+      if (messageBody == null) {
+        body = '';
+      } else if (typeof messageBody === 'object') {
+        try {
+          body = JSON.stringify(messageBody);
+        } catch (error) {
+          console.error('[WebNative] send: JSON.stringify failed for', functionName, error);
+          body = '';
+        }
+      } else {
+        body = String(messageBody);
+      }
+      pendingNames.push(name);
+      pendingBodies.push(body);
+      pendingChars += name.length + body.length;
+      if (pendingNames.length >= maxMessagesPerFlush || pendingChars >= maxCharsPerFlush) {
+        flush();
+      } else {
+        scheduleFlush();
+      }
+    },
+    __receiveBatch(messages) {
+      if (!Array.isArray(messages)) return;
+      let lastName = '', lastCbs = null;
+      for (let i = 0; i < messages.length; i++) {
+        const pair = messages[i];
+        if (!pair || !pair[0]) continue;
+        const name = pair[0];
+        const raw = pair[1] == null ? '' : pair[1];
+        let cbs;
+        if (name === lastName) {
+          cbs = lastCbs;
+        } else {
+          cbs = listeners[name];
+          lastName = name;
+          lastCbs = cbs || null;
+        }
+        if (!cbs) continue;
+        if (cbs.length === 1) {
+          try { cbs[0](raw); } catch (_) {}
+        } else {
+          for (let j = 0; j < cbs.length; j++) {
+            try { cbs[j](raw); } catch (_) {}
+          }
+        }
+      }
+    }
+  };
+
+  window.WebNativeReady = true;
+  window.dispatchEvent(new Event('WebNativeReady'));
+  window.addEventListener('beforeunload', flush);
+
+  if (!window.__wnDialogOverride) {
+    window.__wnDialogOverride = true;
+    const escapeHtml = (s) => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    const createModal = (title, bodyHtml, buttons) => {
+      const overlay = document.createElement('div');
+      overlay.style.cssText = 'position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,0.32);display:flex;align-items:center;justify-content:center;opacity:0;transition:opacity 0.15s;font-family:Roboto,Helvetica,Arial,sans-serif;user-select:text;-webkit-user-select:text;';
+      const box = document.createElement('div');
+      box.style.cssText = 'background:#fff;border-radius:8px;box-shadow:0 4px 8px rgba(0,0,0,0.1),0 6px 20px rgba(0,0,0,0.15);min-width:340px;max-width:450px;overflow:hidden;transform:scale(0.92);transition:transform 0.15s;user-select:text;-webkit-user-select:text;';
+      const header = document.createElement('div');
+      header.style.cssText = 'padding:20px 24px 8px;font-size:16px;font-weight:500;color:#202124;user-select:text;-webkit-user-select:text;cursor:text;';
+      header.textContent = title;
+      const body = document.createElement('div');
+      body.style.cssText = 'padding:8px 24px 20px;font-size:14px;color:#5f6368;line-height:1.5;white-space:pre-wrap;word-break:break-word;user-select:text;-webkit-user-select:text;cursor:text;';
+      body.innerHTML = bodyHtml;
+      const footer = document.createElement('div');
+      footer.style.cssText = 'display:flex;justify-content:flex-end;gap:8px;padding:0 16px 16px;';
+      box.appendChild(header); box.appendChild(body); box.appendChild(footer);
+      overlay.appendChild(box); document.body.appendChild(overlay);
+      requestAnimationFrame(() => { overlay.style.opacity = '1'; box.style.transform = 'scale(1)'; });
+      const close = () => { overlay.style.opacity = '0'; setTimeout(() => overlay.remove(), 150); };
+      buttons.forEach(btn => {
+        const button = document.createElement('button');
+        button.style.cssText = btn.style || '';
+        button.textContent = btn.text;
+        button.onclick = () => { close(); (btn.onClick || (() => {}))(); };
+        footer.appendChild(button);
+      });
+    };
+    const btnPrimary = 'background:#1a73e8;color:#fff;border:none;padding:8px 24px;border-radius:4px;font-size:14px;font-weight:500;cursor:pointer;';
+    const btnSecondary = 'background:#fff;color:#1a73e8;border:1px solid #dadce0;padding:8px 24px;border-radius:4px;font-size:14px;font-weight:500;cursor:pointer;';
+    const installOverride = () => {
+      try {
+        Object.defineProperty(window, 'alert', { value: function(message) { createModal(escapeHtml(message), '', [{ text: 'OK', style: btnPrimary }]); }, writable: true, configurable: true, enumerable: false });
+        Object.defineProperty(window, 'confirm', { value: function(message, callback) { let result = false; createModal(escapeHtml(message), '', [{ text: 'OK', style: btnPrimary, onClick: () => { result = true; if (callback) callback(true); } }, { text: 'Cancel', style: btnSecondary, onClick: () => { if (callback) callback(false); } }]); return result; }, writable: true, configurable: true, enumerable: false });
+      } catch (e) {}
+    };
+    installOverride();
+  }
+})();
+)JS";
+
+// -- JSON quoting helpers ---------------------------------------------------
+
+static std::string WNBJsonQuote(const std::string& Value)
+{
+	std::string Result;
+	Result.reserve(Value.size() + 2);
+	Result.push_back('"');
+	static constexpr char Hex[] = "0123456789abcdef";
+	for (const unsigned char Character : Value)
+	{
+		switch (Character)
+		{
+		case '\\': Result += "\\\\"; break;
+		case '"':  Result += "\\\""; break;
+		case '\b': Result += "\\b"; break;
+		case '\f': Result += "\\f"; break;
+		case '\n': Result += "\\n"; break;
+		case '\r': Result += "\\r"; break;
+		case '\t': Result += "\\t"; break;
+		default:
+			if (Character < 0x20)
+			{
+				Result += "\\u00";
+				Result.push_back(Hex[(Character >> 4) & 0x0f]);
+				Result.push_back(Hex[Character & 0x0f]);
+			}
+			else { Result.push_back(static_cast<char>(Character)); }
+			break;
+		}
+	}
+	Result.push_back('"');
+	return Result;
+}
+
+static size_t WNBJsonQuoteSize(const std::string& Value)
+{
+	size_t Size = 2;
+	for (const unsigned char Character : Value)
+	{
+		switch (Character)
+		{
+		case '\\': case '"': case '\b': case '\f': case '\n': case '\r': case '\t': Size += 2; break;
+		default: Size += (Character < 0x20) ? 6 : 1; break;
+		}
+	}
+	return Size;
+}
+
+static void WNBJsonQuoteAppend(std::string& Out, const std::string& Value)
+{
+	static constexpr char Hex[] = "0123456789abcdef";
+	Out.push_back('"');
+	for (const unsigned char Character : Value)
+	{
+		switch (Character)
+		{
+		case '\\': Out += "\\\\"; break;
+		case '"':  Out += "\\\""; break;
+		case '\b': Out += "\\b"; break;
+		case '\f': Out += "\\f"; break;
+		case '\n': Out += "\\n"; break;
+		case '\r': Out += "\\r"; break;
+		case '\t': Out += "\\t"; break;
+		default:
+			if (Character < 0x20)
+			{
+				Out += "\\u00";
+				Out.push_back(Hex[(Character >> 4) & 0x0f]);
+				Out.push_back(Hex[Character & 0x0f]);
+			}
+			else { Out.push_back(static_cast<char>(Character)); }
+			break;
+		}
+	}
+	Out.push_back('"');
+}
+
+static std::string WNBMakeDispatchScript(const std::string& FunctionName, const std::string& MessageBody)
+{
+	std::string Script;
+	Script.reserve(FunctionName.size() + MessageBody.size() + 512);
+	Script += "(() => { const payload = { functionName: ";
+	Script += WNBJsonQuote(FunctionName);
+	Script += ", messageBody: ";
+	Script += WNBJsonQuote(MessageBody);
+	Script += " }; if (window.WebNative && typeof window.WebNative.__receive === 'function') {";
+	Script += " window.WebNative.__receive(payload); return; } })();";
+	return Script;
+}
+
+static bool WNBReadUInt32FromPtr(const uint8_t*& Cursor, const uint8_t* End, uint32_t& OutValue)
+{
+	if (!Cursor || Cursor + sizeof(uint32_t) > End) { return false; }
+	std::memcpy(&OutValue, Cursor, sizeof(uint32_t));
+	Cursor += sizeof(uint32_t);
+	return true;
+}
+
+static std::vector<std::string> WNBBuildBatchScriptChunks(
+	const std::vector<std::pair<std::string, std::string>>& Messages)
+{
+	std::vector<std::string> Chunks;
+	if (Messages.empty()) return Chunks;
+	const size_t NumChunks = (Messages.size() + WNBRBatchChunkSize - 1) / WNBRBatchChunkSize;
+	Chunks.reserve(NumChunks);
+	constexpr size_t PrefixLen = 62;
+	constexpr size_t SuffixLen = 6;
+	for (size_t ChunkIdx = 0; ChunkIdx < NumChunks; ++ChunkIdx)
+	{
+		const size_t Start = ChunkIdx * WNBRBatchChunkSize;
+		const size_t End = (std::min)(Start + WNBRBatchChunkSize, Messages.size());
+		std::string Json;
+		size_t JsonEstimate = 3;
+		for (size_t i = Start; i < End; ++i)
+		{
+			JsonEstimate += WNBJsonQuoteSize(Messages[i].first)
+				+ WNBJsonQuoteSize(Messages[i].second) + 4;
+		}
+		Json.reserve(JsonEstimate);
+		Json += "[";
+		for (size_t i = Start; i < End; ++i)
+		{
+			if (i > Start) Json += ",";
+			Json += "[";
+			WNBJsonQuoteAppend(Json, Messages[i].first);
+			Json += ",";
+			WNBJsonQuoteAppend(Json, Messages[i].second);
+			Json += "]";
+		}
+		Json += "]";
+		std::string Escaped;
+		Escaped.reserve(Json.size() * 2 + PrefixLen + SuffixLen);
+		Escaped += "window.WebNative&&window.WebNative.__receiveBatch(JSON.parse('";
+		for (char c : Json)
+		{
+			if (c == '\\') Escaped += "\\\\";
+			else if (c == '\'') Escaped += "\\'";
+			else Escaped += c;
+		}
+		Escaped += "'))";
+		if (Escaped.size() > WNBRMaxBatchScriptBytes) { Chunks.clear(); return Chunks; }
+		Chunks.emplace_back(std::move(Escaped));
+	}
+	return Chunks;
+}
+
+// -- shared-memory message builder (JS → browser) ---------------------------
+
+static void WNBWriteUInt32(uint8_t*& Cursor, uint32_t Value)
+{
+	std::memcpy(Cursor, &Value, sizeof(Value));
+	Cursor += sizeof(Value);
+}
+
+static bool WNBBuildSharedMessage(
+	CefRefPtr<CefV8Value> FunctionNames,
+	CefRefPtr<CefV8Value> MessageBodies,
+	CefRefPtr<CefProcessMessage>& OutMessage)
+{
+	if (!FunctionNames || !FunctionNames->IsArray() || !MessageBodies || !MessageBodies->IsArray())
+		return false;
+	const int Count = FunctionNames->GetArrayLength();
+	if (Count <= 0 || MessageBodies->GetArrayLength() != Count) return false;
+
+	std::vector<std::string> Names, Bodies;
+	Names.reserve(static_cast<size_t>(Count));
+	Bodies.reserve(static_cast<size_t>(Count));
+	size_t TotalBytes = sizeof(uint32_t) * 3;
+	for (int Index = 0; Index < Count; ++Index)
+	{
+		CefRefPtr<CefV8Value> NameValue = FunctionNames->GetValue(Index);
+		CefRefPtr<CefV8Value> BodyValue = MessageBodies->GetValue(Index);
+		std::string Name = NameValue ? NameValue->GetStringValue().ToString() : std::string();
+		std::string Body = BodyValue ? BodyValue->GetStringValue().ToString() : std::string();
+		TotalBytes += sizeof(uint32_t) * 2 + Name.size() + Body.size();
+		if (TotalBytes > 64ull * 1024ull * 1024ull) return false;
+		Names.emplace_back(std::move(Name));
+		Bodies.emplace_back(std::move(Body));
+	}
+
+	CefRefPtr<CefSharedProcessMessageBuilder> Builder =
+		CefSharedProcessMessageBuilder::Create("WN::JS_TO_UE_SHARED", TotalBytes);
+	if (!Builder || !Builder->IsValid() || Builder->Size() != TotalBytes || !Builder->Memory())
+		return false;
+
+	constexpr uint32_t SharedBatchMagic = 0x42464346;
+	constexpr uint32_t SharedBatchVersion = 1;
+	uint8_t* Cursor = static_cast<uint8_t*>(Builder->Memory());
+	WNBWriteUInt32(Cursor, SharedBatchMagic);
+	WNBWriteUInt32(Cursor, SharedBatchVersion);
+	WNBWriteUInt32(Cursor, static_cast<uint32_t>(Bodies.size()));
+	for (size_t Index = 0; Index < Bodies.size(); ++Index)
+	{
+		const std::string& Name = Names[Index];
+		const std::string& Body = Bodies[Index];
+		WNBWriteUInt32(Cursor, static_cast<uint32_t>(Name.size()));
+		WNBWriteUInt32(Cursor, static_cast<uint32_t>(Body.size()));
+		if (!Name.empty()) { std::memcpy(Cursor, Name.data(), Name.size()); Cursor += Name.size(); }
+		if (!Body.empty()) { std::memcpy(Cursor, Body.data(), Body.size()); Cursor += Body.size(); }
+	}
+	OutMessage = Builder->Build();
+	return OutMessage != nullptr;
+}
+
+static void WNBSendFallbackMessages(
+	CefRefPtr<CefFrame> Frame,
+	CefRefPtr<CefV8Value> FunctionNames,
+	CefRefPtr<CefV8Value> MessageBodies)
+{
+	if (!Frame || !FunctionNames || !FunctionNames->IsArray() || !MessageBodies || !MessageBodies->IsArray())
+		return;
+	const int Count = std::min(FunctionNames->GetArrayLength(), MessageBodies->GetArrayLength());
+	for (int Index = 0; Index < Count; ++Index)
+	{
+		CefRefPtr<CefV8Value> NameValue = FunctionNames->GetValue(Index);
+		CefRefPtr<CefV8Value> BodyValue = MessageBodies->GetValue(Index);
+		CefRefPtr<CefProcessMessage> Message = CefProcessMessage::Create("WN::JS_TO_UE");
+		CefRefPtr<CefListValue> MessageArguments = Message->GetArgumentList();
+		MessageArguments->SetString(0, NameValue ? NameValue->GetStringValue() : CefString());
+		MessageArguments->SetString(1, BodyValue ? BodyValue->GetStringValue() : CefString());
+		Frame->SendProcessMessage(PID_BROWSER, Message);
+	}
+}
+
+// -- V8 handler for WebNativeNativeFlush -------------------------------------
+
+class FWNBV8FlushHandler final : public CefV8Handler
+{
+public:
+	bool Execute(
+		const CefString& Name,
+		CefRefPtr<CefV8Value> Object,
+		const CefV8ValueList& Arguments,
+		CefRefPtr<CefV8Value>& ReturnValue,
+		CefString& Exception) override
+	{
+		if (Name.ToString() != "WebNativeNativeFlush") return false;
+		if (Arguments.size() < 2)
+		{
+			Exception = "WebNativeNativeFlush requires names and bodies arrays.";
+			return true;
+		}
+		CefRefPtr<CefV8Context> Context = CefV8Context::GetCurrentContext();
+		CefRefPtr<CefFrame> Frame = Context ? Context->GetFrame() : nullptr;
+		if (!Frame) { ReturnValue = CefV8Value::CreateBool(false); return true; }
+#if PLATFORM_LINUX
+		// Single-process mode: CefSharedProcessMessageBuilder is designed for
+		// cross-process IPC and may not route correctly in-process. Use the
+		// individual CefProcessMessage fallback path instead.
+		WNBSendFallbackMessages(Frame, Arguments[0], Arguments[1]);
+		ReturnValue = CefV8Value::CreateBool(true);
+#else
+		CefRefPtr<CefProcessMessage> SharedMessage;
+		const bool bBuilt = WNBBuildSharedMessage(Arguments[0], Arguments[1], SharedMessage);
+		if (bBuilt)
+			Frame->SendProcessMessage(PID_BROWSER, SharedMessage);
+		else
+			WNBSendFallbackMessages(Frame, Arguments[0], Arguments[1]);
+		ReturnValue = CefV8Value::CreateBool(bBuilt);
+#endif
+		return true;
+	}
+private:
+	IMPLEMENT_REFCOUNTING(FWNBV8FlushHandler);
+};
+
+// ============================================================================
+
+class FWebNativeBrowserBrowserApp final : public CefApp, public CefBrowserProcessHandler, public CefRenderProcessHandler
 {
 public:
 	FWebNativeBrowserBrowserApp() = default;
@@ -484,6 +958,13 @@ public:
 	{
 		return this;
 	}
+
+	virtual CefRefPtr<CefRenderProcessHandler> GetRenderProcessHandler() override
+	{
+		return this;
+	}
+
+	// -- CefBrowserProcessHandler --------------------------------------------
 
 	virtual void OnBeforeCommandLineProcessing(const CefString& ProcessType, CefRefPtr<CefCommandLine> CommandLine) override
 	{
@@ -515,7 +996,127 @@ public:
 		AppendCommonCommandLineSwitches(CommandLine);
 	}
 
+	// -- CefRenderProcessHandler (for Linux single-process mode) ------------
+	//
+	// In --single-process mode on Linux there is no standalone helper process.
+	// The browser CefApp also serves as the render process handler so that
+	// OnContextCreated fires and the JS bridge (WebNativeNativeFlush +
+	// WNNativeBridgeScript) gets injected into every page.
+
+	virtual void OnContextCreated(
+		CefRefPtr<CefBrowser> Browser,
+		CefRefPtr<CefFrame> Frame,
+		CefRefPtr<CefV8Context> Context) override
+	{
+		CefRefPtr<CefV8Value> Global = Context->GetGlobal();
+		CefRefPtr<CefV8Value> FlushFunction = CefV8Value::CreateFunction(
+			"WebNativeNativeFlush",
+			new FWNBV8FlushHandler());
+		Global->SetValue(
+			"WebNativeNativeFlush",
+			FlushFunction,
+			static_cast<CefV8Value::PropertyAttribute>(
+				V8_PROPERTY_ATTRIBUTE_READONLY | V8_PROPERTY_ATTRIBUTE_DONTENUM | V8_PROPERTY_ATTRIBUTE_DONTDELETE));
+
+		Frame->ExecuteJavaScript(WNBridgeScript, Frame->GetURL(), 0);
+	}
+
+	virtual bool OnProcessMessageReceived(
+		CefRefPtr<CefBrowser> Browser,
+		CefRefPtr<CefFrame> Frame,
+		CefProcessId SourceProcess,
+		CefRefPtr<CefProcessMessage> Message) override
+	{
+		if (!Frame || SourceProcess != PID_BROWSER)
+		{
+			return false;
+		}
+
+		const std::string MessageName = Message->GetName().ToString();
+
+		if (MessageName == WNBRMessageUEToJsBatch)
+		{
+			return HandleUEToJSBatchMessage(Frame, Message);
+		}
+
+		if (MessageName != WNBRMessageUEToJs)
+		{
+			return false;
+		}
+
+		CefRefPtr<CefListValue> Arguments = Message->GetArgumentList();
+		const std::string FunctionName = Arguments && Arguments->GetSize() > 0
+			? Arguments->GetString(0).ToString()
+			: std::string();
+		const std::string MessageBody = Arguments && Arguments->GetSize() > 1
+			? Arguments->GetString(1).ToString()
+			: std::string();
+
+		const std::string Script = WNBMakeDispatchScript(FunctionName, MessageBody);
+		Frame->ExecuteJavaScript(Script, Frame->GetURL(), 0);
+		return true;
+	}
+
 private:
+	bool HandleUEToJSBatchMessage(CefRefPtr<CefFrame> Frame, CefRefPtr<CefProcessMessage> Message)
+	{
+		if (!Message) return true;
+		CefRefPtr<CefSharedMemoryRegion> Region = Message->GetSharedMemoryRegion();
+		if (!Region || !Region->IsValid() || !Region->Memory() || Region->Size() < sizeof(uint32_t) * 3)
+			return true;
+
+		const uint8_t* ReadPtr = static_cast<const uint8_t*>(Region->Memory());
+		const uint8_t* const End = ReadPtr + Region->Size();
+
+		uint32_t Magic = 0, Version = 0, Count = 0;
+		if (!WNBReadUInt32FromPtr(ReadPtr, End, Magic)
+			|| !WNBReadUInt32FromPtr(ReadPtr, End, Version)
+			|| !WNBReadUInt32FromPtr(ReadPtr, End, Count)
+			|| Magic != WNBRUEToJSBatchMagic
+			|| Version != WNBRUEToJSBatchVersion)
+			return true;
+
+		std::vector<std::pair<std::string, std::string>> Messages;
+		Messages.reserve(Count);
+		for (uint32_t Index = 0; Index < Count; ++Index)
+		{
+			uint32_t NameLength = 0, BodyLength = 0;
+			if (!WNBReadUInt32FromPtr(ReadPtr, End, NameLength)
+				|| !WNBReadUInt32FromPtr(ReadPtr, End, BodyLength)
+				|| ReadPtr + NameLength > End)
+				return true;
+
+			std::string FunctionName(reinterpret_cast<const char*>(ReadPtr), static_cast<size_t>(NameLength));
+			ReadPtr += NameLength;
+
+			if (ReadPtr + BodyLength > End) return true;
+			std::string MessageBody(reinterpret_cast<const char*>(ReadPtr), static_cast<size_t>(BodyLength));
+			ReadPtr += BodyLength;
+			Messages.emplace_back(std::move(FunctionName), std::move(MessageBody));
+		}
+
+		if (Messages.empty()) return true;
+
+		const std::vector<std::string> Chunks = WNBBuildBatchScriptChunks(Messages);
+		if (!Chunks.empty())
+		{
+			for (const std::string& Script : Chunks)
+			{
+				Frame->ExecuteJavaScript(Script, Frame->GetURL(), 0);
+			}
+		}
+		else
+		{
+			for (const auto& Pair : Messages)
+			{
+				const std::string FallbackScript = WNBMakeDispatchScript(Pair.first, Pair.second);
+				Frame->ExecuteJavaScript(FallbackScript, Frame->GetURL(), 0);
+			}
+		}
+		return true;
+	}
+
+	// -- original AppendCommonCommandLineSwitches (unchanged) ---------------
 	void AppendCommonCommandLineSwitches(CefRefPtr<CefCommandLine> CommandLine)
 	{
 		const FWebNativeBrowserRuntimeOptions& Options = FWebNativeBrowserModule::Get().GetRuntimeOptions();
@@ -734,6 +1335,16 @@ void FWebNativeBrowserModule::StartupModule()
 	{
 		AppActivationHandle = FSlateApplication::Get().OnApplicationActivationStateChanged().AddLambda([](const bool bIsActive)
 		{
+			if (!bIsActive)
+			{
+				// 窗口失去焦点时停止CEF渲染以控制内存增长
+				SWebNativeBrowser::SetActiveBrowserHidden(true);
+			}
+			else
+			{
+				// 窗口恢复焦点时重新启用CEF渲染
+				SWebNativeBrowser::SetActiveBrowserHidden(false);
+			}
 			SWebNativeBrowser::InjectInputResetToActiveBrowser();
 		});
 	}

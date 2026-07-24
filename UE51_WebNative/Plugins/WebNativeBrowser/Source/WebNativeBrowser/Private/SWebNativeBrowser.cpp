@@ -87,6 +87,36 @@ THIRD_PARTY_INCLUDES_END
 
 #include "WebNativeBrowserRHIHelper.h"
 
+#if PLATFORM_LINUX
+// ---- In-process message bridge (single-process mode) ----
+// Defined OUTSIDE the anonymous namespace so they have external linkage
+// and can be called from WebNativeBrowserModule.cpp via WNBMessageBridge.h.
+
+using WNBImplHandle = void*;
+
+static TMap<void*, WNBImplHandle> GBrowserToImplMap;
+static FCriticalSection GBrowserToImplMapLock;
+
+void WNBRegisterBrowserImpl(void* Browser, WNBImplHandle Impl)
+{
+	FScopeLock Lock(&GBrowserToImplMapLock);
+	GBrowserToImplMap.Add(Browser, Impl);
+}
+
+void WNBUnregisterBrowserImpl(void* Browser)
+{
+	FScopeLock Lock(&GBrowserToImplMapLock);
+	GBrowserToImplMap.Remove(Browser);
+}
+
+WNBImplHandle WNBLookupImplByBrowser(void* Browser)
+{
+	FScopeLock Lock(&GBrowserToImplMapLock);
+	const WNBImplHandle* Found = GBrowserToImplMap.Find(Browser);
+	return Found ? *Found : nullptr;
+}
+#endif // PLATFORM_LINUX
+
 #if WITH_WN
 namespace
 {
@@ -104,6 +134,60 @@ constexpr double FAMaxPartialUploadAreaRatio = 0.65;
 constexpr double FADragDropMinSettleSeconds = 1.0 / 120.0;
 	constexpr double FADragDropCursorUpdateTimeoutSeconds = 1.0 / 30.0;
 	constexpr int64 FAMaxDragImageBytes = 64ll * 1024ll * 1024ll;
+
+#if PLATFORM_LINUX
+// ---- In-process message bridge (single-process mode) ----
+// Maps CefBrowser* to FImpl* so the V8 handler can directly enqueue
+// JS->UE messages without going through SendProcessMessage (which is
+// broken in single-process mode due to Mojo IPC not being established).
+
+// Opaque handle to FImpl - matches WNBMessageBridge.h definition.
+using WNBImplHandle = void*;
+
+// Linux single-process helper: build JS dispatch script for UE->JS.
+// Self-contained to avoid cross-translation-unit linkage issues with
+// the anonymous-namespace version in WebNativeBrowserModule.cpp.
+static std::string WNBMakeDispatchScriptLocal(const std::string& FunctionName, const std::string& MessageBody)
+{
+	auto JsonEscape = [](const std::string& S, std::string& Out)
+	{
+		Out += '"';
+		for (char c : S)
+		{
+			switch (c)
+			{
+			case '"': Out += "\\\""; break;
+			case '\\': Out += "\\\\"; break;
+			case '\n': Out += "\\n"; break;
+			case '\r': Out += "\\r"; break;
+			case '\t': Out += "\\t"; break;
+			default:
+				if (static_cast<unsigned char>(c) < 0x20)
+				{
+					char Buf[8];
+					snprintf(Buf, sizeof(Buf), "\\u%04x", c);
+					Out += Buf;
+				}
+				else { Out += c; }
+				break;
+			}
+		}
+		Out += '"';
+	};
+
+	std::string Script;
+	Script.reserve(FunctionName.size() + MessageBody.size() + 512);
+	Script += "(() => { const payload = { functionName: ";
+	JsonEscape(FunctionName, Script);
+	Script += ", messageBody: ";
+	JsonEscape(MessageBody, Script);
+	Script += " }; if (window.WebNative && typeof window.WebNative.__receive === 'function') {";
+	Script += " window.WebNative.__receive(payload); return; } })();";
+	return Script;
+}
+
+// WNBEnqueueMessagesBatchDirect is implemented after FImpl is defined.
+#endif // PLATFORM_LINUX
 
 	// CEF 138's CefFileDialogCallbackImpl posts a raw `this` pointer when
 	// Continue/Cancel is called off the CEF UI thread. Keep the callback alive
@@ -1290,8 +1374,11 @@ FString Utf8BytesToString(const uint8* Data, uint32 NumBytes)
 		return FString();
 	}
 
-	const std::string Bytes(reinterpret_cast<const char*>(Data), NumBytes);
-	return FString(UTF8_TO_TCHAR(Bytes.c_str()));
+	// 直接从共享内存转换，避免先构造 std::string 再构造 FString 的双重拷贝
+	// 注意：不能用 UTF8_TO_TCHAR(c_str())，因为该宏内部用 strlen 计算长度，
+	// 如果 UTF8 数据中间包含 \0 字节会被截断导致乱码。
+	const FUTF8ToTCHAR Conv(reinterpret_cast<const ANSICHAR*>(Data), NumBytes);
+	return FString(Conv);
 }
 
 int32 GetMouseModifiers(const FPointerEvent& MouseEvent)
@@ -2154,6 +2241,14 @@ struct SWebNativeBrowser::FImpl final
 		CloseDevTools();
 		Close();
 		DestroyTextInputContext();
+#if PLATFORM_WINDOWS
+		if (GpuSharedTextureMutex)
+		{
+			ReleaseMutex(GpuSharedTextureMutex);
+			CloseHandle(GpuSharedTextureMutex);
+			GpuSharedTextureMutex = NULL;
+		}
+#endif
 	}
 
 	void DetachOwner()
@@ -2194,19 +2289,64 @@ struct SWebNativeBrowser::FImpl final
 #if PLATFORM_WINDOWS
 		if (bWantsAcceleratedPaint && FWebNativeBrowserRHIHelper::IsSupported())
 		{
-			WindowInfo.shared_texture_enabled = 1;
-			bAcceleratedPaintEnabled = true;
+			const bool bUseMutex = FWebNativeBrowserModule::Get().GetRuntimeOptions().bGpuSharedMutexPerAdapter;
+			if (bUseMutex)
+			{
+				// 多实例 GPU 共享纹理互斥：按 Adapter LUID 分区
+				// 每个物理 GPU 只允许一个 CEF 实例启用 shared_texture，
+				// 避免同 GPU 上多个进程的 D3D12 共享纹理竞争导致 TDR/GPU 崩溃。
+				// 多 GPU 集群（如 8 卡渲染节点）可同时有 8 个 GPU 加速实例。
+				// 设置 gpu_shared_mutex_per_adapter=false 可禁用此互斥，
+				// 允许所有实例直接使用 GPU（等 NVIDIA 修复驱动 Bug 后用）。
+				{
+					const uint64 AdapterLuid = FWebNativeBrowserRHIHelper::GetRHIAdapterLuid();
+					const FString MutexName = FString::Printf(
+						TEXT("Global\\WebNativeBrowser_GPU_SharedTexture_%X_%X"),
+						static_cast<uint32>(AdapterLuid >> 32),
+						static_cast<uint32>(AdapterLuid & 0xFFFFFFFF));
+					GpuSharedTextureMutex = CreateMutexW(NULL, false, *MutexName);
+				}
+				if (GpuSharedTextureMutex)
+				{
+					DWORD WaitResult = WaitForSingleObject(GpuSharedTextureMutex, 0);
+					if (WaitResult == WAIT_OBJECT_0 || WaitResult == WAIT_ABANDONED)
+					{
+						WindowInfo.shared_texture_enabled = 1;
+						bAcceleratedPaintEnabled = true;
+						UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: GPU shared texture mutex acquired, accelerated paint ENABLED."));
+					}
+					else
+					{
+						// 互斥锁被其他实例持有，释放句柄，降级到 CPU 渲染
+						CloseHandle(GpuSharedTextureMutex);
+						GpuSharedTextureMutex = NULL;
+						UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: GPU shared texture mutex held by another instance, falling back to CPU rendering."));
+					}
+				}
+				else
+				{
+					UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: Failed to create GPU shared texture mutex (err=%lu), falling back to CPU rendering."), GetLastError());
+				}
+			}
+			else
+			{
+				// 互斥锁被配置关闭，所有实例直接启用 GPU 加速
+				// （适用于 NVIDIA 已修复 D3D12 共享纹理 Bug 的场景）
+				WindowInfo.shared_texture_enabled = 1;
+				bAcceleratedPaintEnabled = true;
+				UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: GPU shared texture mutex DISABLED by config, accelerated paint ENABLED for all instances."));
+			}
 		}
 		else if (bWantsAcceleratedPaint && !bAllowCpuRenderFallback)
 		{
 			UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: GPU rendering was requested but the active RHI cannot use CEF shared textures. Creating a CPU-rendered browser anyway."));
 		}
+
 #elif PLATFORM_LINUX
 		if (bWantsAcceleratedPaint && FWebNativeBrowserRHIHelper::IsSupported())
 		{
 			bAcceleratedPaintEnabled = true;
 			WindowInfo.shared_texture_enabled = 1;
-			WindowInfo.external_begin_frame_enabled = 1;
 			UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: Linux accelerated paint ENABLED"));
 		}
 		else
@@ -2216,6 +2356,7 @@ struct SWebNativeBrowser::FImpl final
 				FWebNativeBrowserRHIHelper::IsSupported() ? 1 : 0,
 				bAllowCpuRenderFallback ? 1 : 0);
 		}
+		WindowInfo.external_begin_frame_enabled = 1;
 #endif
 
 		CefBrowserSettings BrowserSettings;
@@ -2237,6 +2378,14 @@ struct SWebNativeBrowser::FImpl final
 	{
 		if (Browser)
 		{
+#if PLATFORM_LINUX
+			// Unregister from the bridge BEFORE CloseBrowser to guarantee
+			// no V8 handler can access this FImpl after it starts shutting down.
+			// OnBeforeClose may fire asynchronously on the CEF UI thread, which
+			// is too late — the renderer thread could still call EnqueueMessage
+			// in the gap between CloseBrowser() and OnBeforeClose().
+			WNBUnregisterBrowserImpl(static_cast<void*>(Browser.get()));
+#endif
 			Browser->GetHost()->CloseBrowser(true);
 			Browser = nullptr;
 		}
@@ -2389,26 +2538,81 @@ struct SWebNativeBrowser::FImpl final
 		if (Messages.Num() == 1)
 		{
 			// 单条消息走简单 IPC，避免共享内存开销
-			// UE_LOG(LogWebNative, Log, TEXT("[UE→JS Flush] Single message: %s"), *Messages[0].Key);
 			if (Browser && Browser->GetMainFrame())
 			{
+#if PLATFORM_LINUX
+				// Single-process: bypass SendProcessMessage (Mojo IPC broken).
+				// Directly execute the dispatch script on the frame.
+				const std::string NameUtf8(TCHAR_TO_UTF8(*Messages[0].Key));
+				const std::string BodyUtf8(TCHAR_TO_UTF8(*Messages[0].Value));
+				const std::string Script = WNBMakeDispatchScriptLocal(NameUtf8, BodyUtf8);
+				Browser->GetMainFrame()->ExecuteJavaScript(Script, Browser->GetMainFrame()->GetURL(), 0);
+#else
 				CefRefPtr<CefProcessMessage> Message = CefProcessMessage::Create(WNNativeMessageUEToJs);
 				CefRefPtr<CefListValue> Arguments = Message->GetArgumentList();
 				Arguments->SetString(0, std::string(TCHAR_TO_UTF8(*Messages[0].Key)));
 				Arguments->SetString(1, std::string(TCHAR_TO_UTF8(*Messages[0].Value)));
 				Browser->GetMainFrame()->SendProcessMessage(PID_RENDERER, Message);
-				// UE_LOG(LogWebNative, Log, TEXT("[UE→JS Flush] Single message sent OK"));
+#endif
 			}
-			// else
-			// {
-			// 	UE_LOG(LogWebNative, Warning, TEXT("[UE→JS Flush] Browser or Frame is null!"));
-			// }
 		}
 		else
 		{
+#if PLATFORM_LINUX
+			// Single-process: pack all messages into one ExecuteJavaScript call.
+			// Avoids per-message V8 compile/context-switch overhead.
+			if (Browser && Browser->GetMainFrame())
+			{
+				auto JsonEscape = [](const std::string& S, std::string& Out)
+				{
+					Out += '"';
+					for (char c : S)
+					{
+						switch (c)
+						{
+						case '"': Out += "\\\""; break;
+						case '\\': Out += "\\\\"; break;
+						case '\n': Out += "\\n"; break;
+						case '\r': Out += "\\r"; break;
+						case '\t': Out += "\\t"; break;
+						default:
+							if (static_cast<unsigned char>(c) < 0x20)
+							{
+								char Buf[8];
+								snprintf(Buf, sizeof(Buf), "\\u%04x", c);
+								Out += Buf;
+							}
+							else { Out += c; }
+							break;
+						}
+					}
+					Out += '"';
+				};
+
+				std::string BatchScript;
+				BatchScript.reserve(Messages.Num() * 512);
+				BatchScript +=
+					"(function(){"
+					"const r=window.WebNative&&window.WebNative.__receive;"
+					"if(typeof r!=='function')return;";
+				const std::string FrameUrl = Browser->GetMainFrame()->GetURL();
+				for (const TPair<FString, FString>& Msg : Messages)
+				{
+					const std::string NameUtf8(TCHAR_TO_UTF8(*Msg.Key));
+					const std::string BodyUtf8(TCHAR_TO_UTF8(*Msg.Value));
+					BatchScript += "r({functionName:";
+					JsonEscape(NameUtf8, BatchScript);
+					BatchScript += ",messageBody:";
+					JsonEscape(BodyUtf8, BatchScript);
+					BatchScript += "});";
+				}
+				BatchScript += "})();";
+				Browser->GetMainFrame()->ExecuteJavaScript(BatchScript, FrameUrl, 0);
+			}
+#else
 			// 多条消息走共享内存批量路径
-			// UE_LOG(LogWebNative, Log, TEXT("[UE→JS Flush] Batch: %d messages"), Messages.Num());
 			SendMessageToJavaScriptBatch(Messages);
+#endif
 		}
 	}
 
@@ -2676,6 +2880,30 @@ struct SWebNativeBrowser::FImpl final
 		FScopeLock Lock(&MessageQueueLock);
 		PendingMessages.Emplace(MoveTemp(FunctionName), MoveTemp(MessageBody));
 	}
+
+#if PLATFORM_LINUX
+	// Static helper: performs batch enqueue with a single lock acquisition.
+	// Called by the external WNBEnqueueMessagesBatchDirect bridge function.
+	static void StaticBatchEnqueue(WNBImplHandle InImpl,
+		const std::vector<std::pair<std::string, std::string>>& Messages)
+	{
+		FImpl* P = static_cast<FImpl*>(InImpl);
+		if (!P) return;
+		TArray<FString> Names, Bodies;
+		Names.Reserve(static_cast<int32>(Messages.size()));
+		Bodies.Reserve(static_cast<int32>(Messages.size()));
+		for (const auto& Pair : Messages)
+		{
+			Names.Emplace(UTF8_TO_TCHAR(Pair.first.c_str()));
+			Bodies.Emplace(UTF8_TO_TCHAR(Pair.second.c_str()));
+		}
+		FScopeLock Lock(&P->MessageQueueLock);
+		for (int32 i = 0; i < Names.Num(); ++i)
+		{
+			P->PendingMessages.Emplace(MoveTemp(Names[i]), MoveTemp(Bodies[i]));
+		}
+	}
+#endif
 
 	void DrainQueuedMessages(int32 MaxMessages)
 	{
@@ -3438,6 +3666,16 @@ struct SWebNativeBrowser::FImpl final
 		}
 	}
 
+	void SetHidden(bool bHidden)
+	{
+		UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: Impl::SetHidden hidden=%d bHasBrowser=%d"),
+			bHidden ? 1 : 0, Browser ? 1 : 0);
+		if (Browser)
+		{
+			Browser->GetHost()->WasHidden(bHidden);
+		}
+	}
+
 	void SendKey(const FKeyEvent& KeyEvent, bool bKeyUp)
 	{
 		if (!Browser)
@@ -3544,7 +3782,7 @@ struct SWebNativeBrowser::FImpl final
 			[Mode, Filters, Callback, DefaultFilename](float DeltaTime) -> bool
 		{
 			TArray<FString> OutFiles;
-			FString DefaultPath;
+			FString DefaultPath = FPaths::ProjectDir();
 			FString DefaultFile = DefaultFilename;
 			FString FilterStr;
 
@@ -3707,7 +3945,7 @@ struct SWebNativeBrowser::FImpl final
 	// 显示保存对话框（Windows 用 Win32 API，Linux 用 FDesktopPlatformModule）
 	static FString ShowNativeSaveDialog(const FString& DefaultFilename)
 	{
-		const FString DefaultDir = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("Downloads"));
+		const FString DefaultDir = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
 		IFileManager::Get().MakeDirectory(*DefaultDir, true);
 
 #if PLATFORM_WINDOWS
@@ -4075,6 +4313,11 @@ if(f)f.style.width='%d%%';
 	virtual void OnAfterCreated(CefRefPtr<CefBrowser> InBrowser) override
 	{
 		Browser = InBrowser;
+#if PLATFORM_LINUX
+		// Register in the global bridge so the V8 handler can find this FImpl
+		// and directly enqueue JS->UE messages (bypassing broken SendProcessMessage).
+		WNBRegisterBrowserImpl(static_cast<void*>(InBrowser.get()), static_cast<WNBImplHandle>(this));
+#endif
 		UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: OnAfterCreated browser=%p mainframe=%p url='%s'"),
 			InBrowser.get(),
 			(Browser && Browser->GetMainFrame()) ? Browser->GetMainFrame().get() : nullptr,
@@ -4110,6 +4353,9 @@ if(f)f.style.width='%d%%';
 	{
 		if (Browser && Browser->IsSame(InBrowser))
 		{
+#if PLATFORM_LINUX
+			WNBUnregisterBrowserImpl(static_cast<void*>(InBrowser.get()));
+#endif
 			Browser->GetHost()->WasHidden(true);
 			CancelDragging();
 			Browser = nullptr;
@@ -4207,19 +4453,14 @@ if(f)f.style.width='%d%%';
 		}
 
 		const std::string MessageName = Message->GetName().ToString();
-		UE_LOG(LogWebNative, Log, TEXT("[OnProcessMessageReceived] From=%s Name=%s"),
-			SourceProcess == PID_BROWSER ? TEXT("Browser") : TEXT("Renderer"),
-			*FString(UTF8_TO_TCHAR(MessageName.c_str())));
 
 		if (MessageName == WNNativeMessageJsToUEShared)
 		{
-			UE_LOG(LogWebNative, Log, TEXT("[OnProcessMessageReceived] Dispatching to HandleSharedBatchMessage"));
 			return HandleSharedBatchMessage(Message);
 		}
 
 		if (MessageName != WNNativeMessageJsToUE)
 		{
-			UE_LOG(LogWebNative, Log, TEXT("[OnProcessMessageReceived] Unknown message name, ignoring"));
 			return false;
 		}
 
@@ -4233,9 +4474,6 @@ if(f)f.style.width='%d%%';
 
 		FString FunctionName(UTF8_TO_TCHAR(FunctionNameUtf8.c_str()));
 		FString MessageBody(UTF8_TO_TCHAR(MessageBodyUtf8.c_str()));
-
-		UE_LOG(LogWebNative, Log, TEXT("[OnProcessMessageReceived] FunctionName=%s BodyLen=%d"),
-			*FunctionName, MessageBody.Len());
 
 		EnqueueMessage(MoveTemp(FunctionName), MoveTemp(MessageBody));
 		return true;
@@ -4832,6 +5070,9 @@ if(f)f.style.width='%d%%';
 	bool bTransparentBackground = true;
 	int32 MessageDispatchBudgetPerFrame = 3000;
 	bool bAcceleratedPaintEnabled = false;
+#if PLATFORM_WINDOWS
+	HANDLE GpuSharedTextureMutex = NULL;
+#endif
 	bool bLoggedAcceleratedPaintFailure = false;
 	bool bAccelPaintEverSucceeded = false;
 	int32 AcceleratedPaintFrameCount = 0;
@@ -4911,6 +5152,18 @@ if(f)f.style.width='%d%%';
 
 	IMPLEMENT_REFCOUNTING(FImpl);
 };
+
+#if PLATFORM_LINUX
+// Free function (external linkage) - called by V8 handler via WNBMessageBridge.h.
+// Delegates to FImpl::StaticBatchEnqueue (which has access to private members).
+void WNBEnqueueMessagesBatchDirect(
+	WNBImplHandle InImpl,
+	const std::vector<std::pair<std::string, std::string>>& Messages)
+{
+	SWebNativeBrowser::FImpl::StaticBatchEnqueue(InImpl, Messages);
+}
+#endif
+
 #endif
 
 void SWebNativeBrowser::Construct(const FArguments& InArgs)
@@ -5133,6 +5386,17 @@ void SWebNativeBrowser::InjectInputResetToActiveBrowser()
 	if (ActiveView.IsValid() && ActiveView->Impl)
 	{
 		ActiveView->Impl->ExecuteJavaScript(GResetInputJS);
+	}
+#endif
+}
+
+void SWebNativeBrowser::SetActiveBrowserHidden(bool bHidden)
+{
+#if WITH_WN
+	TSharedPtr<SWebNativeBrowser> ActiveView = GActiveWebView.Pin();
+	if (ActiveView.IsValid() && ActiveView->Impl)
+	{
+		ActiveView->Impl->SetHidden(bHidden);
 	}
 #endif
 }
@@ -5855,9 +6119,7 @@ void SWebNativeBrowser::Tick(const FGeometry& AllottedGeometry, const double InC
 		Invalidate(EInvalidateWidgetReason::Paint);
 	}
 
-	// On Linux with shared-texture accelerated rendering, CEF requires
-	// the host to issue BeginFrame requests. Without this, CEF's GPU
-	// process never produces frames -> OnAcceleratedPaint never fires.
+	// On Linux and Windows, CEF requires the host to issue BeginFrame
 #if PLATFORM_LINUX
 	if (Impl)
 	{

@@ -1,6 +1,6 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
 
-Unreal Engine 5 的 Chromium Embedded Framework (CEF) 集成插件，提供原生浏览器渲染能力，支持 Windows 和 Linux (x86_64, arm64) 双平台。Linux 最低要求 **GLIBC 2.31**，详见[技术规格 → Linux 发行版兼容性](#linux-发行版兼容性)。
+Unreal Engine 5 的 Chromium Embedded Framework (CEF) 集成插件，提供原生浏览器渲染能力，支持 Windows 和 Linux (x86_64, arm64) 双平台。Linux 最低要求 **GLIBC 2.17**，详见[技术规格 → Linux 发行版兼容性](#linux-发行版兼容性)。
 
 ---
 
@@ -77,12 +77,12 @@ Unreal Engine 5 的 Chromium Embedded Framework (CEF) 集成插件，提供原�
 
 插件采用授权文件机制，编辑器环境需要有效授权才能使用：
 
-| 步骤 | 操作                                                                                                  |
-| ---- | ----------------------------------------------------------------------------------------------------- |
-| 1    | 启动编辑器运行一次，插件自动在 `Saved/Licenses/` 生成 `计算机名_用户名_machine_id.dat` 机器码文件 |
-| 2    | 将该机器码文件发送给授权方，获取 `.license` 授权文件                                                |
-| 3    | 将 `.license` 文件放入 `Plugins/WebNativeBrowser/Content/Licenses/`                               |
-| 4    | 重启编辑器，授权生效                                                                                  |
+| 步骤 | 操作                                                                                                 |
+| ---- | ---------------------------------------------------------------------------------------------------- |
+| 1    | 启动编辑器运行一次，插件自动在`Saved/Licenses/` 生成 `计算机名_用户名_machine_id.dat` 机器码文件 |
+| 2    | 将该机器码文件发送给授权方，获取`.license` 授权文件                                                |
+| 3    | 将`.license` 文件放入 `Plugins/WebNativeBrowser/Content/Licenses/`                               |
+| 4    | 重启编辑器，授权生效                                                                                 |
 
 *打包后的程序续期，只需将 `.license` 放入 `<项目>/Saved/Licenses/` 即可续期，无需重新打包。
 
@@ -130,7 +130,6 @@ function handleMessage(body) {
 }
 WebNative.on("EventName", handleMessage);
 WebNative.off("EventName", handleMessage);
-
 ```
 
 ### UE 端 API
@@ -175,13 +174,13 @@ void UMyWidget::OnWebViewMessage(const FString& FunctionName, const FString& Mes
 
 `WebNative.send(functionName, messageBody)` 的 `messageBody` 参数兼容以下类型：
 
-| 类型                     | 示例                              | JS 端处理                 | UE 端收到                                        |
-| ------------------------ | --------------------------------- | ------------------------- | ------------------------------------------------ |
-| JS 对象                  | `{score: 100, name: "Player1"}` | 自动 `JSON.stringify()` | JSON 字符串 `'{"score":100,"name":"Player1"}'` |
-| 字符串                   | `"hello"`                       | 直接传递                  | 原始字符串 `"hello"`                           |
-| 数字                     | `42`                            | `String(42)`            | 字符串 `"42"`                                  |
-| 布尔值                   | `true`                          | `String(true)`          | 字符串 `"true"`                                |
-| `null` / `undefined` | —                                | 转为空字符串              | 空字符串 `""`                                  |
+| 类型                     | 示例                              | JS 端处理                | UE 端收到                                       |
+| ------------------------ | --------------------------------- | ------------------------ | ----------------------------------------------- |
+| JS 对象                  | `{score: 100, name: "Player1"}` | 自动`JSON.stringify()` | JSON 字符串`'{"score":100,"name":"Player1"}'` |
+| 字符串                   | `"hello"`                       | 直接传递                 | 原始字符串`"hello"`                           |
+| 数字                     | `42`                            | `String(42)`           | 字符串`"42"`                                  |
+| 布尔值                   | `true`                          | `String(true)`         | 字符串`"true"`                                |
+| `null` / `undefined` | —                                | 转为空字符串             | 空字符串`""`                                  |
 
 > **推荐用法**：直接传 JS 对象，插件会自动处理 JSON 序列化。UE 端通过 `FJsonSerializer` 解析即可。
 
@@ -200,11 +199,11 @@ WebNative.send("OnChat", "队伍准备好了");
 
 UE 端发送 `FString` 类型的 `MessageBody`，JS 端接收时自动智能解析：
 
-| UE 端发送        | JS 端 `WebNative.on()` 收到         | JS 端 `CustomEvent` 收到 |
-| ---------------- | ------------------------------------- | -------------------------- |
-| 有效 JSON 字符串 | 解析后的 JS 值（对象/数组/数字/布尔） | 原始 JSON 字符串           |
-| 纯文本字符串     | 原始字符串（不解析）                  | 原始字符串                 |
-| 空字符串         | `{}` 空对象                         | 空字符串                   |
+| UE 端发送        | JS 端`WebNative.on()` 收到          | JS 端`CustomEvent` 收到 |
+| ---------------- | ------------------------------------- | ------------------------- |
+| 有效 JSON 字符串 | 解析后的 JS 值（对象/数组/数字/布尔） | 原始 JSON 字符串          |
+| 纯文本字符串     | 原始字符串（不解析）                  | 原始字符串                |
+| 空字符串         | `{}` 空对象                         | 空字符串                  |
 
 ```cpp
 // UE 端：发送 JSON
@@ -330,23 +329,23 @@ WebNative.on('downloadFailed', function(body) {
 
 ### 事件数据格式
 
-| 事件               | 字段                       | 类型   | 说明                          |
-| ------------------ | -------------------------- | ------ | ----------------------------- |
-| `downloadProgress` | `filename`                 | string | 下载文件名                    |
-|                    | `received`                 | number | 已接收字节数                  |
-|                    | `total`                    | number | 总字节数（未知时为 0）        |
-|                    | `percent`                  | number | 进度百分比（0-100）           |
-| `downloadComplete` | `filename`                 | string | 下载文件名                    |
-|                    | `path`                     | string | 保存绝对路径（正斜杠格式）    |
-|                    | `size`                     | number | 已下载字节数                  |
-| `downloadFailed`   | `filename`                 | string | 下载文件名                    |
+| 事件                 | 字段         | 类型   | 说明                       |
+| -------------------- | ------------ | ------ | -------------------------- |
+| `downloadProgress` | `filename` | string | 下载文件名                 |
+|                      | `received` | number | 已接收字节数               |
+|                      | `total`    | number | 总字节数（未知时为 0）     |
+|                      | `percent`  | number | 进度百分比（0-100）        |
+| `downloadComplete` | `filename` | string | 下载文件名                 |
+|                      | `path`     | string | 保存绝对路径（正斜杠格式） |
+|                      | `size`     | number | 已下载字节数               |
+| `downloadFailed`   | `filename` | string | 下载文件名                 |
 
 ### 平台差异
 
-| 平台    | 保存对话框                                     | 默认目录               |
-| ------- | ---------------------------------------------- | ---------------------- |
-| Windows | Win32 `GetSaveFileNameW` 原生对话框            | `<Project>/Downloads/` |
-| Linux   | 固定目录（后续可接入 GTK/SDL 文件对话框）      | `<Project>/Downloads/` |
+| 平台    | 保存对话框                                | 默认目录                 |
+| ------- | ----------------------------------------- | ------------------------ |
+| Windows | Win32`GetSaveFileNameW` 原生对话框      | `<Project>/Downloads/` |
+| Linux   | 固定目录（后续可接入 GTK/SDL 文件对话框） | `<Project>/Downloads/` |
 
 > **注意**：Linux 云渲染环境下，Win32 对话框不可用，当前降级为固定目录保存。如需自定义保存路径，可监听 `downloadComplete` 事件获取文件后自行移动。
 
@@ -385,7 +384,7 @@ show_cef_performance_monitor=true
 
 | 指标    | 说明                                                                                                             |
 | ------- | ---------------------------------------------------------------------------------------------------------------- |
-| CEF FPS | CEF 合成器实际画面产出频率（基于 `OnAcceleratedPaint` 回调计数的滑动窗口平均值）                               |
+| CEF FPS | CEF 合成器实际画面产出频率（基于`OnAcceleratedPaint` 回调计数的滑动窗口平均值）                                |
 | Frames  | 自浏览器创建以来的累计合成帧数                                                                                   |
 | View    | 当前 CEF 渲染视口分辨率（像素）                                                                                  |
 | Mem     | UE 进程当前占用的物理内存（MB），包含 CEF 子进程开销                                                             |
@@ -492,28 +491,28 @@ allow_protected_media=true
 > show_cef_performance_monitor=true
 > ```
 >
-> 这样就只覆盖了 `show_cef_performance_monitor`，其余 31 项仍使用 `DefaultGame.ini` 的默认值。
+> 这样就只覆盖了 `show_cef_performance_monitor`，其余 32 项仍使用 `DefaultGame.ini` 的默认值。
 
 ### 常规设置
 
-| 配置键           | 类型 | 默认值    | 说明                                                          |
-| ---------------- | ---- | --------- | ------------------------------------------------------------- |
-| `clear_cache`  | bool | `false` | 启动时清除 CEF 浏览器缓存（Cookie、LocalStorage 等）          |
-| `clear_log`    | bool | `true`  | 启动时清除 CEF 日志文件                                       |
-| `offgpu`       | bool | `false` | 禁用 GPU 加速渲染，强制使用 CPU 软渲染。仅在 GPU 不可用时开启 |
-| `touch_events` | bool | `false` | 启用触摸输入支持（移动端/触屏设备）                           |
-| `keyboard_f5`  | bool | `false` | 允许 F5 键刷新网页                                            |
-| `ctrl_scale`   | bool | `false` | 允许 Ctrl + 鼠标滚轮缩放网页                                  |
-| `multi_open`   | bool | `false` | 允许同时创建多个 WebNative Browser Widget 实例                |
+| 配置键                           | 类型 | 默认值    | 说明                                                                                                                                                                            |
+| -------------------------------- | ---- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `clear_cache`                  | bool | `false` | 程序关闭时清除 CEF 浏览器缓存（Cookie、LocalStorage 等）。在 CEF 已释放所有文件句柄后安全删除                                                                                   |
+| `clear_log`                    | bool | `true`  | 程序关闭时清除 CEF 日志文件。在 CEF 已释放所有文件句柄后安全删除                                                                                                                |
+| `offgpu`                       | bool | `false` | 禁用 GPU 加速渲染，强制使用 CPU 软渲染。仅在 GPU 不可用时开启                                                                                                                   |
+| `touch_events`                 | bool | `false` | 启用触摸输入支持（移动端/触屏设备）                                                                                                                                             |
+| `keyboard_f5`                  | bool | `false` | 允许 F5 键刷新网页                                                                                                                                                              |
+| `ctrl_scale`                   | bool | `false` | 允许 Ctrl + 鼠标滚轮缩放网页                                                                                                                                                    |
+| `gpu_shared_mutex_per_adapter` | bool | `true`  | 按 GPU 适配器限制 shared_texture 并发数（每物理 GPU 仅 1 个实例 GPU 加速，其余自动 CPU 降级）。设为`false` 允许所有实例直接 GPU 加速（NVIDIA 修复 D3D12 共享纹理 Bug 后使用） |
 
 ### 调试与性能
 
-| 配置键                           | 类型 | 默认值   | 说明                                                                                                                       |
-| -------------------------------- | ---- | -------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `show_cef_performance_monitor` | bool | `true` | 在浏览器左上角显示实时性能叠加层（FPS、内存、渲染模式）                                                                    |
-| `show_download_notification`   | bool | `true` | 显示内置下载进度条和完成/失败通知（白色 Material 风格 toast）。设为 `false` 则仅广播 `WebNative` 下载事件，由开发者自行监听绘制 UI |
-| `debugging_port_min`           | int  | `9223` | 远程 DevTools 调试端口范围最小值。设为 0 则禁用远程调试                                                                    |
-| `debugging_port_max`           | int  | `9262` | 远程 DevTools 调试端口范围最大值。插件会在此范围内选择首个可用端口。设定后可通过 `http://localhost:<端口>` 访问 DevTools |
+| 配置键                           | 类型 | 默认值   | 说明                                                                                                                                  |
+| -------------------------------- | ---- | -------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `show_cef_performance_monitor` | bool | `true` | 在浏览器左上角显示实时性能叠加层（FPS、内存、渲染模式）                                                                               |
+| `show_download_notification`   | bool | `true` | 显示内置下载进度条和完成/失败通知（白色 Material 风格 toast）。设为`false` 则仅广播 `WebNative` 下载事件，由开发者自行监听绘制 UI |
+| `debugging_port_min`           | int  | `9223` | 远程 DevTools 调试端口范围最小值。设为 0 则禁用远程调试                                                                               |
+| `debugging_port_max`           | int  | `9262` | 远程 DevTools 调试端口范围最大值。插件会在此范围内选择首个可用端口。设定后可通过`http://localhost:<端口>` 访问 DevTools             |
 
 ### 媒体权限策略
 
@@ -522,7 +521,7 @@ allow_protected_media=true
 | `media_permission_policy`  | string | `allow` / `deny` / `prompt` | 媒体设备（摄像头/麦克风）全局权限策略 |
 | `permission_prompt_policy` | string | `allow` / `deny` / `prompt` | 权限弹窗（通知/地理位置等）全局策略   |
 
-### 单项权限开关（16 项）
+### 单项权限开关（18 项）
 
 以下配置键均为 `bool` 类型，`true` = 允许，`false` = 禁止。
 
@@ -563,10 +562,10 @@ allow_protected_media=true
 
 插件在 Linux 平台内置以下 CEF 参数（无需配置，自动生效）：
 
-| 参数 | 说明 |
-| ---- | ---- |
-| `--single-process` | 强制 CEF 单进程模式，所有子进程（渲染/GPU/网络）与主进程合并 |
-| `--disable-features=NetworkService` | 禁用 Chromium 进程外网络服务，网络请求在主进程直接处理 |
+| 参数                                  | 说明                                                         |
+| ------------------------------------- | ------------------------------------------------------------ |
+| `--single-process`                  | 强制 CEF 单进程模式，所有子进程（渲染/GPU/网络）与主进程合并 |
+| `--disable-features=NetworkService` | 禁用 Chromium 进程外网络服务，网络请求在主进程直接处理       |
 
 **为什么需要这些参数？**
 
@@ -624,7 +623,6 @@ offgpu=false
 touch_events=false
 keyboard_f5=false
 ctrl_scale=false
-multi_open=false
 show_cef_performance_monitor=false
 show_download_notification=true
 debugging_port_min=0
@@ -657,34 +655,34 @@ cef_args=disable-features=SitePerProcess
 
 ## 技术规格
 
-| 项目            | 说明                                         |
-| --------------- | -------------------------------------------- |
-| 引擎版本        | Unreal Engine 5.1-UE5.8                      |
-| CEF 版本        | Chromium 144 (CEF 131)                       |
-| 支持平台        | Windows 10+, Linux (Vulkan, GLIBC ≥ 2.31)   |
-| 渲染后端        | D3D11/D3D12 (Windows), Vulkan (Linux)        |
-| 最大帧率        | 120 FPS                                      |
-| C++ 标准        | C++17                                        |
+| 项目     | 说明                                       |
+| -------- | ------------------------------------------ |
+| 引擎版本 | Unreal Engine 5.1-UE5.8                    |
+| CEF 版本 | Chromium 144 (CEF 131)                     |
+| 支持平台 | Windows 10+, Linux (Vulkan, GLIBC ≥ 2.17) |
+| 渲染后端 | D3D11/D3D12 (Windows), Vulkan (Linux)      |
+| 最大帧率 | 120 FPS                                    |
+| C++ 标准 | C++17                                      |
 
 ### Linux 发行版兼容性
 
-> **最低要求：GLIBC 2.31**。低于此版本将无法启动，报 `GLIBC_X.XX not found` 错误。
+> **最低要求：GLIBC 2.17**。低于此版本将无法启动，报 `GLIBC_X.XX not found` 错误。
 
-| 发行版                         | GLIBC  | 兼容状态   | 备注                                       |
-| ------------------------------ | ------ | ---------- | ------------------------------------------ |
-| Ubuntu 22.04 / 24.04           | 2.35+  | ✅ 支持    |                                            |
-| Ubuntu 20.04                   | 2.31   | ✅ 支持    |                                            |
-| Debian 11 (Bullseye)           | 2.31   | ✅ 支持    |                                            |
-| Debian 12 (Bookworm)           | 2.36   | ✅ 支持    |                                            |
-| CentOS Stream 9 / RHEL 9       | 2.34   | ✅ 支持    |                                            |
-| 麒麟 V10 SP1 (2503)            | 2.31   | ✅ 支持    | x86_64 版本，需确认 GLIBC ≥ 2.31           |
-| UOS Server 20 (A版/Debian系)   | 2.31   | ✅ 支持    | 内核 5.x 版本                              |
-| CentOS 8 / RHEL 8              | 2.28   | ❌ 不支持  | GLIBC 过低，已 EOL                         |
-| 麒麟 V10 SP1 (基础版)          | 2.28   | ❌ 不支持  | GLIBC 过低                                  |
-| UOS Server 20 (E版/欧拉版)     | 2.28   | ❌ 不支持  | GLIBC 过低，建议升级至 A版 或隔离安装 GLIBC 2.31 |
-| CentOS 7 / RHEL 7              | 2.17   | ❌ 不支持  | GLIBC 过低，已 EOL                         |
+| 发行版                       | GLIBC | 兼容状态 | 备注                              |
+| ---------------------------- | ----- | -------- | --------------------------------- |
+| Ubuntu 22.04 / 24.04         | 2.35+ | ✅ 支持  |                                   |
+| Ubuntu 20.04                 | 2.31  | ✅ 支持  |                                   |
+| Debian 11 (Bullseye)         | 2.31  | ✅ 支持  |                                   |
+| Debian 12 (Bookworm)         | 2.36  | ✅ 支持  |                                   |
+| CentOS Stream 9 / RHEL 9     | 2.34  | ✅ 支持  |                                   |
+| CentOS 8 / RHEL 8            | 2.28  | ✅ 支持  | 已 EOL，建议升级                  |
+| 麒麟 V10 SP1 (入门版/基础版) | 2.28  | ✅ 支持  | x86_64 版本，需确认 GLIBC ≥ 2.28 |
+| 麒麟 V10 SP1 (2503/增强版)   | 2.31  | ✅ 支持  | x86_64 版本                       |
+| UOS Server 20 (A版/Debian系) | 2.31  | ✅ 支持  | 内核 5.x 版本                     |
+| UOS Server 20 (E版/欧拉版)   | 2.28  | ✅ 支持  | x86_64 版本                       |
+| CentOS 7 / RHEL 7            | 2.17  | ✅ 支持  | 最低要求版本，已 EOL              |
 
-> **提示**：若目标系统 GLIBC 低于 2.31，可考虑在 `/opt` 隔离安装 GLIBC 2.31（不影响系统），通过 `LD_LIBRARY_PATH` 指向新 GLIBC 运行。不建议直接替换系统 GLIBC，可能导致系统崩溃。
+> **验证说明**：2026-07-24 通过 `readelf -V` 在 GLIBC 2.28 环境实测确认，二进制仅依赖 GLIBC 2.17（`libc.so.6` 最高版本符号为 `GLIBC_2.17`）。
 
 ---
 
@@ -762,10 +760,10 @@ exec "$UE_PROJECT_ROOT/YourProject/Binaries/Linux/YourProject" YourProject \
     -vmapoolevict -vmapoolscale=1.0 "$@"
 ```
 
-| 参数                  | 作用                                                                  |
-| --------------------- | --------------------------------------------------------------------- |
-| `-vmapoolevict`     | 启用 decommit，free 时调用 `madvise(MADV_DONTNEED)` 归还物理页给 OS |
-| `-vmapoolscale=1.0` | 阻止内存池指数增长（默认 Editor 为 1.4）                              |
+| 参数                  | 作用                                                                 |
+| --------------------- | -------------------------------------------------------------------- |
+| `-vmapoolevict`     | 启用 decommit，free 时调用`madvise(MADV_DONTNEED)` 归还物理页给 OS |
+| `-vmapoolscale=1.0` | 阻止内存池指数增长（默认 Editor 为 1.4）                             |
 
 **效果对比**（EmptyProject 12 分钟测试）：
 
@@ -775,3 +773,41 @@ exec "$UE_PROJECT_ROOT/YourProject/Binaries/Linux/YourProject" YourProject \
 | RSS 增长率      | 13.2 MB/min | 2.9 MB/min | ↓ 78% |
 
 > **注意**：这些参数会影响 free 性能（每次 free 多一次系统调用），但实测对帧率影响可忽略不计。`FMemory::Trim()` 和 `r.Vulkan.*` cvar 对 Linux 池内存释放无效。
+
+**Q: Windows 下多实例同时运行时，第二个实例崩溃？**
+
+A: 这是 **NVIDIA 驱动已知 Bug**（驱动 580.88 及以上版本），非插件问题。
+
+**问题原因：**
+NVIDIA 580.88+ 驱动在 Blackwell（RTX 5080/5090）架构上，D3D12 ↔ D3D11（ANGLE）跨进程共享纹理会触发 TDR（Timeout Detection & Recovery，GPU 重置），导致 `GPU process exited unexpectedly: exit_code=-2147483645`，CEF 触发 FATAL 断言退出。
+
+- NVIDIA 官方论坛已确认：[Driver crash with &#34;re-shared&#34; D3D11on12 textures since driver 580.88](https://forums.developer.nvidia.com/t/driver-crash-with-re-shared-d3d11on12-textures-since-driver-580-88/347923)
+- 已内部立案（2025-11），截至目前（2026-07）最新驱动 610.82 尚未修复
+- AMD、Intel 显卡不受影响
+- 此问题在联网浏览场景中工作稳定了十年，属于 Blackwell 新引入的回归 Bug
+
+**解决方案：**
+
+| 方案                                       | 效果                                                                                             | 推荐度                 |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------ | ---------------------- |
+| 配置`offgpu=true`                        | CEF 关闭 ANGLE GPU 渲染，所有实例均用 CPU 软渲染                                                 | **推荐**         |
+| 回退驱动到 577.00                          | 恢复 GPU 共享纹理，多实例正常                                                                    | 不推荐（对客户不可行） |
+| 默认互斥：每 GPU 仅 1 个 GPU 加速          | 第一个实例 GPU 加速，其余自动 CPU 降级（由`gpu_shared_mutex_per_adapter=true` 控制，默认开启） | 备选                   |
+| 配置`gpu_shared_mutex_per_adapter=false` | 关闭按 GPU 互斥限制，所有实例均可 GPU 加速（NVIDIA 修复驱动 Bug 后使用）                         | NVIDIA 修复驱动后      |
+
+**配置方法：**
+
+```ini
+[WebNative]
+offgpu=true
+; gpu_shared_mutex_per_adapter=true   ; 默认值，可不写。每 GPU 仅 1 实例 GPU 加速，其余 CPU 降级
+```
+
+`offgpu=true` 仅关闭 CEF 子进程的 ANGLE GPU 渲染，UE 端仍走 D3D12 Slate 合成。视频播放、网页渲染等场景无感知差异。
+
+> **NVIDIA 修复驱动后的迁移**：移除 `offgpu=true`，改为 `gpu_shared_mutex_per_adapter=false` 即可恢复全部实例 GPU 加速，无需修改代码：
+>
+> ```ini
+> [WebNative]
+> gpu_shared_mutex_per_adapter=false
+> ```

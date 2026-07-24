@@ -124,6 +124,7 @@ input,textarea{user-select:text;-webkit-user-select:text;}
   display:flex;gap:10px;align-items:center;
   text-decoration:none;color:inherit;
 }
+.card{user-drag:none;-webkit-user-drag:none;}
 .card:hover{border-color:#30363d;background:#1a1e26;transform:translateY(-1px);}
 .card:active{transform:translateY(0);}
 .card .c-icon{
@@ -395,6 +396,10 @@ input,textarea{user-select:text;-webkit-user-select:text;}
 </div>
 
 <script>
+// 禁止拖拽卡片的怪异行为
+document.addEventListener('dragstart', function(e) { e.preventDefault(); });
+
+// 点击卡片时通知 UE 加载对应案例
 (function() {
   var cards = document.querySelectorAll('.cards .card');
   for (var i = 0; i < cards.length; i++) {

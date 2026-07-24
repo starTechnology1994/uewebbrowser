@@ -35,7 +35,7 @@ struct FWebNativeBrowserRuntimeOptions
 	bool bAllowOtherPermissionPrompts = false;
 	bool bShowCefPerformanceMonitor = false;
 	bool bShowDownloadNotification = true;
-	bool bMultiOpen = true;
+	bool bGpuSharedMutexPerAdapter = true;
 	int32 RemoteDebuggingPortMin = 9223;
 	int32 RemoteDebuggingPortMax = 9262;
 	FString CefCoreArgs = TEXT("disable-web-security no-proxy-server allow-file-access-from-files allow-universal-access-from-files allow-running-insecure-content allow-insecure-localhost");

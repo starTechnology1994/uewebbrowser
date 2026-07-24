@@ -1290,8 +1290,11 @@ FString Utf8BytesToString(const uint8* Data, uint32 NumBytes)
 		return FString();
 	}
 
-	const std::string Bytes(reinterpret_cast<const char*>(Data), NumBytes);
-	return FString(UTF8_TO_TCHAR(Bytes.c_str()));
+	// 直接从共享内存转换，避免先构造 std::string 再构造 FString 的双重拷贝
+	// 注意：不能用 UTF8_TO_TCHAR(c_str())，因为该宏内部用 strlen 计算长度，
+	// 如果 UTF8 数据中间包含 \0 字节会被截断导致乱码。
+	const FUTF8ToTCHAR Conv(reinterpret_cast<const ANSICHAR*>(Data), NumBytes);
+	return FString(Conv);
 }
 
 int32 GetMouseModifiers(const FPointerEvent& MouseEvent)
@@ -3438,6 +3441,16 @@ struct SWebNativeBrowser::FImpl final
 		}
 	}
 
+	void SetHidden(bool bHidden)
+	{
+		UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: Impl::SetHidden hidden=%d bHasBrowser=%d"),
+			bHidden ? 1 : 0, Browser ? 1 : 0);
+		if (Browser)
+		{
+			Browser->GetHost()->WasHidden(bHidden);
+		}
+	}
+
 	void SendKey(const FKeyEvent& KeyEvent, bool bKeyUp)
 	{
 		if (!Browser)
@@ -3544,7 +3557,7 @@ struct SWebNativeBrowser::FImpl final
 			[Mode, Filters, Callback, DefaultFilename](float DeltaTime) -> bool
 		{
 			TArray<FString> OutFiles;
-			FString DefaultPath;
+			FString DefaultPath = FPaths::ProjectDir();
 			FString DefaultFile = DefaultFilename;
 			FString FilterStr;
 
@@ -3707,7 +3720,7 @@ struct SWebNativeBrowser::FImpl final
 	// 显示保存对话框（Windows 用 Win32 API，Linux 用 FDesktopPlatformModule）
 	static FString ShowNativeSaveDialog(const FString& DefaultFilename)
 	{
-		const FString DefaultDir = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("Downloads"));
+		const FString DefaultDir = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
 		IFileManager::Get().MakeDirectory(*DefaultDir, true);
 
 #if PLATFORM_WINDOWS
@@ -5133,6 +5146,17 @@ void SWebNativeBrowser::InjectInputResetToActiveBrowser()
 	if (ActiveView.IsValid() && ActiveView->Impl)
 	{
 		ActiveView->Impl->ExecuteJavaScript(GResetInputJS);
+	}
+#endif
+}
+
+void SWebNativeBrowser::SetActiveBrowserHidden(bool bHidden)
+{
+#if WITH_WN
+	TSharedPtr<SWebNativeBrowser> ActiveView = GActiveWebView.Pin();
+	if (ActiveView.IsValid() && ActiveView->Impl)
+	{
+		ActiveView->Impl->SetHidden(bHidden);
 	}
 #endif
 }
