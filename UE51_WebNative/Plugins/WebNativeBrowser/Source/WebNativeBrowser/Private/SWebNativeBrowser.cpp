@@ -232,6 +232,10 @@ static std::string WNBMakeDispatchScriptLocal(const std::string& FunctionName, c
 TWeakPtr<SWebNativeBrowser> GActiveWebView;
 TSharedPtr<IInputProcessor> GInputPreProcessor;
 
+// 追踪所有存活的 WebView 实例,用于窗口失焦时批量停止/恢复 CEF 渲染
+static TArray<TWeakPtr<SWebNativeBrowser>> GAllWebViews;
+static FCriticalSection GAllWebViewsLock;
+
 // UE失去焦点时通知CEF网页清空按键状态
 // 优先直接调用 window.clearAllInputState(), 同时派发blur/focusout作为兜底
 static const TCHAR* GResetInputJS = TEXT(
@@ -5227,6 +5231,12 @@ void SWebNativeBrowser::Construct(const FArguments& InArgs)
 	}
 
 	CreateBrowserInstance(bUseGpuAcceleratedRendering);
+
+	// 注册到全局实例列表
+	{
+		FScopeLock Lock(&GAllWebViewsLock);
+		GAllWebViews.Add(StaticCastSharedRef<SWebNativeBrowser>(AsShared()));
+	}
 }
 
 SWebNativeBrowser::~SWebNativeBrowser()
@@ -5393,10 +5403,26 @@ void SWebNativeBrowser::InjectInputResetToActiveBrowser()
 void SWebNativeBrowser::SetActiveBrowserHidden(bool bHidden)
 {
 #if WITH_WN
-	TSharedPtr<SWebNativeBrowser> ActiveView = GActiveWebView.Pin();
-	if (ActiveView.IsValid() && ActiveView->Impl)
+	// 遍历所有存活的 WebView 实例,而不只是 GActiveWebView
+	// 确保多实例场景下窗口失焦时全部停止渲染
+	TArray<TSharedPtr<SWebNativeBrowser>> Snapshots;
 	{
-		ActiveView->Impl->SetHidden(bHidden);
+		FScopeLock Lock(&GAllWebViewsLock);
+		Snapshots.Reserve(GAllWebViews.Num());
+		for (const TWeakPtr<SWebNativeBrowser>& WeakPtr : GAllWebViews)
+		{
+			TSharedPtr<SWebNativeBrowser> Pinned = WeakPtr.Pin();
+			if (Pinned.IsValid() && Pinned->Impl)
+			{
+				Snapshots.Add(MoveTemp(Pinned));
+			}
+		}
+		// 清理已失效的弱引用
+		GAllWebViews.RemoveAll([](const TWeakPtr<SWebNativeBrowser>& WeakPtr) { return !WeakPtr.IsValid(); });
+	}
+	for (const TSharedPtr<SWebNativeBrowser>& WebView : Snapshots)
+	{
+		WebView->Impl->SetHidden(bHidden);
 	}
 #endif
 }
