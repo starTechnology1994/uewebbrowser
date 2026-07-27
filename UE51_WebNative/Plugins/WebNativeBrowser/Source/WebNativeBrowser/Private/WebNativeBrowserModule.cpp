@@ -1160,8 +1160,9 @@ private:
 		if (Options.bLinuxSingleProcess)
 		{
 			CommandLine->AppendSwitch("single-process");
+			AppendCefArgs(CommandLine, TEXT("disable-features=NetworkService"));
 		}
-		AppendCefArgs(CommandLine, TEXT("disable-features=NetworkService"));
+		
 #endif
 
 		AppendCefArgs(CommandLine, Options.CefCoreArgs);
