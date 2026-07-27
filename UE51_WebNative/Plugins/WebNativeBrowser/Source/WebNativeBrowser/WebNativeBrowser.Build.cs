@@ -24,20 +24,14 @@ public class WebNativeBrowser : ModuleRules
 			bUseUnity = false;
 		}
 
-		// UE 5.5+ defaults to C++20; UE 5.1-5.4 defaults to C++17.
-		// Forcing C++20 on UE 5.1-5.4 breaks d3dx12.h (Microsoft::ComPtr
-		// namespace resolution fails). Use the engine's native standard.
-#pragma warning disable CS0618 // CppStandardVersion.Cpp17 is deprecated in UE5.8+
-		if (Target.Version.MajorVersion < 5 ||
-			(Target.Version.MajorVersion == 5 && Target.Version.MinorVersion < 5))
-		{
-			CppStandard = CppStandardVersion.Cpp17;
-		}
-		else
+		// UE 5.1-5.4 natively default to C++17; forcing C++20 there breaks
+		// d3dx12.h. UE 5.5+ uses C++20, and UE 5.8 removes explicit C++17
+		// support, so only override the standard on newer engine versions.
+		if (Target.Version.MajorVersion > 5 ||
+			(Target.Version.MajorVersion == 5 && Target.Version.MinorVersion >= 5))
 		{
 			CppStandard = CppStandardVersion.Cpp20;
 		}
-#pragma warning restore CS0618
 
 		PublicDependencyModuleNames.AddRange(new[]
 		{
@@ -61,18 +55,21 @@ public class WebNativeBrowser : ModuleRules
 			"RSA"
 		});
 
-		// DesktopPlatform is a developer (non-redistributable) module. Only
-		// include it for editor builds and non-shipping game builds where
-		// precompiled manifests are available.
-        if (Target.Type == TargetType.Editor || Target.bBuildDeveloperTools)
-        {
-            PrivateDependencyModuleNames.Add("DesktopPlatform");
-            PublicDefinitions.Add("HAS_DESKTOP_PLATFORM=1");
-        }
-        else
-        {
-            PublicDefinitions.Add("HAS_DESKTOP_PLATFORM=0");
-        }
+		// Plugin-owned Runtime Slate dialog. Unlike UE's Developer-only
+		// SlateFileDialogs module this is available in installed-engine Shipping
+		// builds and has no DirectoryWatcher/precompiled-manifest dependency.
+		bool bUsesWebNativeFileDialog =
+			Target.Platform == UnrealTargetPlatform.Linux ||
+			Target.Platform == UnrealTargetPlatform.LinuxArm64;
+		if (bUsesWebNativeFileDialog)
+		{
+			PrivateDependencyModuleNames.Add("WebNativeBrowserFileDialog");
+			PublicDefinitions.Add("WITH_WEBNATIVE_FILE_DIALOG=1");
+		}
+		else
+		{
+			PublicDefinitions.Add("WITH_WEBNATIVE_FILE_DIALOG=0");
+		}
 
 		if (Target.Platform == UnrealTargetPlatform.Win64)
 		{
@@ -234,12 +231,31 @@ public class WebNativeBrowser : ModuleRules
 				PublicAdditionalLibraries.Add(LibCefDllWrapperIndexed);
 			}
 
-			// Link against libcef.so for C API symbols (must come AFTER libcef_dll_wrapper).
-			// Try arch-specific path first, then fallback to non-arch directory.
+			// Link against libcef.so for C API symbols (must come AFTER
+			// libcef_dll_wrapper). We must link from the Binaries directory so
+			// the linker embeds a Binaries/... RUNPATH into the ELF — the
+			// Source directory does not exist in a packaged build and would
+			// cause "cannot open shared object file: libcef.so" at startup.
+			// On a clean build the Binaries copy may not exist yet, so we copy
+			// it from Source first (same as the staging step does later).
 			string LibCefSo = Path.Combine(CefRuntime, "libcef.so");
 			if (!File.Exists(LibCefSo))
 			{
+				string SourceCefSo = Path.Combine(CefRoot, "libcef.so");
+				if (File.Exists(SourceCefSo))
+				{
+					Directory.CreateDirectory(CefRuntime);
+					File.Copy(SourceCefSo, LibCefSo, true);
+					System.Console.WriteLine("WebNativeBrowser: staged libcef.so from Source to Binaries for linking.");
+				}
+			}
+			if (!File.Exists(LibCefSo))
+			{
 				LibCefSo = Path.Combine(CefRuntimeFallback, "libcef.so");
+			}
+			if (!File.Exists(LibCefSo))
+			{
+				LibCefSo = Path.Combine(CefRoot, "libcef.so");
 			}
 			if (File.Exists(LibCefSo))
 			{
@@ -247,9 +263,10 @@ public class WebNativeBrowser : ModuleRules
 			}
 			else
 			{
-				System.Console.WriteLine("ERROR: libcef.so not found at {0} or {1}. CEF C API symbols will be undefined.",
+				System.Console.WriteLine("ERROR: libcef.so not found at {0}, {1}, or {2}. CEF C API symbols will be undefined.",
 					Path.Combine(CefRuntime, "libcef.so"),
-					Path.Combine(CefRuntimeFallback, "libcef.so"));
+					Path.Combine(CefRuntimeFallback, "libcef.so"),
+					Path.Combine(CefRoot, "libcef.so"));
 			}
 
 			// Stage CEF runtime files from Source/ThirdParty/CEF/Linux/{arch}/
@@ -354,11 +371,17 @@ public class WebNativeBrowser : ModuleRules
 			string HtmlSourceDir = Path.Combine(PluginDirectory, "Content", "html");
 			if (Directory.Exists(HtmlSourceDir))
 			{
-				foreach (string HtmlFile in Directory.EnumerateFiles(HtmlSourceDir, "*.html"))
+				// Stage all files recursively (HTML + assets/ subdirectory with JS libs, images, etc.)
+				// Use the 2-parameter overload (path only) because these files already live in the
+				// plugin Content directory — specifying a source path would trigger "listed as a
+				// source and target file" since source == dest.
+				foreach (string FilePath in Directory.EnumerateFiles(HtmlSourceDir, "*", SearchOption.AllDirectories))
 				{
-					string FileName = Path.GetFileName(HtmlFile);
+					string RelativePath = FilePath.Substring(HtmlSourceDir.Length).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+					// Normalize to forward slashes for the destination path
+					RelativePath = RelativePath.Replace('\\', '/');
 					RuntimeDependencies.Add(
-						Path.Combine("$(PluginDir)", "Content", "html", FileName),
+						Path.Combine("$(PluginDir)", "Content", "html", RelativePath),
 						StagedFileType.NonUFS);
 				}
 			}
@@ -376,40 +399,6 @@ public class WebNativeBrowser : ModuleRules
 				}
 			}
 
-			// Stage the plugin-owned SlateFileDialogs resources for Linux packaged
-			// builds. The destination must match SlateFileDialogsStyle's fixed
-			// Engine/Content root; staging them under ProjectDir does not work.
-			// SlateFileDialogsStyle uses FPaths::EngineContentDir() as its content
-			// root. Stage these resources into the packaged Engine/Content tree so
-			// the style can resolve SlateFileDialogs/... at runtime. Do not stage
-			// them for the editor or for platforms that do not use this dialog.
-			bool bStageSlateFileDialogResources =
-				Target.Platform == UnrealTargetPlatform.Linux ||
-				Target.Platform == UnrealTargetPlatform.LinuxArm64;
-			string SlateFileDialogsSource = Path.Combine(PluginDirectory, "Content", "SlateFileDialogs");
-			if (bStageSlateFileDialogResources && Directory.Exists(SlateFileDialogsSource))
-			{
-				foreach (string ResourceFile in Directory.EnumerateFiles(SlateFileDialogsSource, "*", SearchOption.AllDirectories))
-				{
-					if (!File.Exists(ResourceFile)) continue;
-					string FileName = Path.GetFileName(ResourceFile);
-					// 保持子目录结构(Icons/、Common/、Common/Window/)
-					string RelativeSubdir = Path.GetDirectoryName(ResourceFile);
-					string Subdir = string.Empty;
-					if (!string.IsNullOrEmpty(RelativeSubdir))
-					{
-						int Idx = RelativeSubdir.IndexOf("SlateFileDialogs", System.StringComparison.OrdinalIgnoreCase);
-						if (Idx >= 0)
-						{
-							Subdir = RelativeSubdir.Substring(Idx + "SlateFileDialogs".Length).TrimStart('/', '\\');
-						}
-					}
-					string DestPath = string.IsNullOrEmpty(Subdir)
-						? Path.Combine("$(EngineDir)", "Content", "SlateFileDialogs", FileName)
-						: Path.Combine("$(EngineDir)", "Content", "SlateFileDialogs", Subdir, FileName);
-					RuntimeDependencies.Add(DestPath, ResourceFile, StagedFileType.NonUFS);
-				}
-			}
 		}
 	}
 }

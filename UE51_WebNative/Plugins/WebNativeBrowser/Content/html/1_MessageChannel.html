@@ -408,6 +408,16 @@ input,textarea{user-select:text;-webkit-user-select:text;}
   let recvExpected = 0;
   let recvActual = 0;
 
+  function parseMessageBody(body) {
+    if (typeof body !== 'string') return body;
+    if (body.length === 0) return '';
+    try {
+      return JSON.parse(body);
+    } catch (_) {
+      return body;
+    }
+  }
+
   // ========== 日志池（DOM 复用，避免频繁创建/销毁） ==========
   const MAX_LOG_ITEMS = 100;
   const logPool = [];
@@ -650,25 +660,25 @@ input,textarea{user-select:text;-webkit-user-select:text;}
         addUeLog('JsTestDone', body);
         return;
       }
-      totalReceived = (body && body.count) ? body.count : totalToSend;
+      const data = parseMessageBody(body);
+      totalReceived = (data && data.count) ? data.count : totalToSend;
       sendEndTime = performance.now();
       onSendComplete();
     });
 
-    // UE → JS: 不写日志，每 100 条更新一次统计
+    // UE → JS: 接收过程中只累计计数，结束时统一更新 DOM，
+    // 避免高吞吐测试被频繁的 textContent/className 更新干扰。
     window.WebNative.on('UeTestMsg', function(body) {
       if (recvRunning) {
         recvActual++;
-        if (recvActual % 100 === 0) {
-          updateRecvStats();
-        }
       }
     });
 
     // UE → JS: Receive test complete
     window.WebNative.on('UeTestDone', function(body) {
       if (recvRunning) {
-        if (body && body.count) recvActual = body.count;
+        const data = parseMessageBody(body);
+        if (data && data.count) recvActual = data.count;
         recvEndTime = performance.now();
         addUeLog('UeTestDone', body);
         onRecvComplete();

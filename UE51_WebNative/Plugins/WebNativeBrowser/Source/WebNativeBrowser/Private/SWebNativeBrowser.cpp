@@ -31,6 +31,7 @@
 #include "Rendering/DrawElements.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
+#include "Serialization/JsonWriter.h"
 #include "Styling/CoreStyle.h"
 #include "Slate/SlateTextures.h"
 #include "Widgets/Layout/SBox.h"
@@ -43,11 +44,12 @@
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SBorder.h"
-#if HAS_DESKTOP_PLATFORM
-#include "DesktopPlatformModule.h"
+#if PLATFORM_LINUX && WITH_WEBNATIVE_FILE_DIALOG
+#include "IWebNativeBrowserFileDialog.h"
 #endif
 #include "Framework/Application/SlateApplication.h"
 #include "Misc/MessageDialog.h"
+#include "Modules/ModuleManager.h"
 
 #if PLATFORM_LINUX
 #include <unistd.h>  // dup(), close()
@@ -129,6 +131,22 @@ constexpr uint32 WNSharedBatchVersion = 1;
 constexpr uint32 WNUEToJSBatchMagic = 0x4A534255; // UBJS
 constexpr uint32 WNUEToJSBatchVersion = 1;
 constexpr size_t WNUEToJSMaxBatchBytes = 64ull * 1024ull * 1024ull;
+
+static std::string WNBFStringToUtf8(const FString& Value)
+{
+	const FTCHARToUTF8 Converter(*Value, Value.Len());
+	return std::string(Converter.Get(), static_cast<size_t>(Converter.Length()));
+}
+
+static FString WNBSerializeJsonObject(const TSharedRef<FJsonObject>& Object)
+{
+	FString Json;
+	const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Json);
+	FJsonSerializer::Serialize(Object, Writer);
+	Writer->Close();
+	return Json;
+}
+
 constexpr int32 FAMaxPartialUploadRects = 64;
 constexpr double FAMaxPartialUploadAreaRatio = 0.65;
 constexpr double FADragDropMinSettleSeconds = 1.0 / 120.0;
@@ -184,6 +202,156 @@ static std::string WNBMakeDispatchScriptLocal(const std::string& FunctionName, c
 	Script += " }; if (window.WebNative && typeof window.WebNative.__receive === 'function') {";
 	Script += " window.WebNative.__receive(payload); return; } })();";
 	return Script;
+}
+
+constexpr size_t WNBLinuxUEToJSBatchChunkSize = 20000;
+constexpr size_t WNBLinuxMaxBatchScriptBytes = 16ull * 1024ull * 1024ull;
+
+static size_t WNBLinuxJsonQuoteSize(const std::string& Value)
+{
+	size_t Size = 2;
+	for (const unsigned char Character : Value)
+	{
+		switch (Character)
+		{
+		case '\\':
+		case '"':
+		case '\b':
+		case '\f':
+		case '\n':
+		case '\r':
+		case '\t':
+			Size += 2;
+			break;
+		default:
+			Size += Character < 0x20 ? 6 : 1;
+			break;
+		}
+	}
+	return Size;
+}
+
+static void WNBLinuxJsonQuoteAppend(std::string& Out, const std::string& Value)
+{
+	static constexpr char Hex[] = "0123456789abcdef";
+	Out.push_back('"');
+	for (const unsigned char Character : Value)
+	{
+		switch (Character)
+		{
+		case '\\': Out += "\\\\"; break;
+		case '"': Out += "\\\""; break;
+		case '\b': Out += "\\b"; break;
+		case '\f': Out += "\\f"; break;
+		case '\n': Out += "\\n"; break;
+		case '\r': Out += "\\r"; break;
+		case '\t': Out += "\\t"; break;
+		default:
+			if (Character < 0x20)
+			{
+				Out += "\\u00";
+				Out.push_back(Hex[(Character >> 4) & 0x0f]);
+				Out.push_back(Hex[Character & 0x0f]);
+			}
+			else
+			{
+				Out.push_back(static_cast<char>(Character));
+			}
+			break;
+		}
+	}
+	Out.push_back('"');
+}
+
+static bool WNBBuildLinuxBatchScriptChunks(
+	const TArray<TPair<FString, FString>>& Messages,
+	std::vector<std::string>& OutChunks)
+{
+	OutChunks.clear();
+	if (Messages.Num() == 0)
+	{
+		return true;
+	}
+
+	const size_t MessageCount = static_cast<size_t>(Messages.Num());
+	const size_t NumChunks =
+		(MessageCount + WNBLinuxUEToJSBatchChunkSize - 1) / WNBLinuxUEToJSBatchChunkSize;
+	OutChunks.reserve(NumChunks);
+
+	for (size_t ChunkIndex = 0; ChunkIndex < NumChunks; ++ChunkIndex)
+	{
+		const size_t Start = ChunkIndex * WNBLinuxUEToJSBatchChunkSize;
+		const size_t End = (std::min)(Start + WNBLinuxUEToJSBatchChunkSize, MessageCount);
+
+		std::vector<std::pair<std::string, std::string>> Utf8Messages;
+		Utf8Messages.reserve(End - Start);
+		size_t JsonEstimate = 2;
+
+		for (size_t Index = Start; Index < End; ++Index)
+		{
+			const TPair<FString, FString>& Message = Messages[static_cast<int32>(Index)];
+			std::string NameUtf8 = WNBFStringToUtf8(Message.Key);
+			std::string BodyUtf8 = WNBFStringToUtf8(Message.Value);
+
+			const size_t EntrySize =
+				WNBLinuxJsonQuoteSize(NameUtf8) + WNBLinuxJsonQuoteSize(BodyUtf8) + 3;
+			if (JsonEstimate > WNBLinuxMaxBatchScriptBytes
+				|| EntrySize > WNBLinuxMaxBatchScriptBytes - JsonEstimate)
+			{
+				OutChunks.clear();
+				return false;
+			}
+
+			JsonEstimate += EntrySize;
+			Utf8Messages.emplace_back(std::move(NameUtf8), std::move(BodyUtf8));
+		}
+
+		std::string Json;
+		Json.reserve(JsonEstimate);
+		Json.push_back('[');
+		for (size_t Index = 0; Index < Utf8Messages.size(); ++Index)
+		{
+			if (Index > 0)
+			{
+				Json.push_back(',');
+			}
+			Json.push_back('[');
+			WNBLinuxJsonQuoteAppend(Json, Utf8Messages[Index].first);
+			Json.push_back(',');
+			WNBLinuxJsonQuoteAppend(Json, Utf8Messages[Index].second);
+			Json.push_back(']');
+		}
+		Json.push_back(']');
+
+		std::string Script;
+		Script.reserve(Json.size() * 2 + 80);
+		Script += "window.WebNative&&window.WebNative.__receiveBatch(JSON.parse('";
+		for (const char Character : Json)
+		{
+			if (Character == '\\')
+			{
+				Script += "\\\\";
+			}
+			else if (Character == '\'')
+			{
+				Script += "\\'";
+			}
+			else
+			{
+				Script.push_back(Character);
+			}
+		}
+		Script += "'))";
+
+		if (Script.size() > WNBLinuxMaxBatchScriptBytes)
+		{
+			OutChunks.clear();
+			return false;
+		}
+		OutChunks.emplace_back(std::move(Script));
+	}
+
+	return true;
 }
 
 // WNBEnqueueMessagesBatchDirect is implemented after FImpl is defined.
@@ -1371,18 +1539,23 @@ void WriteUInt32ToBytes(uint8*& Cursor, uint32 Value)
 	Cursor += sizeof(uint32);
 }
 
-FString Utf8BytesToString(const uint8* Data, uint32 NumBytes)
+FString Utf8BytesToString(const uint8* Data, size_t NumBytes)
 {
 	if (!Data || NumBytes == 0)
 	{
 		return FString();
 	}
+	if (NumBytes > static_cast<size_t>(MAX_int32))
+	{
+		return FString();
+	}
 
 	// 直接从共享内存转换，避免先构造 std::string 再构造 FString 的双重拷贝
-	// 注意：不能用 UTF8_TO_TCHAR(c_str())，因为该宏内部用 strlen 计算长度，
-	// 如果 UTF8 数据中间包含 \0 字节会被截断导致乱码。
-	const FUTF8ToTCHAR Conv(reinterpret_cast<const ANSICHAR*>(Data), NumBytes);
-	return FString(Conv);
+	// data + size 和显式长度 FString 构造可保留中间的 U+0000。
+	const FUTF8ToTCHAR Conv(
+		reinterpret_cast<const ANSICHAR*>(Data),
+		static_cast<int32>(NumBytes));
+	return FString(Conv.Length(), Conv.Get());
 }
 
 int32 GetMouseModifiers(const FPointerEvent& MouseEvent)
@@ -2545,17 +2718,28 @@ struct SWebNativeBrowser::FImpl final
 			if (Browser && Browser->GetMainFrame())
 			{
 #if PLATFORM_LINUX
-				// Single-process: bypass SendProcessMessage (Mojo IPC broken).
-				// Directly execute the dispatch script on the frame.
-				const std::string NameUtf8(TCHAR_TO_UTF8(*Messages[0].Key));
-				const std::string BodyUtf8(TCHAR_TO_UTF8(*Messages[0].Value));
-				const std::string Script = WNBMakeDispatchScriptLocal(NameUtf8, BodyUtf8);
-				Browser->GetMainFrame()->ExecuteJavaScript(Script, Browser->GetMainFrame()->GetURL(), 0);
+				if (FWebNativeBrowserModule::Get().GetRuntimeOptions().bLinuxSingleProcess)
+				{
+					// 单进程：绕过 SendProcessMessage（Mojo IPC 不可用），直接执行 JS
+					const std::string NameUtf8 = WNBFStringToUtf8(Messages[0].Key);
+					const std::string BodyUtf8 = WNBFStringToUtf8(Messages[0].Value);
+					const std::string Script = WNBMakeDispatchScriptLocal(NameUtf8, BodyUtf8);
+					Browser->GetMainFrame()->ExecuteJavaScript(Script, Browser->GetMainFrame()->GetURL(), 0);
+				}
+				else
+				{
+					// 多进程：走 IPC 发送到 Helper 子进程
+					CefRefPtr<CefProcessMessage> Message = CefProcessMessage::Create(WNNativeMessageUEToJs);
+					CefRefPtr<CefListValue> Arguments = Message->GetArgumentList();
+					Arguments->SetString(0, WNBFStringToUtf8(Messages[0].Key));
+					Arguments->SetString(1, WNBFStringToUtf8(Messages[0].Value));
+					Browser->GetMainFrame()->SendProcessMessage(PID_RENDERER, Message);
+				}
 #else
 				CefRefPtr<CefProcessMessage> Message = CefProcessMessage::Create(WNNativeMessageUEToJs);
 				CefRefPtr<CefListValue> Arguments = Message->GetArgumentList();
-				Arguments->SetString(0, std::string(TCHAR_TO_UTF8(*Messages[0].Key)));
-				Arguments->SetString(1, std::string(TCHAR_TO_UTF8(*Messages[0].Value)));
+				Arguments->SetString(0, WNBFStringToUtf8(Messages[0].Key));
+				Arguments->SetString(1, WNBFStringToUtf8(Messages[0].Value));
 				Browser->GetMainFrame()->SendProcessMessage(PID_RENDERER, Message);
 #endif
 			}
@@ -2563,55 +2747,39 @@ struct SWebNativeBrowser::FImpl final
 		else
 		{
 #if PLATFORM_LINUX
-			// Single-process: pack all messages into one ExecuteJavaScript call.
-			// Avoids per-message V8 compile/context-switch overhead.
-			if (Browser && Browser->GetMainFrame())
+			if (FWebNativeBrowserModule::Get().GetRuntimeOptions().bLinuxSingleProcess)
 			{
-				auto JsonEscape = [](const std::string& S, std::string& Out)
+				// 单进程：直接在主帧上执行批量 JS 脚本
+				if (Browser && Browser->GetMainFrame())
 				{
-					Out += '"';
-					for (char c : S)
+					CefRefPtr<CefFrame> MainFrame = Browser->GetMainFrame();
+					const std::string FrameUrl = MainFrame->GetURL();
+					std::vector<std::string> BatchScripts;
+					if (WNBBuildLinuxBatchScriptChunks(Messages, BatchScripts))
 					{
-						switch (c)
+						for (const std::string& Script : BatchScripts)
 						{
-						case '"': Out += "\\\""; break;
-						case '\\': Out += "\\\\"; break;
-						case '\n': Out += "\\n"; break;
-						case '\r': Out += "\\r"; break;
-						case '\t': Out += "\\t"; break;
-						default:
-							if (static_cast<unsigned char>(c) < 0x20)
-							{
-								char Buf[8];
-								snprintf(Buf, sizeof(Buf), "\\u%04x", c);
-								Out += Buf;
-							}
-							else { Out += c; }
-							break;
+							MainFrame->ExecuteJavaScript(Script, FrameUrl, 0);
 						}
 					}
-					Out += '"';
-				};
-
-				std::string BatchScript;
-				BatchScript.reserve(Messages.Num() * 512);
-				BatchScript +=
-					"(function(){"
-					"const r=window.WebNative&&window.WebNative.__receive;"
-					"if(typeof r!=='function')return;";
-				const std::string FrameUrl = Browser->GetMainFrame()->GetURL();
-				for (const TPair<FString, FString>& Msg : Messages)
-				{
-					const std::string NameUtf8(TCHAR_TO_UTF8(*Msg.Key));
-					const std::string BodyUtf8(TCHAR_TO_UTF8(*Msg.Value));
-					BatchScript += "r({functionName:";
-					JsonEscape(NameUtf8, BatchScript);
-					BatchScript += ",messageBody:";
-					JsonEscape(BodyUtf8, BatchScript);
-					BatchScript += "});";
+					else
+					{
+						// Oversized payload fallback: preserve every message and its
+						// ordering rather than dropping the batch.
+						for (const TPair<FString, FString>& Message : Messages)
+						{
+							const std::string NameUtf8 = WNBFStringToUtf8(Message.Key);
+							const std::string BodyUtf8 = WNBFStringToUtf8(Message.Value);
+							const std::string Script = WNBMakeDispatchScriptLocal(NameUtf8, BodyUtf8);
+							MainFrame->ExecuteJavaScript(Script, FrameUrl, 0);
+						}
+					}
 				}
-				BatchScript += "})();";
-				Browser->GetMainFrame()->ExecuteJavaScript(BatchScript, FrameUrl, 0);
+			}
+			else
+			{
+				// 多进程：走共享内存批量路径
+				SendMessageToJavaScriptBatch(Messages);
 			}
 #else
 			// 多条消息走共享内存批量路径
@@ -2642,8 +2810,8 @@ struct SWebNativeBrowser::FImpl final
 
 		for (int32 i = 0; i < Count; ++i)
 		{
-			std::string NameUtf8(TCHAR_TO_UTF8(*Messages[i].Key));
-			std::string BodyUtf8(TCHAR_TO_UTF8(*Messages[i].Value));
+			std::string NameUtf8 = WNBFStringToUtf8(Messages[i].Key);
+			std::string BodyUtf8 = WNBFStringToUtf8(Messages[i].Value);
 			TotalBytes += sizeof(uint32) * 2 + NameUtf8.size() + BodyUtf8.size();
 			if (TotalBytes > WNUEToJSMaxBatchBytes)
 			{
@@ -2849,6 +3017,18 @@ struct SWebNativeBrowser::FImpl final
 			return true;
 		}
 
+		// Decode the complete batch before taking MessageQueueLock. The shared
+		// memory format needs at least two uint32 lengths per message, so reject
+		// impossible counts before reserving from untrusted input.
+		const size_t RemainingBytes = static_cast<size_t>(End - ReadPtr);
+		if (Count > static_cast<uint32>(MAX_int32)
+			|| static_cast<size_t>(Count) > RemainingBytes / (sizeof(uint32) * 2))
+		{
+			return true;
+		}
+
+		TArray<FQueuedMessage> DecodedMessages;
+		DecodedMessages.Reserve(static_cast<int32>(Count));
 		for (uint32 Index = 0; Index < Count; ++Index)
 		{
 			uint32 NameLength = 0;
@@ -2873,7 +3053,22 @@ struct SWebNativeBrowser::FImpl final
 			FString FunctionName = Utf8BytesToString(NameData, NameLength);
 			FString MessageBody = Utf8BytesToString(BodyData, BodyLength);
 
-			EnqueueMessage(MoveTemp(FunctionName), MoveTemp(MessageBody));
+			DecodedMessages.Emplace(MoveTemp(FunctionName), MoveTemp(MessageBody));
+		}
+
+		if (DecodedMessages.Num() > 0)
+		{
+			// Normal Windows JS→UE batches now acquire the queue lock once.
+			// Appending in decoded order preserves the exact JavaScript send
+			// order, while game-thread dispatch remains unchanged.
+			FScopeLock Lock(&MessageQueueLock);
+			PendingMessages.Reserve(PendingMessages.Num() + DecodedMessages.Num());
+			for (FQueuedMessage& DecodedMessage : DecodedMessages)
+			{
+				PendingMessages.Emplace(
+					MoveTemp(DecodedMessage.FunctionName),
+					MoveTemp(DecodedMessage.MessageBody));
+			}
 		}
 
 		return true;
@@ -2898,8 +3093,12 @@ struct SWebNativeBrowser::FImpl final
 		Bodies.Reserve(static_cast<int32>(Messages.size()));
 		for (const auto& Pair : Messages)
 		{
-			Names.Emplace(UTF8_TO_TCHAR(Pair.first.c_str()));
-			Bodies.Emplace(UTF8_TO_TCHAR(Pair.second.c_str()));
+			Names.Emplace(Utf8BytesToString(
+				reinterpret_cast<const uint8*>(Pair.first.data()),
+				Pair.first.size()));
+			Bodies.Emplace(Utf8BytesToString(
+				reinterpret_cast<const uint8*>(Pair.second.data()),
+				Pair.second.size()));
 		}
 		FScopeLock Lock(&P->MessageQueueLock);
 		for (int32 i = 0; i < Names.Num(); ++i)
@@ -3767,7 +3966,7 @@ struct SWebNativeBrowser::FImpl final
 		const std::vector<CefString>& AcceptDescriptions,
 		CefRefPtr<CefFileDialogCallback> Callback) override
 	{
-#if PLATFORM_LINUX && HAS_DESKTOP_PLATFORM
+#if PLATFORM_LINUX && WITH_WEBNATIVE_FILE_DIALOG
 		// Linux: 异步弹对话框(CEF 的 GTK 对话框在 multi_threaded_message_loop 下不可用)。
 		// 不要从 GameThread 直接调用 Continue/Cancel：CEF 138 会在内部以裸指针
 		// 跨线程投递，callback 可能在任务执行前被释放。完成结果必须由持有
@@ -3777,62 +3976,105 @@ struct SWebNativeBrowser::FImpl final
 		// AsyncTask 可能在 FlushRenderingCommands 内部的 TaskGraph 泵中执行,
 		// 此时 GTK 模态对话框泵事件 → Slate 渲染 → 再次 FlushRenderingCommands → 递归警告。
 		// FTSTicker 只在 FEngineLoop::Tick() 正常帧循环中触发,不会嵌套。
-		std::vector<CefString> Filters = AcceptFilters;
-		const FString DefaultFilename =
-			FPaths::GetCleanFilename(UTF8_TO_TCHAR(DefaultFilePath.ToString().c_str()));
-
-		// 捕获 Callback (ref-counted, 可跨线程持有) 和 Mode/Filters.
-		FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda(
-			[Mode, Filters, Callback, DefaultFilename](float DeltaTime) -> bool
+		TArray<FString> AllowedExtensions;
+		for (size_t Index = 0; Index < AcceptExtensions.size(); ++Index)
 		{
-			TArray<FString> OutFiles;
-			FString DefaultPath = FPaths::ProjectDir();
-			FString DefaultFile = DefaultFilename;
-			FString FilterStr;
-
-			for (size_t i = 0; i < Filters.size(); i++)
+			FString Expanded = UTF8_TO_TCHAR(AcceptExtensions[Index].ToString().c_str());
+			TArray<FString> Parts;
+			Expanded.ParseIntoArray(Parts, TEXT(";"), true);
+			for (FString Extension : Parts)
 			{
-				FString Filter = UTF8_TO_TCHAR(Filters[i].ToString().c_str());
-				if (!FilterStr.IsEmpty()) FilterStr += TEXT("|");
-				FilterStr += Filter;
-			}
-			if (FilterStr.IsEmpty()) FilterStr = TEXT("All Files|*.*");
-
-			// 获取 UE 主窗口句柄作为文件对话框父窗口,避免对话框被 UE 窗口遮挡
-			void* ParentWindowHandle = nullptr;
-			if (FSlateApplication::IsInitialized())
-			{
-				TSharedPtr<SWindow> ActiveWindow = FSlateApplication::Get().GetActiveTopLevelWindow();
-				if (ActiveWindow.IsValid() && ActiveWindow->GetNativeWindow().IsValid())
+				Extension.TrimStartAndEndInline();
+				Extension.RemoveFromStart(TEXT("*."));
+				Extension.RemoveFromStart(TEXT("."));
+				if (!Extension.IsEmpty() && Extension != TEXT("*"))
 				{
-					ParentWindowHandle = ActiveWindow->GetNativeWindow()->GetOSWindowHandle();
+					AllowedExtensions.AddUnique(Extension.ToLower());
 				}
 			}
+		}
+		// CEF may not provide MIME expansion for a literal extension filter.
+		for (size_t Index = 0; Index < AcceptFilters.size(); ++Index)
+		{
+			FString Filter = UTF8_TO_TCHAR(AcceptFilters[Index].ToString().c_str());
+			Filter.TrimStartAndEndInline();
+			if (Filter.StartsWith(TEXT(".")))
+			{
+				Filter.RemoveFromStart(TEXT("."));
+				AllowedExtensions.AddUnique(Filter.ToLower());
+			}
+		}
 
-			bool bSuccess = false;
+		const FString DialogTitle = UTF8_TO_TCHAR(Title.ToString().c_str());
+		const FString DefaultPathString = UTF8_TO_TCHAR(DefaultFilePath.ToString().c_str());
+		const bool bDefaultIsDirectory =
+			IFileManager::Get().DirectoryExists(*DefaultPathString);
+		const FString DefaultFilename = bDefaultIsDirectory
+			? FString()
+			: FPaths::GetCleanFilename(DefaultPathString);
+		FString DefaultDirectory = bDefaultIsDirectory
+			? DefaultPathString
+			: FPaths::GetPath(DefaultPathString);
+		if (DefaultDirectory.IsEmpty())
+		{
+			DefaultDirectory = FPaths::ProjectDir();
+		}
+
+		// 捕获 Callback (ref-counted, 可跨线程持有) 和纯 UE 请求数据。
+		FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda(
+			[Mode, Callback, DialogTitle, DefaultDirectory, DefaultFilename,
+			 AllowedExtensions](float DeltaTime) -> bool
+		{
+			if (!FSlateApplication::IsInitialized())
+			{
+				UE_LOG(LogWebNative, Warning, TEXT("File dialog canceled: Slate is not initialized."));
+				CefPostTask(TID_UI, new FWebNativeFileDialogCompletionTask(
+					Callback, {}, false));
+				return false;
+			}
+
+			IWebNativeBrowserFileDialogModule* FileDialogs =
+				FModuleManager::LoadModulePtr<IWebNativeBrowserFileDialogModule>(
+					TEXT("WebNativeBrowserFileDialog"));
+			if (!FileDialogs)
+			{
+				UE_LOG(LogWebNative, Error,
+					TEXT("File dialog canceled: WebNativeBrowserFileDialog module is unavailable."));
+				CefPostTask(TID_UI, new FWebNativeFileDialogCompletionTask(
+					Callback, {}, false));
+				return false;
+			}
+
+			FWebNativeFileDialogRequest Request;
+			Request.Title = DialogTitle;
+			Request.DefaultPath = DefaultDirectory;
+			Request.DefaultFile = DefaultFilename;
+			Request.AllowedExtensions = AllowedExtensions;
+
 			switch (Mode)
 			{
 			case FILE_DIALOG_OPEN:
+				Request.Mode = EWebNativeFileDialogMode::OpenFile;
+				break;
 			case FILE_DIALOG_OPEN_MULTIPLE:
-				bSuccess = FDesktopPlatformModule::Get()->OpenFileDialog(
-					ParentWindowHandle,
-					TEXT("Open File"), DefaultPath, DefaultFile, FilterStr, 0, OutFiles);
+				Request.Mode = EWebNativeFileDialogMode::OpenMultiple;
 				break;
 			case FILE_DIALOG_SAVE:
-				bSuccess = FDesktopPlatformModule::Get()->SaveFileDialog(
-					ParentWindowHandle,
-					TEXT("Save File"), DefaultPath, DefaultFile, FilterStr, 0, OutFiles);
+				Request.Mode = EWebNativeFileDialogMode::SaveFile;
 				break;
 			case FILE_DIALOG_OPEN_FOLDER:
-				{
-					FString OutFolder;
-					bSuccess = FDesktopPlatformModule::Get()->OpenDirectoryDialog(
-						ParentWindowHandle,
-						TEXT("Select Folder"), DefaultPath, OutFolder);
-					if (bSuccess) OutFiles.Add(OutFolder);
-				}
+				Request.Mode = EWebNativeFileDialogMode::OpenDirectory;
 				break;
+			default:
+				UE_LOG(LogWebNative, Warning, TEXT("File dialog canceled: unsupported mode %d."),
+					static_cast<int32>(Mode));
+				CefPostTask(TID_UI, new FWebNativeFileDialogCompletionTask(
+					Callback, {}, false));
+				return false;
 			}
+
+			TArray<FString> OutFiles;
+			const bool bSuccess = FileDialogs->ShowDialog(Request, OutFiles);
 
 			// 由强引用任务在 CEF UI 线程调用 callback，走 Chromium 官方授权路径。
 			if (bSuccess && OutFiles.Num() > 0)
@@ -3841,12 +4083,10 @@ struct SWebNativeBrowser::FImpl final
 				Files.reserve(OutFiles.Num());
 				for (const FString& File : OutFiles)
 				{
-					// FDesktopPlatform's Linux Slate dialog may return a path relative
-					// to its current directory. Chromium's GrantReadFile only grants
-					// canonical absolute paths, so forwarding a relative path leaves the
-					// renderer unprivileged and triggers the PageState security check.
+					// Chromium's GrantReadFile only grants canonical absolute paths.
 					FString AbsoluteFile = FPaths::ConvertRelativePathToFull(File);
 					FPaths::NormalizeFilename(AbsoluteFile);
+					FPaths::CollapseRelativeDirectories(AbsoluteFile);
 					Files.push_back(CefString(*AbsoluteFile));
 				}
 				UE_LOG(LogWebNative, Log, TEXT("File dialog: selected %d file(s)"), Files.size());
@@ -3946,96 +4186,6 @@ struct SWebNativeBrowser::FImpl final
 		return true;
 	}
 
-	// 显示保存对话框（Windows 用 Win32 API，Linux 用 FDesktopPlatformModule）
-	static FString ShowNativeSaveDialog(const FString& DefaultFilename)
-	{
-		const FString DefaultDir = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
-		IFileManager::Get().MakeDirectory(*DefaultDir, true);
-
-#if PLATFORM_WINDOWS
-		#ifdef _WIN32
-		#include <commdlg.h>
-		#endif
-
-		wchar_t FilePath[MAX_PATH] = { 0 };
-		// 必须用反斜杠，GetSaveFileNameW 不接受正斜杠
-		FString NormalizedDir = DefaultDir;
-		NormalizedDir.ReplaceInline(TEXT("/"), TEXT("\\"));
-		wcscpy_s(FilePath, MAX_PATH, *NormalizedDir);
-		if (!DefaultFilename.IsEmpty())
-		{
-			int32 DirLen = wcslen(FilePath);
-			if (DirLen > 0 && FilePath[DirLen - 1] != L'\\')
-			{
-				wcscat_s(FilePath, MAX_PATH, L"\\");
-			}
-			wcscat_s(FilePath, MAX_PATH, *DefaultFilename);
-		}
-
-		OPENFILENAMEW Ofn = { 0 };
-		Ofn.lStructSize = sizeof(OPENFILENAMEW);
-		Ofn.hwndOwner = nullptr;
-		Ofn.lpstrFile = FilePath;
-		Ofn.nMaxFile = MAX_PATH;
-		Ofn.lpstrFilter = L"All Files\0*.*\0";
-		Ofn.nFilterIndex = 1;
-		Ofn.lpstrTitle = L"Save Download";
-		Ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-
-		if (GetSaveFileNameW(&Ofn))
-		{
-			FString Result(FilePath);
-			Result.ReplaceInline(TEXT("/"), TEXT("\\"));
-			return Result;
-		}
-		return FString();
-#elif PLATFORM_LINUX && HAS_DESKTOP_PLATFORM
-		// Linux：用 FDesktopPlatformModule::SaveFileDialog（Slate 文件对话框）
-		// 必须在 GameThread 调用，但 OnBeforeDownload 在 CEF UI 线程
-		// 用同步事件阻塞 CEF UI 线程，等 GameThread 弹框完成
-		// 这样保证下载不会因异步延迟而中断（与 Windows GetSaveFileNameW 同样的同步语义）
-		FString OutPath;
-		FEvent* SyncEvent = FPlatformProcess::GetSynchEventFromPool(true);
-
-		AsyncTask(ENamedThreads::GameThread, [DefaultDir, DefaultFilename, &OutPath, SyncEvent]()
-		{
-			TArray<FString> OutFiles;
-			void* ParentWindowHandle = nullptr;
-			TSharedPtr<SWindow> ActiveWindow = FSlateApplication::Get().GetActiveTopLevelWindow();
-			if (ActiveWindow.IsValid() && ActiveWindow->GetNativeWindow().IsValid())
-			{
-				ParentWindowHandle = ActiveWindow->GetNativeWindow()->GetOSWindowHandle();
-			}
-
-			bool bSuccess = FDesktopPlatformModule::Get()->SaveFileDialog(
-				ParentWindowHandle,
-				TEXT("Save Download"),
-				DefaultDir,
-				DefaultFilename,
-				TEXT("All Files|*.*"),
-				0,
-				OutFiles);
-
-			if (bSuccess && OutFiles.Num() > 0)
-			{
-				OutPath = OutFiles[0];
-			}
-
-			SyncEvent->Trigger();
-		});
-
-		// 等待 GameThread 完成（最多等 5 分钟，避免永久卡死）
-		SyncEvent->Wait(300000);
-		FPlatformProcess::ReturnSynchEventToPool(SyncEvent);
-
-		return OutPath;
-#else
-		// 其他平台：固定路径
-		FString Result = DefaultDir / DefaultFilename;
-		return Result;
-#endif
-	}
-
 	virtual void OnDownloadUpdated(CefRefPtr<CefBrowser> InBrowser, CefRefPtr<CefDownloadItem> DownloadItem,
 		CefRefPtr<CefDownloadItemCallback> Callback) override
 	{
@@ -4059,32 +4209,43 @@ struct SWebNativeBrowser::FImpl final
 		if (bComplete || bCanceled || bInterrupted)
 		{
 			DownloadIdsBeforeDownloadHandled.Remove(DownloadId);
+			DownloadLastPercentMap.Remove(DownloadId);
 		}
 
-		// 注入 JS：WebNative 事件始终广播；UI toast 仅在 bShowDownloadNotification=true 时显示
+		// 下载事件统一进入线程安全的 UE->JS 有序队列。使用保留前缀避免
+		// 与客户业务函数名冲突；内置 UI 仅在 bShowDownloadNotification=true 时显示。
 		if (bComplete)
 		{
 			UE_LOG(LogWebNative, Log, TEXT("Download complete: %s"), *FullPath);
 			const FString SafePath = FullPath.Replace(TEXT("\\"), TEXT("/"));
-			const FString EventJS = FString::Printf(
-				TEXT("if(window.WebNative&&window.WebNative.emit){window.WebNative.emit('downloadComplete',JSON.stringify({filename:'%s',path:'%s',size:%lld}));}"),
-				*Filename, *SafePath, Received);
-			ExecuteJavaScript(EventJS);
+			const TSharedRef<FJsonObject> Event = MakeShared<FJsonObject>();
+			Event->SetStringField(TEXT("filename"), Filename);
+			Event->SetStringField(TEXT("path"), SafePath);
+			Event->SetNumberField(TEXT("size"), static_cast<double>(Received));
+			const FString EventBody = WNBSerializeJsonObject(Event);
+			SendMessageToJavaScript(TEXT("webNativeDownloadComplete"), EventBody);
 			if (bShowDownloadNotification)
 			{
 				const FString ToastJS = FString::Printf(TEXT(R"JS(
-(function(){
+(function(d){
 var bar=document.getElementById('wn-dl-bar');
 if(bar&&bar.parentNode)bar.parentNode.removeChild(bar);
 var t=document.createElement('div');
 t.style.cssText='position:fixed;bottom:40px;left:50%%;transform:translateX(-50%%);min-width:260px;background:#ffffff;border:1px solid #e0e0e0;border-radius:8px;padding:12px 16px;color:#202124;font-size:13px;z-index:99999;box-shadow:0 2px 10px rgba(0,0,0,0.12);transition:opacity 0.3s;';
-t.innerHTML='<div style="font-weight:600;color:#1e8e3e;margin-bottom:4px;">Download Complete</div><div style="color:#5f6368;word-break:break-all;">%s</div>';
+var title=document.createElement('div');
+title.style.cssText='font-weight:600;color:#1e8e3e;margin-bottom:4px;';
+title.textContent='Download Complete';
+var detail=document.createElement('div');
+detail.style.cssText='color:#5f6368;word-break:break-all;';
+detail.textContent=d.filename||'';
+t.appendChild(title);
+t.appendChild(detail);
 document.body.appendChild(t);
 setTimeout(function(){t.style.opacity='0';},3000);
 setTimeout(function(){if(t.parentNode)t.parentNode.removeChild(t);},3500);
-})();
+})(%s);
 )JS"),
-					*Filename);
+					*EventBody);
 				ExecuteJavaScript(ToastJS);
 			}
 		}
@@ -4093,26 +4254,36 @@ setTimeout(function(){if(t.parentNode)t.parentNode.removeChild(t);},3500);
 			const int32 InterruptReason = static_cast<int32>(DownloadItem->GetInterruptReason());
 			UE_LOG(LogWebNative, Warning, TEXT("Download failed: %s (canceled=%d interrupted=%d reason=%d)"),
 				*FullPath, bCanceled ? 1 : 0, bInterrupted ? 1 : 0, InterruptReason);
-			const FString EventJS = FString::Printf(
-				TEXT("if(window.WebNative&&window.WebNative.emit){window.WebNative.emit('downloadFailed',JSON.stringify({filename:'%s',reason:%d,canceled:%s,interrupted:%s}));}"),
-				*Filename, InterruptReason, bCanceled ? TEXT("true") : TEXT("false"), bInterrupted ? TEXT("true") : TEXT("false"));
-			ExecuteJavaScript(EventJS);
+			const TSharedRef<FJsonObject> Event = MakeShared<FJsonObject>();
+			Event->SetStringField(TEXT("filename"), Filename);
+			Event->SetNumberField(TEXT("reason"), InterruptReason);
+			Event->SetBoolField(TEXT("canceled"), bCanceled);
+			Event->SetBoolField(TEXT("interrupted"), bInterrupted);
+			const FString EventBody = WNBSerializeJsonObject(Event);
+			SendMessageToJavaScript(TEXT("webNativeDownloadFailed"), EventBody);
 			// 无论是否显示内置 UI，都要移除进度条（避免卡住）
 			const FString ClearBarJS = TEXT("(function(){var bar=document.getElementById('wn-dl-bar');if(bar&&bar.parentNode)bar.parentNode.removeChild(bar);})();");
 			ExecuteJavaScript(ClearBarJS);
 			if (bShowDownloadNotification)
 			{
 				const FString ToastJS = FString::Printf(TEXT(R"JS(
-(function(){
+(function(d){
 var t=document.createElement('div');
 t.style.cssText='position:fixed;bottom:40px;left:50%%;transform:translateX(-50%%);min-width:260px;background:#ffffff;border:1px solid #e0e0e0;border-radius:8px;padding:12px 16px;color:#202124;font-size:13px;z-index:99999;box-shadow:0 2px 10px rgba(0,0,0,0.12);transition:opacity 0.3s;';
-t.innerHTML='<div style="font-weight:600;color:#d93025;margin-bottom:4px;">Download Failed</div><div style="color:#5f6368;word-break:break-all;">%s</div>';
+var title=document.createElement('div');
+title.style.cssText='font-weight:600;color:#d93025;margin-bottom:4px;';
+title.textContent=d.canceled?'Download Canceled':'Download Failed';
+var detail=document.createElement('div');
+detail.style.cssText='color:#5f6368;word-break:break-all;';
+detail.textContent=d.filename||'';
+t.appendChild(title);
+t.appendChild(detail);
 document.body.appendChild(t);
 setTimeout(function(){t.style.opacity='0';},3000);
 setTimeout(function(){if(t.parentNode)t.parentNode.removeChild(t);},3500);
-})();
+})(%s);
 )JS"),
-					*Filename);
+					*EventBody);
 				ExecuteJavaScript(ToastJS);
 			}
 		}
@@ -4140,41 +4311,54 @@ setTimeout(function(){if(t.parentNode)t.parentNode.removeChild(t);},3500);
 			}
 
 			// 节流：仅在每个整数百分点变化时注入 JS（避免日志爆炸）
-			static TMap<uint32, int32> LastPercentMap;
-			const int32* LastPercent = LastPercentMap.Find(DownloadId);
+			const int32* LastPercent = DownloadLastPercentMap.Find(DownloadId);
 			if (!LastPercent || *LastPercent != Percent)
 			{
-				LastPercentMap.Add(DownloadId, Percent);
+				DownloadLastPercentMap.Add(DownloadId, Percent);
 				UE_LOG(LogWebNative, Log, TEXT("Download progress: %s %d%% (%lld/%lld)"), *Filename, Percent, Received, Total);
-				const FString EventJS = FString::Printf(
-					TEXT("if(window.WebNative&&window.WebNative.emit){window.WebNative.emit('downloadProgress',JSON.stringify({filename:'%s',received:%lld,total:%lld,percent:%d}));}"),
-					*Filename, Received, Total, Percent);
-				ExecuteJavaScript(EventJS);
+				const TSharedRef<FJsonObject> Event = MakeShared<FJsonObject>();
+				Event->SetStringField(TEXT("filename"), Filename);
+				Event->SetNumberField(TEXT("received"), static_cast<double>(Received));
+				Event->SetNumberField(TEXT("total"), static_cast<double>(Total));
+				Event->SetNumberField(TEXT("percent"), Percent);
+				const FString EventBody = WNBSerializeJsonObject(Event);
+				SendMessageToJavaScript(TEXT("webNativeDownloadProgress"), EventBody);
 				if (bShowDownloadNotification)
 				{
 					const FString BarJS = FString::Printf(TEXT(R"JS(
-(function(){
+(function(d){
 var b=document.getElementById('wn-dl-bar');
 if(!b){
 b=document.createElement('div');
 b.id='wn-dl-bar';
 b.style.cssText='position:fixed;bottom:40px;left:50%%;transform:translateX(-50%%);min-width:260px;background:#ffffff;border:1px solid #e0e0e0;border-radius:8px;padding:12px 16px;color:#202124;font-size:13px;z-index:99999;box-shadow:0 2px 10px rgba(0,0,0,0.12);';
-b.innerHTML='<div style="margin-bottom:6px;color:#202124;">Downloading %s</div><div style="width:100%%;height:6px;background:#f1f3f4;border-radius:3px;overflow:hidden;"><div id="wn-dl-fill" style="height:100%%;background:linear-gradient(90deg,#1a73e8,#4285f4);border-radius:3px;transition:width 0.3s;width:%d%%;"></div></div>';
+var label=document.createElement('div');
+label.style.cssText='margin-bottom:6px;color:#202124;';
+label.textContent='Downloading '+(d.filename||'');
+var track=document.createElement('div');
+track.style.cssText='width:100%%;height:6px;background:#f1f3f4;border-radius:3px;overflow:hidden;';
+var fill=document.createElement('div');
+fill.id='wn-dl-fill';
+fill.style.cssText='height:100%%;background:linear-gradient(90deg,#1a73e8,#4285f4);border-radius:3px;transition:width 0.3s;';
+fill.style.width=d.percent+'%%';
+track.appendChild(fill);
+b.appendChild(label);
+b.appendChild(track);
 document.body.appendChild(b);
 }else{
 var f=document.getElementById('wn-dl-fill');
-if(f)f.style.width='%d%%';
+if(f)f.style.width=d.percent+'%%';
 }
-})();
+})(%s);
 )JS"),
-						*Filename, Percent, Percent);
+						*EventBody);
 					ExecuteJavaScript(BarJS);
 				}
 			}
 			// 下载完成或失败后清理映射
 			if (Percent >= 100)
 			{
-				LastPercentMap.Remove(DownloadId);
+				DownloadLastPercentMap.Remove(DownloadId);
 			}
 		}
 	}
@@ -4476,8 +4660,12 @@ if(f)f.style.width='%d%%';
 			? Arguments->GetString(1).ToString()
 			: std::string();
 
-		FString FunctionName(UTF8_TO_TCHAR(FunctionNameUtf8.c_str()));
-		FString MessageBody(UTF8_TO_TCHAR(MessageBodyUtf8.c_str()));
+		FString FunctionName = Utf8BytesToString(
+			reinterpret_cast<const uint8*>(FunctionNameUtf8.data()),
+			FunctionNameUtf8.size());
+		FString MessageBody = Utf8BytesToString(
+			reinterpret_cast<const uint8*>(MessageBodyUtf8.data()),
+			MessageBodyUtf8.size());
 
 		EnqueueMessage(MoveTemp(FunctionName), MoveTemp(MessageBody));
 		return true;
@@ -5072,7 +5260,7 @@ if(f)f.style.width='%d%%';
 	bool bWantsAcceleratedPaint = true;
 	bool bAllowCpuRenderFallback = true;
 	bool bTransparentBackground = true;
-	int32 MessageDispatchBudgetPerFrame = 3000;
+	int32 MessageDispatchBudgetPerFrame = 5000;
 	bool bAcceleratedPaintEnabled = false;
 #if PLATFORM_WINDOWS
 	HANDLE GpuSharedTextureMutex = NULL;
@@ -5089,6 +5277,9 @@ if(f)f.style.width='%d%%';
 	// 如果不区分, 会在用户还没选保存路径时就显示进度条(给用户"已经开始下载"的假象)。
 	// 只有 OnBeforeDownload 被调用且用户选了路径后, 才应该显示进度条。
 	TSet<int32> DownloadIdsBeforeDownloadHandled;
+	// 每个下载只在整数百分比变化时通知；所有终态都会清理，避免取消/
+	// 中断下载留下永久记录。CEF 下载回调均在 browser UI 线程访问。
+	TMap<uint32, int32> DownloadLastPercentMap;
 	// CEF performance monitor FPS tracking, written by CEF callbacks and read
 	// by the game thread overlay/logging.
 	double PerfMonitorLastLogTime = 0.0;

@@ -46,7 +46,7 @@ public:
 		, _KeyboardF5(true)
 		, _CtrlScale(false)
 		, _TransparentBackground(true)
-		, _MessageDispatchBudgetPerFrame(3000)
+		, _MessageDispatchBudgetPerFrame(5000)
 	{
 	}
 		SLATE_ARGUMENT(FString, InitialURL)
@@ -223,7 +223,7 @@ private:
 	bool bForwardUEKeyEvents = false;
 	bool bHasFirstFrame = false;
 	bool bTransparentBackground = true;
-	int32 MessageDispatchBudgetPerFrame = 3000;
+	int32 MessageDispatchBudgetPerFrame = 5000;
 	int32 MouseTransparencyAlphaThreshold = 0;
 	uint8 CapturedMouseButtonMask = 0;
 	mutable FCriticalSection HitTestAlphaLock;

@@ -45,6 +45,7 @@ constexpr char WNNativeBridgeScript[] = R"JS(
   }
 
   const listeners = Object.create(null);
+  let listenerVersion = 0;
   const pendingNames = [];
   const pendingBodies = [];
   let pendingChars = 0;
@@ -79,20 +80,10 @@ constexpr char WNNativeBridgeScript[] = R"JS(
   const emit = (functionName, messageBody) => {
     const name = String(functionName || '');
     const raw = messageBody == null ? '' : String(messageBody);
-    let body = raw;
-    if (raw.length === 0) {
-      body = {};
-    } else {
-      try {
-        body = JSON.parse(raw);
-      } catch (_) {
-        // Not valid JSON, keep original string.
-      }
-    }
     const callbacks = listeners[name] ? listeners[name].slice() : [];
     for (const callback of callbacks) {
       try {
-        callback(body);
+        callback(raw);
       } catch (error) {
         console.error(error);
       }
@@ -112,13 +103,18 @@ constexpr char WNNativeBridgeScript[] = R"JS(
       }
       listeners[name] = listeners[name] || [];
       listeners[name].push(callback);
+      listenerVersion++;
     },
     off(functionName, callback) {
       const name = String(functionName || '');
       if (!listeners[name]) {
         return;
       }
-      listeners[name] = listeners[name].filter((entry) => entry !== callback);
+      const updated = listeners[name].filter((entry) => entry !== callback);
+      if (updated.length !== listeners[name].length) {
+        listeners[name] = updated;
+        listenerVersion++;
+      }
     },
     send(functionName, messageBody) {
       const name = String(functionName || '');
@@ -127,10 +123,15 @@ constexpr char WNNativeBridgeScript[] = R"JS(
         body = '';
       } else if (typeof messageBody === 'object') {
         try {
-          body = JSON.stringify(messageBody);
+          const serialized = JSON.stringify(messageBody);
+          if (serialized === undefined) {
+            console.error('[WebNative] send: JSON.stringify returned undefined for', functionName);
+            return false;
+          }
+          body = serialized;
         } catch (error) {
           console.error('[WebNative] send: JSON.stringify failed for', functionName, error);
-          body = '';
+          return false;
         }
       } else {
         body = String(messageBody);
@@ -155,29 +156,32 @@ constexpr char WNNativeBridgeScript[] = R"JS(
     },
     __receiveBatch(messages) {
       if (!Array.isArray(messages)) return;
-      // Cache last listener lookup: test scenarios send 100K same-name messages,
-      // avoiding 5000 hash-table lookups per chunk → 1.
-      let lastName = '', lastCbs = null;
+      let lastName = '';
+      let lastCallbacks = null;
+      let lastListenerVersion = -1;
+
       for (let i = 0; i < messages.length; i++) {
         const pair = messages[i];
-        if (!pair || !pair[0]) continue;
-        const name = pair[0];
-        const raw = pair[1] == null ? '' : pair[1];
+        if (!pair) continue;
+        const name = String(pair[0] || '');
+        const raw = pair[1] == null ? '' : String(pair[1]);
         let cbs;
-        if (name === lastName) {
-          cbs = lastCbs;
+        if (name === lastName && listenerVersion === lastListenerVersion) {
+          cbs = lastCallbacks;
         } else {
           cbs = listeners[name];
           lastName = name;
-          lastCbs = cbs || null;
+          lastCallbacks = cbs || null;
+          lastListenerVersion = listenerVersion;
         }
-        if (!cbs) continue;
-        // Fast path: single-callback (common case) skips inner loop overhead
+        if (!cbs || cbs.length === 0) continue;
+
         if (cbs.length === 1) {
-          try { cbs[0](raw); } catch (_) {}
+          try { cbs[0](raw); } catch (error) { console.error(error); }
         } else {
-          for (let j = 0; j < cbs.length; j++) {
-            try { cbs[j](raw); } catch (_) {}
+          const callbacks = cbs.slice();
+          for (let j = 0; j < callbacks.length; j++) {
+            try { callbacks[j](raw); } catch (error) { console.error(error); }
           }
         }
       }

@@ -48,28 +48,19 @@ canvas{display:block;}
     <button class="btn" onclick="switchScene('wireframe')">Wireframe</button>
   </div>
 </div>
-<script type="importmap">
-{
-  "imports": {
-    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
-    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
-  }
-}
-</script>
+<script src="assets/three.min.js"></script>
+<script src="assets/OrbitControls.js"></script>
 <script>
-// CDN 加载失败检测（importmap 无法 onerror，用超时兜底）
+// 加载失败检测
 window.showLoadError = function(lib, source) {
   document.getElementById('errLib').textContent = lib + ' (' + source + ')';
   document.getElementById('cdnError').classList.add('show');
 };
 setTimeout(function() {
-  if (typeof THREE === 'undefined') showLoadError('Three.js', 'CDN/unpkg');
+  if (typeof THREE === 'undefined') showLoadError('Three.js', 'local');
 }, 8000);
 </script>
-<script type="module">
-import * as THREE from 'three';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-
+<script>
 var container=document.getElementById('container');
 var renderer,scene,camera,controls,currentScene=null,clock=new THREE.Clock();
 var fpsEl=document.getElementById('fps'),frameCount=0,fpsTime=0;
@@ -90,7 +81,7 @@ function init(){
   camera.position.set(8,6,10);
   camera.lookAt(0,0,0);
 
-  controls=new OrbitControls(camera,renderer.domElement);
+  controls=new THREE.OrbitControls(camera,renderer.domElement);
   controls.enableDamping=true;controls.dampingFactor=0.08;
   controls.target.set(0,0.5,0);
 

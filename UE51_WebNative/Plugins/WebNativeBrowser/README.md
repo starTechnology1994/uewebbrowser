@@ -36,7 +36,7 @@ Unreal Engine 5 的 Chromium Embedded Framework (CEF) 集成插件，提供原�
 - 内置 DevTools 远程调试器
 - 权限管理（摄像头、麦克风、剪贴板、通知等 16 项权限策略）
 - 全局 alert/confirm/prompt 注入（Google 风格白色对话框，所有网页自动生效）
-- 文件选择器（`<input type="file">`，系统原生窗口）
+- 文件选择器（`<input type="file">`；Windows 原生窗口 / Linux Runtime Slate 窗口）
 - 文件下载器（系统保存对话框）
 - 网页加载占位动画（首帧到达前显示旋转加载圈）
 
@@ -44,7 +44,7 @@ Unreal Engine 5 的 Chromium Embedded Framework (CEF) 集成插件，提供原�
 
 - **UE → JS**：执行任意 JavaScript 脚本；JSON 消息桥接
 - **JS → UE**：JS 端发送消息，UE 端通过 `OnMessageReceived` 委托接收
-- **事件驱动**：JS 端 `on()` / `off()` 订阅模式 + CustomEvent
+- **事件驱动**：JS 端通过 `on()` / `off()` 按函数名订阅
 - 支持 C++ 委托和 Blueprint 动态委托，消息批量合并以优化性能
 
 ### 导航控制
@@ -121,6 +121,7 @@ Unreal Engine 5 的 Chromium Embedded Framework (CEF) 集成插件，提供原�
 ```javascript
 // ========== 发送消息到 UE ==========
 WebNative.send("FunctionName", "MessageBody");
+WebNative.send("FunctionName", { score: 100, player: "Player1" });
 
 // ========== 监听 UE 发来的消息 ==========
 
@@ -197,27 +198,64 @@ WebNative.send("OnChat", "队伍准备好了");
 
 #### UE → JS（`SendMessageToJS`）
 
-UE 端发送 `FString` 类型的 `MessageBody`，JS 端接收时自动智能解析：
+UE 端发送 `FString` 类型的 `MessageBody`。JS 回调始终收到原始字符串，插件不会替业务代码调用 `JSON.parse()`：
 
-| UE 端发送        | JS 端`WebNative.on()` 收到          | JS 端`CustomEvent` 收到 |
-| ---------------- | ------------------------------------- | ------------------------- |
-| 有效 JSON 字符串 | 解析后的 JS 值（对象/数组/数字/布尔） | 原始 JSON 字符串          |
-| 纯文本字符串     | 原始字符串（不解析）                  | 原始字符串                |
-| 空字符串         | `{}` 空对象                         | 空字符串                  |
+| UE 端发送        | JS 端 `WebNative.on()` 收到 |
+| ---------------- | ---------------------------- |
+| 有效 JSON 字符串 | 原始 JSON 字符串             |
+| 纯文本字符串     | 原始字符串                   |
+| `"10"`           | 字符串 `"10"`                |
+| 空字符串         | 空字符串 `""`                |
 
 ```cpp
 // UE 端：发送 JSON
 WebView->SendMessageToJS(TEXT("OnGameData"), TEXT(R"({"players":32,"map":"Dust2"})"));
-// JS 回调收到: { players: 32, map: "Dust2" }  ← 自动解析为对象
+// JS 回调收到原始字符串: '{"players":32,"map":"Dust2"}'
 
 // UE 端：发送纯文本
 WebView->SendMessageToJS(TEXT("OnTips"), TEXT("新的挑战者出现了!"));
-// JS 回调收到: "新的挑战者出现了!"  ← 保持字符串
+// JS 回调收到字符串: "新的挑战者出现了!"
 
 // UE 端：发送数字
 WebView->SendMessageToJS(TEXT("OnCountdown"), TEXT("10"));
-// JS 回调收到: 10  ← 自动解析为数字
+// JS 回调收到字符串: "10"
 ```
+
+```javascript
+WebNative.on("OnGameData", function(messageBody) {
+    // 只有业务明确知道该消息是 JSON 时才自行解析。
+    const gameData = JSON.parse(messageBody);
+    console.log(gameData.players);
+});
+```
+
+### 单条消息大小上限
+
+为保证 Windows、Linux x86_64 和 Linux arm64 行为一致，消息体统一按 **UTF-8 编码后的字节数**计算。插件对外支持的单条 `MessageBody` 上限如下：
+
+| 方向    | 单条 `MessageBody` 上限 | 大小计算位置 |
+| ------- | ----------------------: | ------------ |
+| JS → UE |                   4 MiB | 对象先执行 `JSON.stringify()`，再计算结果字符串的 UTF-8 字节数 |
+| UE → JS |                   2 MiB | 计算 UE 端 `FString` 转成 UTF-8 后的字节数 |
+
+> 请勿发送超过上述大小的单条消息。插件不会截断消息，也不会自动拆分一个 `MessageBody`；超过上限的超大内容不属于受支持用法，其跨平台性能和送达结果不作保证。文件、图片、二进制或大型数据集应通过文件、HTTP/本地服务传输，或者由业务层拆成多条带 `sequence`、`total` 和校验值的消息。
+
+JS 可以在发送前这样检查实际字节数：
+
+```javascript
+const message = JSON.stringify(data);
+const bytes = new TextEncoder().encode(message).byteLength;
+if (bytes <= 4 * 1024 * 1024) {
+    WebNative.send("OnLargeData", message);
+}
+```
+
+补充说明：
+
+- `4 MiB` / `2 MiB` 是单条消息体的对外支持上限，不是字符数量；中文、emoji 等字符在 UTF-8 中通常占多个字节。
+- `FunctionName` 应保持简短，建议不超过 256 个 UTF-8 字节。
+- 内部共享内存批次容量为 64 MiB；它是多条消息合批后的总容量，不代表单条消息可以发送 64 MiB。
+- UE → JS 在同一帧连续发送大量消息时，建议让该帧所有消息的 UTF-8 总量明显低于 64 MiB。
 
 ### 完整示例：网页登录
 
@@ -286,7 +324,7 @@ void UMyLoginWidget::OnWebViewMessage(const FString& FunctionName, const FString
 
 插件内置 CEF 原生下载流程，支持 Windows/Linux 双平台。用户点击网页下载链接（`<a download>`、`blob:` URL、HTTP 下载等）后：
 
-1. 弹出系统保存对话框（Windows 原生 `GetSaveFileNameW` / Linux 固定 `Saved/Downloads/` 目录）
+1. 弹出保存对话框（Windows 原生对话框 / Linux 插件自带 Runtime Slate 对话框）
 2. CEF 开始下载，实时注入 `WebNative` 下载事件
 3. 可选显示内置下载进度条和完成通知 toast（白色 Material 风格）
 
@@ -306,21 +344,21 @@ show_download_notification=true   ; 默认显示内置 UI
 
 ```javascript
 // 下载进度（每个整数百分点触发一次）
-WebNative.on('downloadProgress', function(body) {
+WebNative.on('webNativeDownloadProgress', function(body) {
     const data = JSON.parse(body);
     console.log(`下载中: ${data.filename} ${data.percent}% (${data.received}/${data.total})`);
     // data: { filename, received, total, percent }
 });
 
 // 下载完成
-WebNative.on('downloadComplete', function(body) {
+WebNative.on('webNativeDownloadComplete', function(body) {
     const data = JSON.parse(body);
     console.log(`完成: ${data.filename} 大小: ${data.size} 路径: ${data.path}`);
     // data: { filename, path, size }
 });
 
 // 下载失败/取消
-WebNative.on('downloadFailed', function(body) {
+WebNative.on('webNativeDownloadFailed', function(body) {
     const data = JSON.parse(body);
     console.log(`失败: ${data.filename}`);
     // data: { filename }
@@ -331,23 +369,29 @@ WebNative.on('downloadFailed', function(body) {
 
 | 事件                 | 字段         | 类型   | 说明                       |
 | -------------------- | ------------ | ------ | -------------------------- |
-| `downloadProgress` | `filename` | string | 下载文件名                 |
+| `webNativeDownloadProgress` | `filename` | string | 下载文件名                 |
 |                      | `received` | number | 已接收字节数               |
 |                      | `total`    | number | 总字节数（未知时为 0）     |
 |                      | `percent`  | number | 进度百分比（0-100）        |
-| `downloadComplete` | `filename` | string | 下载文件名                 |
+| `webNativeDownloadComplete` | `filename` | string | 下载文件名                 |
 |                      | `path`     | string | 保存绝对路径（正斜杠格式） |
 |                      | `size`     | number | 已下载字节数               |
-| `downloadFailed`   | `filename` | string | 下载文件名                 |
+| `webNativeDownloadFailed`   | `filename` | string | 下载文件名                 |
 
 ### 平台差异
 
 | 平台    | 保存对话框                                | 默认目录                 |
 | ------- | ----------------------------------------- | ------------------------ |
-| Windows | Win32`GetSaveFileNameW` 原生对话框      | `<Project>/Downloads/` |
-| Linux   | 固定目录（后续可接入 GTK/SDL 文件对话框） | `<Project>/Downloads/` |
+| Windows | CEF/Win32 原生对话框                      | `<Project>/Downloads/` |
+| Linux   | 插件自带 Runtime Slate 对话框             | `<Project>/Downloads/` |
 
-> **注意**：Linux 云渲染环境下，Win32 对话框不可用，当前降级为固定目录保存。如需自定义保存路径，可监听 `downloadComplete` 事件获取文件后自行移动。
+Linux 对话框模块只依赖 Runtime Slate，不依赖 `DesktopPlatform`、`SlateFileDialogs`
+或 `DirectoryWatcher`，因此可以进入 Linux Shipping 包。选择结果会回到 CEF UI
+线程并继续使用 Chromium 的标准文件授权/下载流程。
+
+> **无桌面环境注意**：独立 Slate 窗口仍需要可用的本机窗口与输入环境。
+> 纯 headless 或像素流送中的“远端用户本机文件选择”不是同一问题；后者需要浏览器端
+> 上传协议，当前对话框不会把服务器文件系统映射到远端客户端。
 
 ---
 

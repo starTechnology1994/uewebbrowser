@@ -157,116 +157,6 @@ THIRD_PARTY_INCLUDES_END
 #include <unistd.h>
 #endif
 
-// SlateFileDialogs 资源覆盖: UE 引擎自带的 Engine/Content/SlateFileDialogs/ 不会
-// 被 cook/pack 到独立 runtime 中,导致 Linux 桌面 FDesktopPlatformModule 弹出的
-// 保存/打开对话框图标空白。我们把 PNG 资源 stage 到 <ProjectDir>/Content/SlateFileDialogs/,
-// 然后在启动时注册同名 FSlateStyleSet 覆盖默认,使其从项目 Content 加载图标。
-#include "Styling/SlateStyle.h"
-#include "Styling/SlateStyleRegistry.h"
-#include "Interfaces/IPluginManager.h"
-#include "Modules/ModuleManager.h"
-#include "Misc/Paths.h"
-#include "HAL/FileManager.h"
-
-namespace
-{
-	// 注册的 StyleSet 名称必须与 FSlateFileDialogsStyle::GetStyleSetName() 一致
-	// 才能覆盖 UE 默认的 SlateFileDialogsStyle。
-	const FName GSlateFileDialogsStyleName(TEXT("SlateFileDialogsStyle"));
-	TSharedPtr<FSlateStyleSet> GOverridingSlateFileDialogsStyle;
-
-	void RegisterProjectSlateFileDialogsStyleOverride()
-	{
-		// 资源路径与 html 文件一致(打包后路径):
-		//   <ProjectDir>/WebNativeBrowser/SlateFileDialogs/<Icons|Common>/xxx.png
-		// 由 Build.cs 用 RuntimeDependencies + NonUFS 从 Engine/Content/SlateFileDialogs 复制过来。
-		// 编辑器下也用同样路径(在运行 RunUAT BuildEditor 之前需要手动 copy 一次,见 docs)。
-
-		// 优先查找项目根的 WebNativeBrowser/SlateFileDialogs 目录
-		FString StagedDir = FPaths::Combine(FPaths::ProjectDir(), TEXT("WebNativeBrowser"), TEXT("SlateFileDialogs"));
-
-		// 备用:也可能是 Engine/Content/SlateFileDialogs(纯编辑器,未打包)
-		if (!FPaths::DirectoryExists(StagedDir))
-		{
-			FString EngineFallback = FPaths::Combine(FPaths::EngineContentDir(), TEXT("SlateFileDialogs"));
-			if (FPaths::DirectoryExists(EngineFallback))
-			{
-				StagedDir = EngineFallback;
-			}
-			else
-			{
-				UE_LOG(LogWebNative, Verbose, TEXT("WebNativeBrowser: SlateFileDialogs directory not found at %s or %s, skip override."), *StagedDir, *EngineFallback);
-				return;
-			}
-		}
-
-		// 验证至少存在一个 PNG(防止空覆盖)
-		// 注意: IFileManager::FindFiles 不支持相对路径,
-		// FPaths::ProjectDir() 在打包程序里返回的是相对路径 "..\\..\\..\\UE5_8Webview",
-		// 必须用 IPlatformFile::IterateDirectoryRecursively 递归遍历(参考 LicenseManager.cpp)
-		IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
-		int32 PngFound = 0;
-		if (FPaths::DirectoryExists(StagedDir))
-		{
-			PlatformFile.IterateDirectoryRecursively(*StagedDir, [&PngFound](const TCHAR* Filename, bool bIsDir) -> bool
-			{
-				if (!bIsDir && FString(Filename).EndsWith(TEXT(".png"), ESearchCase::IgnoreCase))
-				{
-					++PngFound;
-				}
-				return true; // 继续遍历
-			});
-		}
-		if (PngFound == 0)
-		{
-			UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: %s exists but contains no PNG, skip override."), *StagedDir);
-			return;
-		}
-
-		// ContentRoot 必须是 StagedDir 的父目录(因为 StyleSet 内部用 "SlateFileDialogs/Icons/icon_file_folder_40x" 拼接)
-		FString ContentRoot = FPaths::GetPath(StagedDir);
-		// 此时 ContentRoot = <ProjectDir>/WebNativeBrowser/
-		// StyleSet 内部加载 SlateFileDialogs/Icons/icon_file_folder_40x.png 时会拼接为:
-		//   <ProjectDir>/WebNativeBrowser/SlateFileDialogs/Icons/icon_file_folder_40x.png
-
-		// 构造同名 StyleSet
-		GOverridingSlateFileDialogsStyle = MakeShared<FSlateStyleSet>(GSlateFileDialogsStyleName);
-		GOverridingSlateFileDialogsStyle->SetContentRoot(ContentRoot);
-
-		// 关键修复: 必须先强制加载 ISlateFileDialogsModule, 让引擎先注册它的
-		// SlateFileDialogsStyle, 然后我们再 Unregister + Register 覆盖。
-		// 如果不先加载引擎模块, 我们先注册后, 用户点 Upload 时引擎模块才被
-		// 首次加载, 它的 Initialize() 会 check(!FindSlateStyle(...)) 失败 → 崩溃。
-		if (IModuleInterface* SlateFileDialogsModule = FModuleManager::Get().LoadModulePtr<IModuleInterface>(TEXT("SlateFileDialogs")))
-		{
-			UE_LOG(LogWebNative, Log, TEXT("WebNativeBrowser: SlateFileDialogs module loaded."));
-		}
-
-		// 现在引擎的 SlateFileDialogsStyle 应该已经注册, Unregister 它再注册我们的
-		if (const ISlateStyle* ExistingStyle = FSlateStyleRegistry::FindSlateStyle(GSlateFileDialogsStyleName))
-		{
-			UE_LOG(LogWebNative, Log, TEXT("WebNativeBrowser: existing SlateFileDialogsStyle found, unregistering before override."));
-			// UnRegisterSlateStyle 接受 const FSlateStyleSet&, 现有 style 必须是 FSlateStyleSet
-			// (UE 引擎的 SlateFileDialogsStyle 就是 FSlateStyleSet)
-			FSlateStyleRegistry::UnRegisterSlateStyle(*static_cast<const FSlateStyleSet*>(ExistingStyle));
-		}
-
-		// 注册到 SlateStyleRegistry,同名会覆盖默认
-		FSlateStyleRegistry::RegisterSlateStyle(*GOverridingSlateFileDialogsStyle);
-		UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: registered SlateFileDialogs style override at %s (PNGs=%d)"),
-			*StagedDir, PngFound);
-	}
-
-	void UnregisterProjectSlateFileDialogsStyleOverride()
-	{
-		if (GOverridingSlateFileDialogsStyle.IsValid())
-		{
-			FSlateStyleRegistry::UnRegisterSlateStyle(*GOverridingSlateFileDialogsStyle);
-			GOverridingSlateFileDialogsStyle.Reset();
-		}
-	}
-}
-
 namespace
 {
 #if PLATFORM_WINDOWS
@@ -511,6 +401,7 @@ constexpr char WNBridgeScript[] = R"JS(
   }
 
   const listeners = Object.create(null);
+  let listenerVersion = 0;
   const pendingNames = [];
   const pendingBodies = [];
   let pendingChars = 0;
@@ -545,19 +436,10 @@ constexpr char WNBridgeScript[] = R"JS(
   const emit = (functionName, messageBody) => {
     const name = String(functionName || '');
     const raw = messageBody == null ? '' : String(messageBody);
-    let body = raw;
-    if (raw.length === 0) {
-      body = {};
-    } else {
-      try {
-        body = JSON.parse(raw);
-      } catch (_) {
-      }
-    }
     const callbacks = listeners[name] ? listeners[name].slice() : [];
     for (const callback of callbacks) {
       try {
-        callback(body);
+        callback(raw);
       } catch (error) {
         console.error(error);
       }
@@ -575,13 +457,18 @@ constexpr char WNBridgeScript[] = R"JS(
       }
       listeners[name] = listeners[name] || [];
       listeners[name].push(callback);
+      listenerVersion++;
     },
     off(functionName, callback) {
       const name = String(functionName || '');
       if (!listeners[name]) {
         return;
       }
-      listeners[name] = listeners[name].filter((entry) => entry !== callback);
+      const updated = listeners[name].filter((entry) => entry !== callback);
+      if (updated.length !== listeners[name].length) {
+        listeners[name] = updated;
+        listenerVersion++;
+      }
     },
     send(functionName, messageBody) {
       const name = String(functionName || '');
@@ -590,10 +477,15 @@ constexpr char WNBridgeScript[] = R"JS(
         body = '';
       } else if (typeof messageBody === 'object') {
         try {
-          body = JSON.stringify(messageBody);
+          const serialized = JSON.stringify(messageBody);
+          if (serialized === undefined) {
+            console.error('[WebNative] send: JSON.stringify returned undefined for', functionName);
+            return false;
+          }
+          body = serialized;
         } catch (error) {
           console.error('[WebNative] send: JSON.stringify failed for', functionName, error);
-          body = '';
+          return false;
         }
       } else {
         body = String(messageBody);
@@ -606,6 +498,7 @@ constexpr char WNBridgeScript[] = R"JS(
       } else {
         scheduleFlush();
       }
+      return true;
     },
     __receive(payload) {
       payload = payload || {};
@@ -617,26 +510,32 @@ constexpr char WNBridgeScript[] = R"JS(
     },
     __receiveBatch(messages) {
       if (!Array.isArray(messages)) return;
-      let lastName = '', lastCbs = null;
+      let lastName = '';
+      let lastCallbacks = null;
+      let lastListenerVersion = -1;
+
       for (let i = 0; i < messages.length; i++) {
         const pair = messages[i];
-        if (!pair || !pair[0]) continue;
-        const name = pair[0];
-        const raw = pair[1] == null ? '' : pair[1];
+        if (!pair) continue;
+        const name = String(pair[0] || '');
+        const raw = pair[1] == null ? '' : String(pair[1]);
         let cbs;
-        if (name === lastName) {
-          cbs = lastCbs;
+        if (name === lastName && listenerVersion === lastListenerVersion) {
+          cbs = lastCallbacks;
         } else {
           cbs = listeners[name];
           lastName = name;
-          lastCbs = cbs || null;
+          lastCallbacks = cbs || null;
+          lastListenerVersion = listenerVersion;
         }
-        if (!cbs) continue;
+        if (!cbs || cbs.length === 0) continue;
+
         if (cbs.length === 1) {
-          try { cbs[0](raw); } catch (_) {}
+          try { cbs[0](raw); } catch (error) { console.error(error); }
         } else {
-          for (let j = 0; j < cbs.length; j++) {
-            try { cbs[j](raw); } catch (_) {}
+          const callbacks = cbs.slice();
+          for (let j = 0; j < callbacks.length; j++) {
+            try { callbacks[j](raw); } catch (error) { console.error(error); }
           }
         }
       }
@@ -681,7 +580,13 @@ constexpr char WNBridgeScript[] = R"JS(
       try {
         Object.defineProperty(window, 'alert', { value: function(message) { createModal(escapeHtml(message), '', [{ text: 'OK', style: btnPrimary }]); }, writable: true, configurable: true, enumerable: false });
         Object.defineProperty(window, 'confirm', { value: function(message, callback) { let result = false; createModal(escapeHtml(message), '', [{ text: 'OK', style: btnPrimary, onClick: () => { result = true; if (callback) callback(true); } }, { text: 'Cancel', style: btnSecondary, onClick: () => { if (callback) callback(false); } }]); return result; }, writable: true, configurable: true, enumerable: false });
-      } catch (e) {}
+        Object.defineProperty(window, 'prompt', { value: function(message, defaultValue, callback) { createModal(escapeHtml(message), '<input type="text" id="__wnPromptInput" style="width:100%;margin-top:16px;padding:10px 12px;background:#f1f3f4;border:1px solid #dadce0;border-radius:4px;color:#202124;font-size:14px;outline:none;font-family:inherit;" value="' + escapeHtml(defaultValue || '') + '" />', [{ text: 'OK', style: btnPrimary, onClick: () => { const input = document.getElementById('__wnPromptInput'); if (callback) callback(input ? input.value : ''); } }, { text: 'Cancel', style: btnSecondary, onClick: () => { if (callback) callback(null); } }]); setTimeout(() => { const input = document.getElementById('__wnPromptInput'); if (input) { input.focus(); input.select(); } }, 200); return defaultValue || ''; }, writable: true, configurable: true, enumerable: false });
+      } catch (e) {
+        // fallback: 直接赋值(部分环境 Object.defineProperty 会失败)
+        window.alert = function(message) { createModal(escapeHtml(message), '', [{ text: 'OK', style: btnPrimary }]); };
+        window.confirm = function(message, callback) { let result = false; createModal(escapeHtml(message), '', [{ text: 'OK', style: btnPrimary, onClick: () => { result = true; if (callback) callback(true); } }, { text: 'Cancel', style: btnSecondary, onClick: () => { if (callback) callback(false); } }]); return result; };
+        window.prompt = function(message, defaultValue, callback) { createModal(escapeHtml(message), '<input type="text" id="__wnPromptInput" style="width:100%;margin-top:16px;padding:10px 12px;background:#f1f3f4;border:1px solid #dadce0;border-radius:4px;color:#202124;font-size:14px;outline:none;font-family:inherit;" value="' + escapeHtml(defaultValue || '') + '" />', [{ text: 'OK', style: btnPrimary, onClick: () => { const input = document.getElementById('__wnPromptInput'); if (callback) callback(input ? input.value : ''); } }, { text: 'Cancel', style: btnSecondary, onClick: () => { if (callback) callback(null); } }]); setTimeout(() => { const input = document.getElementById('__wnPromptInput'); if (input) { input.focus(); input.select(); } }, 200); return defaultValue || ''; };
+      }
     };
     installOverride();
   }
@@ -1034,12 +939,21 @@ public:
 	// The browser CefApp also serves as the render process handler so that
 	// OnContextCreated fires and the JS bridge (WebNativeNativeFlush +
 	// WNNativeBridgeScript) gets injected into every page.
+	// In multi-process mode these are handled by the WebNativeBrowserHelper
+	// subprocess; the guards below ensure we don't double-inject.
 
 	virtual void OnContextCreated(
 		CefRefPtr<CefBrowser> Browser,
 		CefRefPtr<CefFrame> Frame,
 		CefRefPtr<CefV8Context> Context) override
 	{
+#if PLATFORM_LINUX
+		// 多进程模式下由 Helper 子进程处理，主进程跳过
+		if (!FWebNativeBrowserModule::Get().GetRuntimeOptions().bLinuxSingleProcess)
+		{
+			return;
+		}
+#endif
 		CefRefPtr<CefV8Value> Global = Context->GetGlobal();
 		CefRefPtr<CefV8Value> FlushFunction = CefV8Value::CreateFunction(
 			"WebNativeNativeFlush",
@@ -1059,6 +973,13 @@ public:
 		CefProcessId SourceProcess,
 		CefRefPtr<CefProcessMessage> Message) override
 	{
+#if PLATFORM_LINUX
+		// 多进程模式下由 Helper 子进程处理，主进程跳过
+		if (!FWebNativeBrowserModule::Get().GetRuntimeOptions().bLinuxSingleProcess)
+		{
+			return false;
+		}
+#endif
 		if (!Frame || SourceProcess != PID_BROWSER)
 		{
 			return false;
@@ -1233,10 +1154,13 @@ private:
 		AppendCefArgs(CommandLine, TEXT("allow-insecure-localhost"));
 
 #if PLATFORM_LINUX
-		// On Linux, keep CEF single-process to avoid NetworkService IPC failures
-		// on certain hardware combinations (e.g. Kylin + domestic CPUs + Lisuan GPU).
-		// NetworkService runs in-process, bypassing Mojo IPC that can hang.
-		CommandLine->AppendSwitch("single-process");
+		// Linux 下根据配置选择单进程/多进程模式。
+		// 单进程（默认）：兼容性好，避免国产化硬件上 NetworkService Mojo IPC 挂起。
+		// 多进程：性能更好（V8 独立 malloc arena），Renderer/Utility 为独立子进程。
+		if (Options.bLinuxSingleProcess)
+		{
+			CommandLine->AppendSwitch("single-process");
+		}
 		AppendCefArgs(CommandLine, TEXT("disable-features=NetworkService"));
 #endif
 
@@ -1320,14 +1244,6 @@ void FWebNativeBrowserModule::StartupModule()
 		});
 	}
 
-	// 覆盖 SlateFileDialogs 默认 StyleSet,使其从项目 Content/SlateFileDialogs/ 加载图标
-	// 必须在 SlateFileDialogs 模块 Initialize() 之后执行才能覆盖,
-	// 而 SlateFileDialogs 是 Default LoadingPhase,与本模块同阶段,顺序不一定。
-	// 因此在 OnPostEngineInit 之后执行最稳。
-	PostEngineInitHandle = WN_ON_POST_ENGINE_INIT.AddLambda([]()
-	{
-		RegisterProjectSlateFileDialogsStyleOverride();
-	});
 }
 
 void FWebNativeBrowserModule::ShutdownModule()
@@ -1338,14 +1254,6 @@ void FWebNativeBrowserModule::ShutdownModule()
 		FCoreDelegates::OnPreExit.Remove(PreExitHandle);
 		PreExitHandle.Reset();
 	}
-
-	if (PostEngineInitHandle.IsValid())
-	{
-		WN_ON_POST_ENGINE_INIT.Remove(PostEngineInitHandle);
-		PostEngineInitHandle.Reset();
-	}
-
-	UnregisterProjectSlateFileDialogsStyleOverride();
 
 	if (AppActivationHandle.IsValid() && FSlateApplication::IsInitialized())
 	{
@@ -1520,6 +1428,9 @@ void FWebNativeBrowserModule::LoadRuntimeOptionsFromConfig()
 		GConfig->GetBool(Section, TEXT("touch_events"), RuntimeOptions.bTouch, GGameIni);
 		GConfig->GetBool(Section, TEXT("keyboard_f5"), RuntimeOptions.bKeyboardF5, GGameIni);
 		GConfig->GetBool(Section, TEXT("ctrl_scale"), RuntimeOptions.bCtrlScale, GGameIni);
+#if PLATFORM_LINUX
+		GConfig->GetBool(Section, TEXT("linux_single_process"), RuntimeOptions.bLinuxSingleProcess, GGameIni);
+#endif
 		GConfig->GetString(Section, TEXT("media_permission_policy"), RuntimeOptions.MediaPermissionPolicy, GGameIni);
 		GConfig->GetString(Section, TEXT("permission_prompt_policy"), RuntimeOptions.PermissionPromptPolicy, GGameIni);
 		GConfig->GetBool(Section, TEXT("allow_microphone"), RuntimeOptions.bAllowMicrophone, GGameIni);

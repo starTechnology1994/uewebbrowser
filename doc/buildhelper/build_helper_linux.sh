@@ -53,7 +53,7 @@ echo "=========================================="
 # 注意: 不能用 -isystem 指向 $OUTDIR_ARM64/gen/third_party/libc++/src/include,
 # 否则 #include_next <string.h> 会递归找到同一个 wrapper。
 # 用 -I$OUTDIR_ARM64/gen 即可让 __config_site 被找到 (和 x64 一致)。
-$LLVM_BIN/clang++ --target=aarch64-linux-gnu --sysroot=$ARM64_SYSROOT -std=c++17 -O2 -g0 \
+$LLVM_BIN/clang++ --target=aarch64-linux-gnu --sysroot=$ARM64_SYSROOT --gcc-toolchain=$ARM64_SYSROOT/usr -std=c++17 -O2 -g0 \
   -fno-exceptions -fno-rtti \
   -nostdinc++ -nostdlib++ \
   -isystem ../chromium/src/third_party/libc++/src/include \
