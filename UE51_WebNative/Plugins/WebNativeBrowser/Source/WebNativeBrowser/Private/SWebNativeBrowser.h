@@ -156,7 +156,7 @@ private:
 #if PLATFORM_LINUX
 	// Allow the single-process bridge function to access FImpl.
 	friend bool WNBTryEnqueueMessagesBatchForBrowser(
-		void* Browser,
+		int32 BrowserIdentifier,
 		const std::vector<std::pair<std::string, std::string>>& Messages);
 #endif
 	struct FImpl;

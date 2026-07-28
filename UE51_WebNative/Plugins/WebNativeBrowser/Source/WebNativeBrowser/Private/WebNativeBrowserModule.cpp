@@ -850,9 +850,9 @@ public:
 		// global browser->impl bridge. This bypasses IPC entirely and is
 		// significantly faster (direct function call vs IPC round-trip).
 		CefRefPtr<CefBrowser> Browser = Context ? Context->GetBrowser() : nullptr;
-		void* BrowserPointer = Browser ? static_cast<void*>(Browser.get()) : nullptr;
-		if (BrowserPointer)
+		if (Browser)
 		{
+			const int32 BrowserIdentifier = Browser->GetIdentifier();
 			const int NameCount = Arguments[0]->IsArray() ? Arguments[0]->GetArrayLength() : 0;
 			const int BodyCount = Arguments[1]->IsArray() ? Arguments[1]->GetArrayLength() : 0;
 			const int Count = std::min(NameCount, BodyCount);
@@ -866,7 +866,7 @@ public:
 					NameValue ? NameValue->GetStringValue().ToString() : std::string(),
 					BodyValue ? BodyValue->GetStringValue().ToString() : std::string());
 			}
-			if (WNBTryEnqueueMessagesBatchForBrowser(BrowserPointer, Msgs))
+			if (WNBTryEnqueueMessagesBatchForBrowser(BrowserIdentifier, Msgs))
 			{
 				ReturnValue = CefV8Value::CreateBool(true);
 				return true;

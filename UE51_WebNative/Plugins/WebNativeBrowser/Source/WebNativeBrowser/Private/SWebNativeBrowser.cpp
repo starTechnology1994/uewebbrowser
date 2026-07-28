@@ -139,19 +139,19 @@ static void UntrackCefBrowser(const CefRefPtr<CefBrowser>& Browser)
 
 using WNBImplHandle = void*;
 
-static TMap<void*, WNBImplHandle> GBrowserToImplMap;
+static TMap<int32, WNBImplHandle> GBrowserToImplMap;
 static FCriticalSection GBrowserToImplMapLock;
 
-void WNBRegisterBrowserImpl(void* Browser, WNBImplHandle Impl)
+void WNBRegisterBrowserImpl(int32 BrowserIdentifier, WNBImplHandle Impl)
 {
 	FScopeLock Lock(&GBrowserToImplMapLock);
-	GBrowserToImplMap.Add(Browser, Impl);
+	GBrowserToImplMap.Add(BrowserIdentifier, Impl);
 }
 
-void WNBUnregisterBrowserImpl(void* Browser)
+void WNBUnregisterBrowserImpl(int32 BrowserIdentifier)
 {
 	FScopeLock Lock(&GBrowserToImplMapLock);
-	GBrowserToImplMap.Remove(Browser);
+	GBrowserToImplMap.Remove(BrowserIdentifier);
 }
 
 #endif // PLATFORM_LINUX
@@ -2641,7 +2641,7 @@ struct SWebNativeBrowser::FImpl final
 			// OnBeforeClose may fire asynchronously on the CEF UI thread, which
 			// is too late — the renderer thread could still call EnqueueMessage
 			// in the gap between CloseBrowser() and OnBeforeClose().
-			WNBUnregisterBrowserImpl(static_cast<void*>(Browser.get()));
+			WNBUnregisterBrowserImpl(Browser->GetIdentifier());
 #endif
 			Browser->GetHost()->CloseBrowser(true);
 			Browser = nullptr;
@@ -4696,7 +4696,7 @@ if(f)f.style.width=d.percent+'%%';
 #if PLATFORM_LINUX
 		// Register in the global bridge so the V8 handler can find this FImpl
 		// and directly enqueue JS->UE messages (bypassing broken SendProcessMessage).
-		WNBRegisterBrowserImpl(static_cast<void*>(InBrowser.get()), static_cast<WNBImplHandle>(this));
+		WNBRegisterBrowserImpl(InBrowser->GetIdentifier(), static_cast<WNBImplHandle>(this));
 #endif
 		UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: OnAfterCreated browser=%p mainframe=%p url='%s'"),
 			InBrowser.get(),
@@ -4736,7 +4736,7 @@ if(f)f.style.width=d.percent+'%%';
 		if (Browser && Browser->IsSame(InBrowser))
 		{
 #if PLATFORM_LINUX
-			WNBUnregisterBrowserImpl(static_cast<void*>(InBrowser.get()));
+			WNBUnregisterBrowserImpl(InBrowser->GetIdentifier());
 #endif
 			Browser->GetHost()->WasHidden(true);
 			CancelDragging();
@@ -5552,11 +5552,11 @@ if(f)f.style.width=d.percent+'%%';
 // Widget teardown unregisters the browser under the same lock before its last
 // FImpl reference can be released, eliminating the raw-pointer lifetime gap.
 bool WNBTryEnqueueMessagesBatchForBrowser(
-	void* Browser,
+	int32 BrowserIdentifier,
 	const std::vector<std::pair<std::string, std::string>>& Messages)
 {
 	FScopeLock Lock(&GBrowserToImplMapLock);
-	const WNBImplHandle* Found = GBrowserToImplMap.Find(Browser);
+	const WNBImplHandle* Found = GBrowserToImplMap.Find(BrowserIdentifier);
 	if (!Found || !*Found)
 	{
 		return false;

@@ -32,10 +32,10 @@ using WNBImplHandle = void*;
 // in the same translation unit. They are only called within the
 // WebNativeBrowser module (SWebNativeBrowser.cpp + WebNativeBrowserModule.cpp).
 
-extern void WNBRegisterBrowserImpl(void* Browser, WNBImplHandle Impl);
-extern void WNBUnregisterBrowserImpl(void* Browser);
+extern void WNBRegisterBrowserImpl(int32 BrowserIdentifier, WNBImplHandle Impl);
+extern void WNBUnregisterBrowserImpl(int32 BrowserIdentifier);
 extern bool WNBTryEnqueueMessagesBatchForBrowser(
-	void* Browser,
+	int32 BrowserIdentifier,
 	const std::vector<std::pair<std::string, std::string>>& Messages);
 
 #endif // PLATFORM_LINUX
