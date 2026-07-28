@@ -255,7 +255,7 @@ if (bytes <= 4 * 1024 * 1024) {
 - `4 MiB` / `2 MiB` 是单条消息体的对外支持上限，不是字符数量；中文、emoji 等字符在 UTF-8 中通常占多个字节。
 - `FunctionName` 应保持简短，建议不超过 256 个 UTF-8 字节。
 - 内部共享内存批次容量为 64 MiB；它是多条消息合批后的总容量，不代表单条消息可以发送 64 MiB。
-- UE → JS 在同一帧连续发送大量消息时，建议让该帧所有消息的 UTF-8 总量明显低于 64 MiB。
+- UE → JS 在同一帧连续发送大量消息时，插件会按消息条数和最终 UTF-8 字节数自动切分批次；切分不会改变消息顺序，也不会拆分单条 `MessageBody`。
 
 ### 完整示例：网页登录
 
@@ -614,12 +614,14 @@ linux_single_process=true
 
 | 配置值  | CEF 参数与行为 |
 | ------- | -------------- |
-| `true`  | 添加 `--single-process`，并把 `NetworkService` 合并到唯一一条 `--disable-features` 参数中；适合国产 CPU/GPU 和兼容性优先的环境 |
+| `true`  | 添加 `--single-process`，并把 `NetworkService` 合并到唯一一条 `--disable-features` 参数中；适合国产 CPU/GPU 和兼容性优先的环境，退出时使用单进程兼容关闭流程 |
 | `false` | 不添加 `--single-process`，不禁用 `NetworkService`；Renderer、GPU、Network、Utility 等使用 CEF Helper 多进程运行，隔离性和并行能力更好 |
 
 配置在 CEF 第一次初始化时读取，运行过程中不能切换。修改项目的
 `DefaultGame.ini` 或打包后的 `Saved/Config/Linux/Game.ini` 后，需要完全退出并重启程序。
 多进程模式依赖随插件打包的对应架构 `WebNativeBrowserHelper`。
+
+> **国产化环境兼容保证**：插件不会自行关闭或替换 `linux_single_process=true`。部分国产 CPU + GPU 环境需要让 `NetworkService` 与 CEF 在进程内协同运行，才能正常加载网络视频。由于上游 CEF 的 `--single-process` 诊断模式在 Linux 调用 `CefShutdown()` 时可能触发 `SIGTRAP`，插件只在 UE 已进入最终退出阶段、所有 CEF Browser 均已请求关闭后跳过该调用，并清理残留 Helper；浏览、视频播放、消息通道及运行期行为不受影响。多进程模式仍执行完整的 `CefShutdown()`。
 
 **为什么默认使用单进程？**
 

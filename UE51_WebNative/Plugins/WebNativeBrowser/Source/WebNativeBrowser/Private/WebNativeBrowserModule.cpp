@@ -9,6 +9,7 @@
 #include "HAL/PlatformFileManager.h"
 #include "HAL/PlatformMisc.h"
 #include "HAL/PlatformProcess.h"
+#include "HAL/PlatformTime.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/CoreDelegates.h"
@@ -386,6 +387,7 @@ constexpr char WNBRMessageUEToJs[] = "WN::UE_TO_JS";
 constexpr char WNBRMessageUEToJsBatch[] = "WN::UE_TO_JS_BATCH";
 constexpr uint32_t WNBRUEToJSBatchMagic = 0x4A534255; // UBJS
 constexpr uint32_t WNBRUEToJSBatchVersion = 1;
+constexpr size_t WNBRMaxSharedBatchBytes = 64ull * 1024ull * 1024ull;
 constexpr size_t WNBRMaxBatchScriptBytes = 16ull * 1024ull * 1024ull;
 constexpr size_t WNBRBatchChunkSize = 20000;
 
@@ -685,7 +687,11 @@ static std::string WNBMakeDispatchScript(const std::string& FunctionName, const 
 
 static bool WNBReadUInt32FromPtr(const uint8_t*& Cursor, const uint8_t* End, uint32_t& OutValue)
 {
-	if (!Cursor || Cursor + sizeof(uint32_t) > End) { return false; }
+	if (!Cursor || !End || Cursor > End
+		|| static_cast<size_t>(End - Cursor) < sizeof(uint32_t))
+	{
+		return false;
+	}
 	std::memcpy(&OutValue, Cursor, sizeof(uint32_t));
 	Cursor += sizeof(uint32_t);
 	return true;
@@ -844,8 +850,8 @@ public:
 		// global browser->impl bridge. This bypasses IPC entirely and is
 		// significantly faster (direct function call vs IPC round-trip).
 		CefRefPtr<CefBrowser> Browser = Context ? Context->GetBrowser() : nullptr;
-		WNBImplHandle Impl = Browser ? WNBLookupImplByBrowser(static_cast<void*>(Browser.get())) : nullptr;
-		if (Impl)
+		void* BrowserPointer = Browser ? static_cast<void*>(Browser.get()) : nullptr;
+		if (BrowserPointer)
 		{
 			const int NameCount = Arguments[0]->IsArray() ? Arguments[0]->GetArrayLength() : 0;
 			const int BodyCount = Arguments[1]->IsArray() ? Arguments[1]->GetArrayLength() : 0;
@@ -860,15 +866,17 @@ public:
 					NameValue ? NameValue->GetStringValue().ToString() : std::string(),
 					BodyValue ? BodyValue->GetStringValue().ToString() : std::string());
 			}
-			WNBEnqueueMessagesBatchDirect(Impl, Msgs);
-			ReturnValue = CefV8Value::CreateBool(true);
+			if (WNBTryEnqueueMessagesBatchForBrowser(BrowserPointer, Msgs))
+			{
+				ReturnValue = CefV8Value::CreateBool(true);
+				return true;
+			}
 		}
-		else
-		{
-			// Fallback: no impl registered yet (should not happen in normal operation).
-			WNBSendFallbackMessages(Frame, Arguments[0], Arguments[1]);
-			ReturnValue = CefV8Value::CreateBool(true);
-		}
+
+		// No implementation is registered while browser creation/teardown is
+		// crossing its lifetime boundary. The channel is not available then;
+		// do not send through the unsupported in-process Mojo fallback.
+		ReturnValue = CefV8Value::CreateBool(false);
 #else
 		CefRefPtr<CefProcessMessage> SharedMessage;
 		const bool bBuilt = WNBBuildSharedMessage(Arguments[0], Arguments[1], SharedMessage);
@@ -931,6 +939,12 @@ public:
 			return;
 		}
 		AppendCommonCommandLineSwitches(CommandLine);
+
+		// Bind every native Helper to this exact UE process. The Helper uses
+		// this private switch only for abnormal-exit cleanup; normal shutdown
+		// continues to use CefShutdown() and KillResidualCefSubprocesses().
+		const FString OwnerPid = FString::Printf(TEXT("%u"), FPlatformProcess::GetCurrentProcessId());
+		CommandLine->AppendSwitchWithValue("webnative-owner-pid", TCHAR_TO_UTF8(*OwnerPid));
 	}
 
 	// -- CefRenderProcessHandler (for Linux single-process mode) ------------
@@ -1015,7 +1029,9 @@ private:
 	{
 		if (!Message) return true;
 		CefRefPtr<CefSharedMemoryRegion> Region = Message->GetSharedMemoryRegion();
-		if (!Region || !Region->IsValid() || !Region->Memory() || Region->Size() < sizeof(uint32_t) * 3)
+		if (!Region || !Region->IsValid() || !Region->Memory()
+			|| Region->Size() < sizeof(uint32_t) * 3
+			|| Region->Size() > WNBRMaxSharedBatchBytes)
 			return true;
 
 		const uint8_t* ReadPtr = static_cast<const uint8_t*>(Region->Memory());
@@ -1029,6 +1045,10 @@ private:
 			|| Version != WNBRUEToJSBatchVersion)
 			return true;
 
+		const size_t RemainingBytes = static_cast<size_t>(End - ReadPtr);
+		if (static_cast<size_t>(Count) > RemainingBytes / (sizeof(uint32_t) * 2))
+			return true;
+
 		std::vector<std::pair<std::string, std::string>> Messages;
 		Messages.reserve(Count);
 		for (uint32_t Index = 0; Index < Count; ++Index)
@@ -1036,13 +1056,13 @@ private:
 			uint32_t NameLength = 0, BodyLength = 0;
 			if (!WNBReadUInt32FromPtr(ReadPtr, End, NameLength)
 				|| !WNBReadUInt32FromPtr(ReadPtr, End, BodyLength)
-				|| ReadPtr + NameLength > End)
+				|| static_cast<size_t>(NameLength) > static_cast<size_t>(End - ReadPtr))
 				return true;
 
 			std::string FunctionName(reinterpret_cast<const char*>(ReadPtr), static_cast<size_t>(NameLength));
 			ReadPtr += NameLength;
 
-			if (ReadPtr + BodyLength > End) return true;
+			if (static_cast<size_t>(BodyLength) > static_cast<size_t>(End - ReadPtr)) return true;
 			std::string MessageBody(reinterpret_cast<const char*>(ReadPtr), static_cast<size_t>(BodyLength));
 			ReadPtr += BodyLength;
 			Messages.emplace_back(std::move(FunctionName), std::move(MessageBody));
@@ -1188,6 +1208,23 @@ FWebNativeBrowserModule& FWebNativeBrowserModule::Get()
 	return FModuleManager::LoadModuleChecked<FWebNativeBrowserModule>("WebNativeBrowser");
 }
 
+void FWebNativeBrowserModule::EnsureMultiOpenInstanceId()
+{
+	if (!MultiOpenInstanceId.IsEmpty())
+	{
+		return;
+	}
+
+	// Keep the human-readable timestamp while adding the owning UE PID. A
+	// timestamp with one-second precision is not unique when two instances
+	// start together and could otherwise make one instance delete the other's
+	// cache/log directory.
+	MultiOpenInstanceId = FString::Printf(
+		TEXT("%s_%u"),
+		*FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S")),
+		FPlatformProcess::GetCurrentProcessId());
+}
+
 void FWebNativeBrowserModule::StartupModule()
 {
 	// 输出插件版本和引擎信息
@@ -1217,7 +1254,7 @@ void FWebNativeBrowserModule::StartupModule()
 
 	// 创建日志文件,确保后续所有日志都写入文件
 	FString PluginLogPath;
-	MultiOpenInstanceId = FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S"));
+	EnsureMultiOpenInstanceId();
 	PluginLogPath = FPaths::Combine(FPaths::ProjectLogDir(),
 		*FString::Printf(TEXT("cef_%s"), *MultiOpenInstanceId),
 		TEXT("WebNativeBrowser.log"));
@@ -1271,34 +1308,12 @@ void FWebNativeBrowserModule::ShutdownModule()
 
 	ShutdownCefRuntime();
 
-	if (CefLogDevice)
-	{
-		delete static_cast<FWebNativeBrowserLogDevice*>(CefLogDevice);
-		CefLogDevice = nullptr;
-	}
-
-	// 在所有资源释放完毕后，最后清理缓存和日志目录。
-	// 此时 CEF 已退出、日志设备已销毁，无任何文件句柄占用。
-	if (RuntimeOptions.bClearCache && !MultiOpenInstanceId.IsEmpty())
-	{
-		const FString CefCacheDir = FPaths::ConvertRelativePathToFull(FPaths::Combine(
-			FPaths::ProjectSavedDir(),
-			*FString::Printf(TEXT("WebNativeCache_%s"), *MultiOpenInstanceId)));
-		if (FPaths::DirectoryExists(CefCacheDir))
-		{
-			IFileManager::Get().DeleteDirectory(*CefCacheDir, false, true);
-		}
-	}
-	if (RuntimeOptions.bClearLog && !MultiOpenInstanceId.IsEmpty())
-	{
-		const FString CefLogDir = FPaths::ConvertRelativePathToFull(FPaths::Combine(
-			FPaths::ProjectLogDir(),
-			*FString::Printf(TEXT("cef_%s"), *MultiOpenInstanceId)));
-		if (FPaths::DirectoryExists(CefLogDir))
-		{
-			IFileManager::Get().DeleteDirectory(*CefLogDir, false, true);
-		}
-	}
+	// OnPreExit normally performs the first cleanup. A few Chromium database
+	// handles can finish releasing later in UE's shutdown sequence, so retry
+	// the same exact per-process directories at module unload. This remains
+	// safe for multi-open because no directory discovery or wildcard is used.
+	CleanupInstanceDirectories();
+	LaunchDeferredInstanceCleanup();
 }
 
 void FWebNativeBrowserModule::ShutdownCefRuntime()
@@ -1312,13 +1327,282 @@ void FWebNativeBrowserModule::ShutdownCefRuntime()
 #if WITH_WN
 	if (bCefInitialized)
 	{
-		UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: calling CefShutdown()."));
-		CefShutdown();
+		const int32 CloseRequestedCount = SWebNativeBrowser::RequestCloseAllBrowsersForShutdown();
+		if (CloseRequestedCount > 0)
+		{
+			UE_LOG(
+				LogWebNative,
+				Display,
+				TEXT("WebNativeBrowser: requested close for %d tracked CEF browser(s)."),
+				CloseRequestedCount);
+		}
+
+		// Require a short stable-zero interval so an asynchronous CreateBrowser
+		// completion cannot race between the first snapshot and CefShutdown().
+		const double CloseDeadline = FPlatformTime::Seconds() + 5.0;
+		double ZeroBrowserSince = 0.0;
+		int32 RemainingBrowserCount = SWebNativeBrowser::GetTrackedBrowserCount();
+		while (FPlatformTime::Seconds() < CloseDeadline)
+		{
+			const double Now = FPlatformTime::Seconds();
+			if (RemainingBrowserCount == 0)
+			{
+				if (ZeroBrowserSince == 0.0)
+				{
+					ZeroBrowserSince = Now;
+				}
+				else if (Now - ZeroBrowserSince >= 0.1)
+				{
+					break;
+				}
+			}
+			else
+			{
+				ZeroBrowserSince = 0.0;
+			}
+
+			FPlatformProcess::Sleep(0.01f);
+			RemainingBrowserCount = SWebNativeBrowser::GetTrackedBrowserCount();
+		}
+
+		if (RemainingBrowserCount > 0)
+		{
+			UE_LOG(
+				LogWebNative,
+				Warning,
+				TEXT("WebNativeBrowser: %d CEF browser(s) did not complete OnBeforeClose within 5 seconds; continuing shutdown."),
+				RemainingBrowserCount);
+		}
+		else if (CloseRequestedCount > 0)
+		{
+			UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: all CEF browsers completed OnBeforeClose."));
+		}
+
+		// Release shutdown-only CefRefPtr values before CefShutdown(), after
+		// which no CEF object may be referenced.
+		SWebNativeBrowser::ClearTrackedBrowsersForShutdown();
+		bool bCallCefShutdown = true;
+#if PLATFORM_LINUX
+		if (RuntimeOptions.bLinuxSingleProcess)
+		{
+			// Chromium/CEF's --single-process switch is an unsupported
+			// diagnostic mode. Current Linux CEF builds raise SIGTRAP from
+			// CefShutdown even after every browser reached OnBeforeClose.
+			// All browser-facing objects are already detached and closed above;
+			// let process termination reclaim the remaining in-process Chromium
+			// runtime instead of turning a normal UE exit into a crash.
+			bCallCefShutdown = false;
+			UE_LOG(
+				LogWebNative,
+				Warning,
+				TEXT("WebNativeBrowser: skipping CefShutdown() for unsupported Linux single-process mode to avoid Chromium SIGTRAP during application exit."));
+		}
+#endif
+		if (bCallCefShutdown)
+		{
+			UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: calling CefShutdown()."));
+			CefShutdown();
+			UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: CefShutdown() returned."));
+		}
 		bCefInitialized = false;
 	}
 #endif
 
 	KillResidualCefSubprocesses();
+
+	UE_LOG(
+		LogWebNative,
+		Display,
+		TEXT("WebNativeBrowser: instance cleanup requested: id=%s, clear_cache=%d, clear_log=%d."),
+		*MultiOpenInstanceId,
+		RuntimeOptions.bClearCache ? 1 : 0,
+		RuntimeOptions.bClearLog ? 1 : 0);
+
+	// Stop writing to WebNativeBrowser.log before removing its per-instance
+	// directory.
+	if (CefLogDevice)
+	{
+		delete static_cast<FWebNativeBrowserLogDevice*>(CefLogDevice);
+		CefLogDevice = nullptr;
+	}
+
+	CleanupInstanceDirectories();
+}
+
+void FWebNativeBrowserModule::CleanupInstanceDirectories()
+{
+	if (MultiOpenInstanceId.IsEmpty())
+	{
+		UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: skipped instance cleanup because the instance id is empty."));
+		return;
+	}
+
+	if (RuntimeOptions.bClearCache)
+	{
+		const FString CefCacheDir = FPaths::ConvertRelativePathToFull(FPaths::Combine(
+			FPaths::ProjectSavedDir(),
+			*FString::Printf(TEXT("WebNativeCache_%s"), *MultiOpenInstanceId)));
+		DeleteInstanceDirectoryWithRetry(CefCacheDir, TEXT("cache"));
+	}
+
+	if (RuntimeOptions.bClearLog)
+	{
+		const FString CefLogDir = FPaths::ConvertRelativePathToFull(FPaths::Combine(
+			FPaths::ProjectLogDir(),
+			*FString::Printf(TEXT("cef_%s"), *MultiOpenInstanceId)));
+		DeleteInstanceDirectoryWithRetry(CefLogDir, TEXT("log"));
+	}
+}
+
+void FWebNativeBrowserModule::LaunchDeferredInstanceCleanup() const
+{
+	if (MultiOpenInstanceId.IsEmpty())
+	{
+		return;
+	}
+
+	const FString CacheDirectory = FPaths::ConvertRelativePathToFull(FPaths::Combine(
+		FPaths::ProjectSavedDir(),
+		*FString::Printf(TEXT("WebNativeCache_%s"), *MultiOpenInstanceId)));
+	const FString LogDirectory = FPaths::ConvertRelativePathToFull(FPaths::Combine(
+		FPaths::ProjectLogDir(),
+		*FString::Printf(TEXT("cef_%s"), *MultiOpenInstanceId)));
+	const bool bCacheStillExists =
+		RuntimeOptions.bClearCache && FPaths::DirectoryExists(CacheDirectory);
+	const bool bLogStillExists =
+		RuntimeOptions.bClearLog && FPaths::DirectoryExists(LogDirectory);
+	if (!bCacheStillExists && !bLogStillExists)
+	{
+		return;
+	}
+
+	const FString HelperPath = GetCefHelperPath();
+	if (HelperPath.IsEmpty())
+	{
+		UE_LOG(
+			LogWebNative,
+			Warning,
+			TEXT("WebNativeBrowser: deferred cleanup was needed but the Helper executable was not found."));
+		return;
+	}
+
+	FString Arguments = FString::Printf(
+		TEXT("--webnative-cleanup-owner-pid=%u"),
+		FPlatformProcess::GetCurrentProcessId());
+	if (bCacheStillExists)
+	{
+		Arguments += FString::Printf(
+			TEXT(" --webnative-cleanup-cache=\"%s\""),
+			*CacheDirectory);
+	}
+	if (bLogStillExists)
+	{
+		Arguments += FString::Printf(
+			TEXT(" --webnative-cleanup-log=\"%s\""),
+			*LogDirectory);
+	}
+
+	uint32 CleanupProcessId = 0;
+	FProcHandle CleanupProcess = FPlatformProcess::CreateProc(
+		*HelperPath,
+		*Arguments,
+		true,
+		true,
+		true,
+		&CleanupProcessId,
+		0,
+		nullptr,
+		nullptr);
+	if (!CleanupProcess.IsValid())
+	{
+		UE_LOG(
+			LogWebNative,
+			Warning,
+			TEXT("WebNativeBrowser: failed to launch deferred cleanup Helper for instance %s."),
+			*MultiOpenInstanceId);
+		return;
+	}
+
+	FPlatformProcess::CloseProc(CleanupProcess);
+	UE_LOG(
+		LogWebNative,
+		Display,
+		TEXT("WebNativeBrowser: launched deferred cleanup Helper pid=%u for instance %s."),
+		CleanupProcessId,
+		*MultiOpenInstanceId);
+}
+
+bool FWebNativeBrowserModule::DeleteInstanceDirectoryWithRetry(
+	const FString& Directory,
+	const TCHAR* DirectoryType) const
+{
+	FString NormalizedDirectory = FPaths::ConvertRelativePathToFull(Directory);
+	FString NormalizedSavedRoot = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir());
+	FPaths::NormalizeDirectoryName(NormalizedDirectory);
+	FPaths::NormalizeDirectoryName(NormalizedSavedRoot);
+
+	const FString SavedRootPrefix = NormalizedSavedRoot + TEXT("/");
+#if PLATFORM_WINDOWS
+	const ESearchCase::Type PathSearchCase = ESearchCase::IgnoreCase;
+#else
+	const ESearchCase::Type PathSearchCase = ESearchCase::CaseSensitive;
+#endif
+	if (!NormalizedDirectory.StartsWith(SavedRootPrefix, PathSearchCase))
+	{
+		UE_LOG(
+			LogWebNative,
+			Error,
+			TEXT("WebNativeBrowser: refused to delete %s directory outside Saved: %s"),
+			DirectoryType,
+			*NormalizedDirectory);
+		return false;
+	}
+
+	if (!FPaths::DirectoryExists(NormalizedDirectory))
+	{
+		UE_LOG(
+			LogWebNative,
+			Display,
+			TEXT("WebNativeBrowser: %s directory already absent for instance %s: %s"),
+			DirectoryType,
+			*MultiOpenInstanceId,
+			*NormalizedDirectory);
+		return true;
+	}
+
+	constexpr int32 MaxDeleteAttempts = 5;
+	for (int32 Attempt = 1; Attempt <= MaxDeleteAttempts; ++Attempt)
+	{
+		const bool bDeleteReportedSuccess =
+			IFileManager::Get().DeleteDirectory(*NormalizedDirectory, false, true);
+		if (bDeleteReportedSuccess || !FPaths::DirectoryExists(NormalizedDirectory))
+		{
+			UE_LOG(
+				LogWebNative,
+				Display,
+				TEXT("WebNativeBrowser: removed %s directory for instance %s on attempt %d: %s"),
+				DirectoryType,
+				*MultiOpenInstanceId,
+				Attempt,
+				*NormalizedDirectory);
+			return true;
+		}
+
+		if (Attempt < MaxDeleteAttempts)
+		{
+			FPlatformProcess::Sleep(0.05f * Attempt);
+		}
+	}
+
+	UE_LOG(
+		LogWebNative,
+		Warning,
+		TEXT("WebNativeBrowser: failed to remove %s directory for instance %s after %d attempts: %s"),
+		DirectoryType,
+		*MultiOpenInstanceId,
+		MaxDeleteAttempts,
+		*NormalizedDirectory);
+	return false;
 }
 
 void FWebNativeBrowserModule::KillResidualCefSubprocesses() const
@@ -1469,7 +1753,9 @@ void FWebNativeBrowserModule::LoadRuntimeOptionsFromConfig()
 	}
 
 	bRuntimeOptionsLoaded = true;
-	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: runtime options loaded: offgpu=%d, touch_events=%d, keyboard_f5=%d, ctrl_scale=%d, cefcore='%s', cef_args='%s'."),
+	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: runtime options loaded: clear_cache=%d, clear_log=%d, offgpu=%d, touch_events=%d, keyboard_f5=%d, ctrl_scale=%d, cefcore='%s', cef_args='%s'."),
+		RuntimeOptions.bClearCache ? 1 : 0,
+		RuntimeOptions.bClearLog ? 1 : 0,
 		RuntimeOptions.bOffGpu ? 1 : 0,
 		RuntimeOptions.bTouch ? 1 : 0,
 		RuntimeOptions.bKeyboardF5 ? 1 : 0,
@@ -1638,6 +1924,11 @@ bool FWebNativeBrowserModule::EnsureCefInitialized()
 {
 #if WITH_WN
 	LoadRuntimeOptionsFromConfig();
+	if (bCefShutdownRequested)
+	{
+		UE_LOG(LogWebNative, Verbose, TEXT("WebNativeBrowser: CEF initialization rejected because shutdown has started."));
+		return false;
+	}
 	if (bCefInitialized)
 	{
 		UE_LOG(LogWebNative, Verbose, TEXT("WebNativeBrowser: EnsureCefInitialized() called, CEF already initialized."));
@@ -1752,10 +2043,7 @@ bool FWebNativeBrowserModule::EnsureCefInitialized()
 	const FString LocalesPath = FPaths::Combine(RuntimeDir, TEXT("locales"));
 	FString CachePath;
 	{
-		if (MultiOpenInstanceId.IsEmpty())
-		{
-			MultiOpenInstanceId = FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S"));
-		}
+		EnsureMultiOpenInstanceId();
 		CachePath = FPaths::ConvertRelativePathToFull(FPaths::Combine(
 			FPaths::ProjectSavedDir(),
 			*FString::Printf(TEXT("WebNativeCache_%s"), *MultiOpenInstanceId)));

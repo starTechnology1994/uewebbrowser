@@ -89,6 +89,49 @@ THIRD_PARTY_INCLUDES_END
 
 #include "WebNativeBrowserRHIHelper.h"
 
+#if WITH_WN
+// Track the actual CEF browser lifetime instead of only the Slate widget
+// lifetime. CloseBrowser() is asynchronous, and CefShutdown() must not run
+// until every browser has completed OnBeforeClose().
+static TMap<int32, CefRefPtr<CefBrowser>> GTrackedCefBrowsers;
+static FCriticalSection GTrackedCefBrowsersLock;
+static bool GClosingAllCefBrowsers = false;
+
+static void TrackCefBrowser(const CefRefPtr<CefBrowser>& Browser)
+{
+	if (!Browser)
+	{
+		return;
+	}
+
+	bool bCloseImmediately = false;
+	{
+		FScopeLock Lock(&GTrackedCefBrowsersLock);
+		GTrackedCefBrowsers.Add(Browser->GetIdentifier(), Browser);
+		bCloseImmediately = GClosingAllCefBrowsers;
+	}
+
+	// A CreateBrowser request may complete asynchronously after UE has already
+	// started its exit sequence. Close such a late browser immediately so it
+	// cannot keep CefShutdown waiting.
+	if (bCloseImmediately && Browser->IsValid())
+	{
+		Browser->GetHost()->CloseBrowser(true);
+	}
+}
+
+static void UntrackCefBrowser(const CefRefPtr<CefBrowser>& Browser)
+{
+	if (!Browser)
+	{
+		return;
+	}
+
+	FScopeLock Lock(&GTrackedCefBrowsersLock);
+	GTrackedCefBrowsers.Remove(Browser->GetIdentifier());
+}
+#endif
+
 #if PLATFORM_LINUX
 // ---- In-process message bridge (single-process mode) ----
 // Defined OUTSIDE the anonymous namespace so they have external linkage
@@ -111,12 +154,6 @@ void WNBUnregisterBrowserImpl(void* Browser)
 	GBrowserToImplMap.Remove(Browser);
 }
 
-WNBImplHandle WNBLookupImplByBrowser(void* Browser)
-{
-	FScopeLock Lock(&GBrowserToImplMapLock);
-	const WNBImplHandle* Found = GBrowserToImplMap.Find(Browser);
-	return Found ? *Found : nullptr;
-}
 #endif // PLATFORM_LINUX
 
 #if WITH_WN
@@ -131,6 +168,7 @@ constexpr uint32 WNSharedBatchVersion = 1;
 constexpr uint32 WNUEToJSBatchMagic = 0x4A534255; // UBJS
 constexpr uint32 WNUEToJSBatchVersion = 1;
 constexpr size_t WNUEToJSMaxBatchBytes = 64ull * 1024ull * 1024ull;
+constexpr int32 WNUEToJSMaxBatchMessages = 20000;
 
 static std::string WNBFStringToUtf8(const FString& Value)
 {
@@ -354,7 +392,7 @@ static bool WNBBuildLinuxBatchScriptChunks(
 	return true;
 }
 
-// WNBEnqueueMessagesBatchDirect is implemented after FImpl is defined.
+// WNBTryEnqueueMessagesBatchForBrowser is implemented after FImpl is defined.
 #endif // PLATFORM_LINUX
 
 	// CEF 138's CefFileDialogCallbackImpl posts a raw `this` pointer when
@@ -1148,6 +1186,7 @@ public:
 
 	virtual void OnAfterCreated(CefRefPtr<CefBrowser> InBrowser) override
 	{
+		TrackCefBrowser(InBrowser);
 		FScopeLock Lock(&OwnerLock);
 		if (Owner)
 		{
@@ -1157,6 +1196,7 @@ public:
 
 	virtual void OnBeforeClose(CefRefPtr<CefBrowser> InBrowser) override
 	{
+		UntrackCefBrowser(InBrowser);
 		FScopeLock Lock(&OwnerLock);
 		if (Owner)
 		{
@@ -1292,6 +1332,7 @@ public:
 
 	virtual void OnAfterCreated(CefRefPtr<CefBrowser> InBrowser) override
 	{
+		TrackCefBrowser(InBrowser);
 		{
 			FScopeLock Lock(&BrowserLock);
 			Browser = InBrowser;
@@ -1310,6 +1351,7 @@ public:
 
 	virtual void OnBeforeClose(CefRefPtr<CefBrowser> InBrowser) override
 	{
+		UntrackCefBrowser(InBrowser);
 		{
 			FScopeLock Lock(&BrowserLock);
 			if (Browser && Browser->IsSame(InBrowser))
@@ -1523,7 +1565,8 @@ struct FWebNativeDevToolsWindow final : public TSharedFromThis<FWebNativeDevTool
 
 bool ReadUInt32FromBytes(const uint8*& Cursor, const uint8* End, uint32& OutValue)
 {
-	if (!Cursor || Cursor + sizeof(uint32) > End)
+	if (!Cursor || !End || Cursor > End
+		|| static_cast<size_t>(End - Cursor) < sizeof(uint32))
 	{
 		return false;
 	}
@@ -2430,8 +2473,45 @@ struct SWebNativeBrowser::FImpl final
 
 	void DetachOwner()
 	{
-		Owner = nullptr;
+		// Stop every producer before releasing the widget-owned render
+		// resources. Producers check this flag again while holding their queue
+		// lock, so no message/frame can be appended after the reset below.
+		bClosing.Store(true);
+		{
+			FScopeLock Lock(&OwnerLock);
+			Owner = nullptr;
+		}
+
 		OnMessage.Unbind();
+		OnLoadStateChanged.Unbind();
+		OnUrlChanged.Unbind();
+		OnBeforePopupDelegate.Unbind();
+		OnLoadEndDelegate.Unbind();
+
+		{
+			FScopeLock Lock(&MessageQueueLock);
+			PendingMessages.Reset();
+			PendingMessageReadIndex = 0;
+		}
+		{
+			FScopeLock Lock(&OutgoingMessageLock);
+			OutgoingMessages.Reset();
+		}
+		{
+			FScopeLock Lock(&FrameLock);
+			PendingFrame.Reset();
+			PendingDirtyRects.Reset();
+			PendingWidth = 0;
+			PendingHeight = 0;
+			CpuViewFrame.Reset();
+			CpuViewWidth = 0;
+			CpuViewHeight = 0;
+			CpuPopupFrame.Reset();
+			CpuPopupWidth = 0;
+			CpuPopupHeight = 0;
+			bCpuPopupVisible = false;
+			bHasPendingFrame = false;
+		}
 		DestroyTextInputContext();
 	}
 
@@ -2695,16 +2775,30 @@ struct SWebNativeBrowser::FImpl final
 
 	void SendMessageToJavaScript(const FString& FunctionName, const FString& MessageBody)
 	{
+		if (bClosing.Load())
+		{
+			return;
+		}
+
 		FScopeLock Lock(&OutgoingMessageLock);
+		if (bClosing.Load())
+		{
+			return;
+		}
 		OutgoingMessages.Emplace(FunctionName, MessageBody);
 	}
 
 	void FlushMessagesToJS()
 	{
+		if (bClosing.Load())
+		{
+			return;
+		}
+
 		TArray<TPair<FString, FString>> Messages;
 		{
 			FScopeLock Lock(&OutgoingMessageLock);
-			if (OutgoingMessages.Num() == 0)
+			if (bClosing.Load() || OutgoingMessages.Num() == 0)
 			{
 				return;
 			}
@@ -2712,37 +2806,55 @@ struct SWebNativeBrowser::FImpl final
 			OutgoingMessages.Reset();
 		}
 
+		CefRefPtr<CefFrame> MainFrame = Browser ? Browser->GetMainFrame() : nullptr;
+		if (!MainFrame)
+		{
+			// Browser creation is asynchronous. Keep messages queued until its
+			// main frame exists, and prepend them ahead of messages produced
+			// concurrently after the snapshot above.
+			FScopeLock Lock(&OutgoingMessageLock);
+			if (bClosing.Load())
+			{
+				return;
+			}
+			TArray<TPair<FString, FString>> NewerMessages = MoveTemp(OutgoingMessages);
+			OutgoingMessages = MoveTemp(Messages);
+			OutgoingMessages.Reserve(OutgoingMessages.Num() + NewerMessages.Num());
+			for (TPair<FString, FString>& NewerMessage : NewerMessages)
+			{
+				OutgoingMessages.Add(MoveTemp(NewerMessage));
+			}
+			return;
+		}
+
 		if (Messages.Num() == 1)
 		{
 			// 单条消息走简单 IPC，避免共享内存开销
-			if (Browser && Browser->GetMainFrame())
-			{
 #if PLATFORM_LINUX
-				if (FWebNativeBrowserModule::Get().GetRuntimeOptions().bLinuxSingleProcess)
-				{
-					// 单进程：绕过 SendProcessMessage（Mojo IPC 不可用），直接执行 JS
-					const std::string NameUtf8 = WNBFStringToUtf8(Messages[0].Key);
-					const std::string BodyUtf8 = WNBFStringToUtf8(Messages[0].Value);
-					const std::string Script = WNBMakeDispatchScriptLocal(NameUtf8, BodyUtf8);
-					Browser->GetMainFrame()->ExecuteJavaScript(Script, Browser->GetMainFrame()->GetURL(), 0);
-				}
-				else
-				{
-					// 多进程：走 IPC 发送到 Helper 子进程
-					CefRefPtr<CefProcessMessage> Message = CefProcessMessage::Create(WNNativeMessageUEToJs);
-					CefRefPtr<CefListValue> Arguments = Message->GetArgumentList();
-					Arguments->SetString(0, WNBFStringToUtf8(Messages[0].Key));
-					Arguments->SetString(1, WNBFStringToUtf8(Messages[0].Value));
-					Browser->GetMainFrame()->SendProcessMessage(PID_RENDERER, Message);
-				}
-#else
+			if (FWebNativeBrowserModule::Get().GetRuntimeOptions().bLinuxSingleProcess)
+			{
+				// 单进程：绕过 SendProcessMessage（Mojo IPC 不可用），直接执行 JS
+				const std::string NameUtf8 = WNBFStringToUtf8(Messages[0].Key);
+				const std::string BodyUtf8 = WNBFStringToUtf8(Messages[0].Value);
+				const std::string Script = WNBMakeDispatchScriptLocal(NameUtf8, BodyUtf8);
+				MainFrame->ExecuteJavaScript(Script, MainFrame->GetURL(), 0);
+			}
+			else
+			{
+				// 多进程：走 IPC 发送到 Helper 子进程
 				CefRefPtr<CefProcessMessage> Message = CefProcessMessage::Create(WNNativeMessageUEToJs);
 				CefRefPtr<CefListValue> Arguments = Message->GetArgumentList();
 				Arguments->SetString(0, WNBFStringToUtf8(Messages[0].Key));
 				Arguments->SetString(1, WNBFStringToUtf8(Messages[0].Value));
-				Browser->GetMainFrame()->SendProcessMessage(PID_RENDERER, Message);
-#endif
+				MainFrame->SendProcessMessage(PID_RENDERER, Message);
 			}
+#else
+			CefRefPtr<CefProcessMessage> Message = CefProcessMessage::Create(WNNativeMessageUEToJs);
+			CefRefPtr<CefListValue> Arguments = Message->GetArgumentList();
+			Arguments->SetString(0, WNBFStringToUtf8(Messages[0].Key));
+			Arguments->SetString(1, WNBFStringToUtf8(Messages[0].Value));
+			MainFrame->SendProcessMessage(PID_RENDERER, Message);
+#endif
 		}
 		else
 		{
@@ -2750,117 +2862,163 @@ struct SWebNativeBrowser::FImpl final
 			if (FWebNativeBrowserModule::Get().GetRuntimeOptions().bLinuxSingleProcess)
 			{
 				// 单进程：直接在主帧上执行批量 JS 脚本
-				if (Browser && Browser->GetMainFrame())
+				const std::string FrameUrl = MainFrame->GetURL();
+				std::vector<std::string> BatchScripts;
+				if (WNBBuildLinuxBatchScriptChunks(Messages, BatchScripts))
 				{
-					CefRefPtr<CefFrame> MainFrame = Browser->GetMainFrame();
-					const std::string FrameUrl = MainFrame->GetURL();
-					std::vector<std::string> BatchScripts;
-					if (WNBBuildLinuxBatchScriptChunks(Messages, BatchScripts))
+					for (const std::string& Script : BatchScripts)
 					{
-						for (const std::string& Script : BatchScripts)
-						{
-							MainFrame->ExecuteJavaScript(Script, FrameUrl, 0);
-						}
+						MainFrame->ExecuteJavaScript(Script, FrameUrl, 0);
 					}
-					else
+				}
+				else
+				{
+					// Oversized payload fallback: preserve every message and its
+					// ordering rather than dropping the batch.
+					for (const TPair<FString, FString>& Message : Messages)
 					{
-						// Oversized payload fallback: preserve every message and its
-						// ordering rather than dropping the batch.
-						for (const TPair<FString, FString>& Message : Messages)
-						{
-							const std::string NameUtf8 = WNBFStringToUtf8(Message.Key);
-							const std::string BodyUtf8 = WNBFStringToUtf8(Message.Value);
-							const std::string Script = WNBMakeDispatchScriptLocal(NameUtf8, BodyUtf8);
-							MainFrame->ExecuteJavaScript(Script, FrameUrl, 0);
-						}
+						const std::string NameUtf8 = WNBFStringToUtf8(Message.Key);
+						const std::string BodyUtf8 = WNBFStringToUtf8(Message.Value);
+						const std::string Script = WNBMakeDispatchScriptLocal(NameUtf8, BodyUtf8);
+						MainFrame->ExecuteJavaScript(Script, FrameUrl, 0);
 					}
 				}
 			}
 			else
 			{
 				// 多进程：走共享内存批量路径
-				SendMessageToJavaScriptBatch(Messages);
+				SendMessageToJavaScriptBatch(MainFrame, Messages);
 			}
 #else
 			// 多条消息走共享内存批量路径
-			SendMessageToJavaScriptBatch(Messages);
+			SendMessageToJavaScriptBatch(MainFrame, Messages);
 #endif
 		}
 	}
 
-	void SendMessageToJavaScriptBatch(const TArray<TPair<FString, FString>>& Messages)
+	void SendMessageToJavaScriptBatch(
+		const CefRefPtr<CefFrame>& MainFrame,
+		const TArray<TPair<FString, FString>>& Messages)
 	{
-		if (!Browser || !Browser->GetMainFrame() || Messages.Num() == 0)
+		if (!MainFrame || Messages.Num() == 0)
 		{
-			// UE_LOG(LogWebNative, Warning, TEXT("[UE→JS Batch] Abort: Browser=%s Frame=%s Count=%d"),
-			// 	Browser ? TEXT("OK") : TEXT("null"),
-			// 	(Browser && Browser->GetMainFrame()) ? TEXT("OK") : TEXT("null"),
-			// 	Messages.Num());
 			return;
 		}
 
-		const int32 Count = Messages.Num();
+		constexpr size_t HeaderBytes = sizeof(uint32) * 3;
+		constexpr size_t EntryHeaderBytes = sizeof(uint32) * 2;
+		TArray<std::string> ChunkNames;
+		TArray<std::string> ChunkBodies;
+		ChunkNames.Reserve(FMath::Min(Messages.Num(), WNUEToJSMaxBatchMessages));
+		ChunkBodies.Reserve(FMath::Min(Messages.Num(), WNUEToJSMaxBatchMessages));
+		size_t ChunkBytes = HeaderBytes;
 
-		// 计算总字节数: Magic(4) + Version(4) + Count(4) + 每条[NameLen(4) + BodyLen(4) + Name + Body]
-		size_t TotalBytes = sizeof(uint32) * 3;
-		TArray<std::string> Utf8Names;
-		TArray<std::string> Utf8Bodies;
-		Utf8Names.Reserve(Count);
-		Utf8Bodies.Reserve(Count);
-
-		for (int32 i = 0; i < Count; ++i)
+		auto SendSingleFallback = [&MainFrame](const std::string& Name, const std::string& Body)
 		{
-			std::string NameUtf8 = WNBFStringToUtf8(Messages[i].Key);
-			std::string BodyUtf8 = WNBFStringToUtf8(Messages[i].Value);
-			TotalBytes += sizeof(uint32) * 2 + NameUtf8.size() + BodyUtf8.size();
-			if (TotalBytes > WNUEToJSMaxBatchBytes)
+			CefRefPtr<CefProcessMessage> Message = CefProcessMessage::Create(WNNativeMessageUEToJs);
+			CefRefPtr<CefListValue> Arguments = Message->GetArgumentList();
+			Arguments->SetString(0, Name);
+			Arguments->SetString(1, Body);
+			MainFrame->SendProcessMessage(PID_RENDERER, Message);
+		};
+
+		auto SendChunk = [&]()
+		{
+			const int32 Count = ChunkNames.Num();
+			if (Count == 0)
 			{
 				return;
 			}
-			Utf8Names.Add(MoveTemp(NameUtf8));
-			Utf8Bodies.Add(MoveTemp(BodyUtf8));
-		}
 
-		CefRefPtr<CefSharedProcessMessageBuilder> Builder =
-			CefSharedProcessMessageBuilder::Create(WNNativeMessageUEToJsBatch, TotalBytes);
-		if (!Builder || !Builder->IsValid() || Builder->Size() != TotalBytes || !Builder->Memory())
-		{
-			return;
-		}
-
-		uint8* DataPtr = static_cast<uint8*>(Builder->Memory());
-		WriteUInt32ToBytes(DataPtr, WNUEToJSBatchMagic);
-		WriteUInt32ToBytes(DataPtr, WNUEToJSBatchVersion);
-		WriteUInt32ToBytes(DataPtr, static_cast<uint32>(Count));
-
-		for (int32 i = 0; i < Count; ++i)
-		{
-			const std::string& Name = Utf8Names[i];
-			const std::string& Body = Utf8Bodies[i];
-			WriteUInt32ToBytes(DataPtr, static_cast<uint32>(Name.size()));
-			WriteUInt32ToBytes(DataPtr, static_cast<uint32>(Body.size()));
-			if (!Name.empty())
+			CefRefPtr<CefSharedProcessMessageBuilder> Builder =
+				CefSharedProcessMessageBuilder::Create(WNNativeMessageUEToJsBatch, ChunkBytes);
+			if (!Builder || !Builder->IsValid() || Builder->Size() != ChunkBytes || !Builder->Memory())
 			{
-				FMemory::Memcpy(DataPtr, Name.data(), Name.size());
-				DataPtr += Name.size();
+				for (int32 Index = 0; Index < Count; ++Index)
+				{
+					SendSingleFallback(ChunkNames[Index], ChunkBodies[Index]);
+				}
+				ChunkNames.Reset();
+				ChunkBodies.Reset();
+				ChunkBytes = HeaderBytes;
+				return;
 			}
-			if (!Body.empty())
+
+			uint8* DataPtr = static_cast<uint8*>(Builder->Memory());
+			WriteUInt32ToBytes(DataPtr, WNUEToJSBatchMagic);
+			WriteUInt32ToBytes(DataPtr, WNUEToJSBatchVersion);
+			WriteUInt32ToBytes(DataPtr, static_cast<uint32>(Count));
+
+			for (int32 Index = 0; Index < Count; ++Index)
 			{
-				FMemory::Memcpy(DataPtr, Body.data(), Body.size());
-				DataPtr += Body.size();
+				const std::string& Name = ChunkNames[Index];
+				const std::string& Body = ChunkBodies[Index];
+				WriteUInt32ToBytes(DataPtr, static_cast<uint32>(Name.size()));
+				WriteUInt32ToBytes(DataPtr, static_cast<uint32>(Body.size()));
+				if (!Name.empty())
+				{
+					FMemory::Memcpy(DataPtr, Name.data(), Name.size());
+					DataPtr += Name.size();
+				}
+				if (!Body.empty())
+				{
+					FMemory::Memcpy(DataPtr, Body.data(), Body.size());
+					DataPtr += Body.size();
+				}
 			}
+
+			CefRefPtr<CefProcessMessage> OutMessage = Builder->Build();
+			if (!OutMessage)
+			{
+				// Shared-memory finalization can fail under memory pressure.
+				// Preserve the exact order by retrying this chunk on the
+				// established single-message IPC path.
+				for (int32 Index = 0; Index < Count; ++Index)
+				{
+					SendSingleFallback(ChunkNames[Index], ChunkBodies[Index]);
+				}
+			}
+			else
+			{
+				MainFrame->SendProcessMessage(PID_RENDERER, OutMessage);
+			}
+
+			ChunkNames.Reset();
+			ChunkBodies.Reset();
+			ChunkBytes = HeaderBytes;
+		};
+
+		for (const TPair<FString, FString>& Message : Messages)
+		{
+			std::string NameUtf8 = WNBFStringToUtf8(Message.Key);
+			std::string BodyUtf8 = WNBFStringToUtf8(Message.Value);
+
+			const bool bLengthsFitWireFormat =
+				NameUtf8.size() <= static_cast<size_t>(MAX_uint32)
+				&& BodyUtf8.size() <= static_cast<size_t>(MAX_uint32);
+			const size_t EntryBytes = bLengthsFitWireFormat
+				? EntryHeaderBytes + NameUtf8.size() + BodyUtf8.size()
+				: WNUEToJSMaxBatchBytes + 1;
+
+			if (!bLengthsFitWireFormat || EntryBytes > WNUEToJSMaxBatchBytes - HeaderBytes)
+			{
+				SendChunk();
+				SendSingleFallback(NameUtf8, BodyUtf8);
+				continue;
+			}
+
+			if (ChunkNames.Num() >= WNUEToJSMaxBatchMessages
+				|| EntryBytes > WNUEToJSMaxBatchBytes - ChunkBytes)
+			{
+				SendChunk();
+			}
+
+			ChunkBytes += EntryBytes;
+			ChunkNames.Add(MoveTemp(NameUtf8));
+			ChunkBodies.Add(MoveTemp(BodyUtf8));
 		}
 
-		CefRefPtr<CefProcessMessage> OutMsg = Builder->Build();
-		if (OutMsg)
-		{
-			Browser->GetMainFrame()->SendProcessMessage(PID_RENDERER, OutMsg);
-			// UE_LOG(LogWebNative, Log, TEXT("[UE→JS Batch] Sent %d messages via shared memory OK"), Count);
-		}
-		// else
-		// {
-		// 	UE_LOG(LogWebNative, Warning, TEXT("[UE→JS Batch] Build() returned null for %d messages"), Count);
-		// }
+		SendChunk();
 	}
 
 	void SendMessageToJavaScriptOnGameThread(FString FunctionName, FString MessageBody)
@@ -2991,13 +3149,15 @@ struct SWebNativeBrowser::FImpl final
 
 	bool HandleSharedBatchMessage(CefRefPtr<CefProcessMessage> Message)
 	{
-		if (!Message)
+		if (!Message || bClosing.Load())
 		{
 			return true;
 		}
 
 		CefRefPtr<CefSharedMemoryRegion> Region = Message->GetSharedMemoryRegion();
-		if (!Region || !Region->IsValid() || !Region->Memory() || Region->Size() < sizeof(uint32) * 3)
+		if (!Region || !Region->IsValid() || !Region->Memory()
+			|| Region->Size() < sizeof(uint32) * 3
+			|| Region->Size() > WNUEToJSMaxBatchBytes)
 		{
 			return true;
 		}
@@ -3035,14 +3195,14 @@ struct SWebNativeBrowser::FImpl final
 			uint32 BodyLength = 0;
 			if (!ReadUInt32FromBytes(ReadPtr, End, NameLength)
 				|| !ReadUInt32FromBytes(ReadPtr, End, BodyLength)
-				|| ReadPtr + NameLength > End)
+				|| static_cast<size_t>(NameLength) > static_cast<size_t>(End - ReadPtr))
 			{
 				return true;
 			}
 
 			const uint8* const NameData = ReadPtr;
 			ReadPtr += NameLength;
-			if (ReadPtr + BodyLength > End)
+			if (static_cast<size_t>(BodyLength) > static_cast<size_t>(End - ReadPtr))
 			{
 				return true;
 			}
@@ -3062,6 +3222,10 @@ struct SWebNativeBrowser::FImpl final
 			// Appending in decoded order preserves the exact JavaScript send
 			// order, while game-thread dispatch remains unchanged.
 			FScopeLock Lock(&MessageQueueLock);
+			if (bClosing.Load())
+			{
+				return true;
+			}
 			PendingMessages.Reserve(PendingMessages.Num() + DecodedMessages.Num());
 			for (FQueuedMessage& DecodedMessage : DecodedMessages)
 			{
@@ -3076,18 +3240,27 @@ struct SWebNativeBrowser::FImpl final
 
 	void EnqueueMessage(FString&& FunctionName, FString&& MessageBody)
 	{
+		if (bClosing.Load())
+		{
+			return;
+		}
+
 		FScopeLock Lock(&MessageQueueLock);
+		if (bClosing.Load())
+		{
+			return;
+		}
 		PendingMessages.Emplace(MoveTemp(FunctionName), MoveTemp(MessageBody));
 	}
 
 #if PLATFORM_LINUX
 	// Static helper: performs batch enqueue with a single lock acquisition.
-	// Called by the external WNBEnqueueMessagesBatchDirect bridge function.
+	// Called by the external WNBTryEnqueueMessagesBatchForBrowser bridge.
 	static void StaticBatchEnqueue(WNBImplHandle InImpl,
 		const std::vector<std::pair<std::string, std::string>>& Messages)
 	{
 		FImpl* P = static_cast<FImpl*>(InImpl);
-		if (!P) return;
+		if (!P || P->bClosing.Load()) return;
 		TArray<FString> Names, Bodies;
 		Names.Reserve(static_cast<int32>(Messages.size()));
 		Bodies.Reserve(static_cast<int32>(Messages.size()));
@@ -3101,6 +3274,7 @@ struct SWebNativeBrowser::FImpl final
 				Pair.second.size()));
 		}
 		FScopeLock Lock(&P->MessageQueueLock);
+		if (P->bClosing.Load()) return;
 		for (int32 i = 0; i < Names.Num(); ++i)
 		{
 			P->PendingMessages.Emplace(MoveTemp(Names[i]), MoveTemp(Bodies[i]));
@@ -3110,10 +3284,19 @@ struct SWebNativeBrowser::FImpl final
 
 	void DrainQueuedMessages(int32 MaxMessages)
 	{
+		if (bClosing.Load())
+		{
+			return;
+		}
+
 		MaxMessages = FMath::Max(1, MaxMessages);
 		TArray<FQueuedMessage> MessagesToDispatch;
 		{
 			FScopeLock Lock(&MessageQueueLock);
+			if (bClosing.Load())
+			{
+				return;
+			}
 			const int32 AvailableMessages = PendingMessages.Num() - PendingMessageReadIndex;
 			const int32 DispatchCount = FMath::Min(MaxMessages, AvailableMessages);
 			if (DispatchCount <= 0)
@@ -4500,7 +4683,16 @@ if(f)f.style.width=d.percent+'%%';
 
 	virtual void OnAfterCreated(CefRefPtr<CefBrowser> InBrowser) override
 	{
+		TrackCefBrowser(InBrowser);
 		Browser = InBrowser;
+		if (bClosing.Load())
+		{
+			// CefBrowserHost::CreateBrowser is asynchronous. The Slate widget
+			// may already have been released before this callback arrives.
+			// Never register or expose such a late browser; close it immediately.
+			InBrowser->GetHost()->CloseBrowser(true);
+			return;
+		}
 #if PLATFORM_LINUX
 		// Register in the global bridge so the V8 handler can find this FImpl
 		// and directly enqueue JS->UE messages (bypassing broken SendProcessMessage).
@@ -4539,6 +4731,8 @@ if(f)f.style.width=d.percent+'%%';
 
 	virtual void OnBeforeClose(CefRefPtr<CefBrowser> InBrowser) override
 	{
+		bClosing.Store(true);
+		UntrackCefBrowser(InBrowser);
 		if (Browser && Browser->IsSame(InBrowser))
 		{
 #if PLATFORM_LINUX
@@ -4635,7 +4829,7 @@ if(f)f.style.width=d.percent+'%%';
 
 	virtual bool OnProcessMessageReceived(CefRefPtr<CefBrowser> InBrowser, CefRefPtr<CefFrame> Frame, CefProcessId SourceProcess, CefRefPtr<CefProcessMessage> Message) override
 	{
-		if (!Message)
+		if (!Message || bClosing.Load())
 		{
 			return false;
 		}
@@ -4801,7 +4995,7 @@ if(f)f.style.width=d.percent+'%%';
 
 	virtual void OnPaint(CefRefPtr<CefBrowser> InBrowser, PaintElementType Type, const RectList& DirtyRects, const void* Buffer, int Width, int Height) override
 	{
-		if (!Buffer || Width <= 0 || Height <= 0)
+		if (bClosing.Load() || !Buffer || Width <= 0 || Height <= 0)
 		{
 			return;
 		}
@@ -4866,8 +5060,11 @@ if(f)f.style.width=d.percent+'%%';
 
 	virtual void OnAcceleratedPaint(CefRefPtr<CefBrowser> InBrowser, PaintElementType Type, const RectList& DirtyRects, const CefAcceleratedPaintInfo& Info) override
 	{
+		// DetachOwner waits for an in-flight callback to leave this scope
+		// before SWebNativeBrowser releases its RHI textures and RHIHelper.
+		FScopeLock OwnerGuard(&OwnerLock);
 #if PLATFORM_WINDOWS
-		if (Type != PET_VIEW || !Owner)
+		if (bClosing.Load() || Type != PET_VIEW || !Owner)
 		{
 			return;
 		}
@@ -4964,7 +5161,7 @@ if(f)f.style.width=d.percent+'%%';
 		// hands us the file descriptors + DRM format modifier via the
 		// OnAcceleratedPaint callback. We copy these into the UE5 Slate texture
 		// through the Vulkan DMA-BUF import path (see WebNativeBrowserRHIHelper).
-		if (Type != PET_VIEW || !Owner)
+		if (bClosing.Load() || Type != PET_VIEW || !Owner)
 		{
 			return;
 		}
@@ -5252,6 +5449,8 @@ if(f)f.style.width=d.percent+'%%';
 	}
 
 	SWebNativeBrowser* Owner = nullptr;
+	FCriticalSection OwnerLock;
+	TAtomic<bool> bClosing{false};
 	FString InitialURL;
 	FString CurrentPageURL;
 	FIntPoint ViewSize;
@@ -5349,13 +5548,22 @@ if(f)f.style.width=d.percent+'%%';
 };
 
 #if PLATFORM_LINUX
-// Free function (external linkage) - called by V8 handler via WNBMessageBridge.h.
-// Delegates to FImpl::StaticBatchEnqueue (which has access to private members).
-void WNBEnqueueMessagesBatchDirect(
-	WNBImplHandle InImpl,
+// Keep the browser-to-implementation lock across both lookup and enqueue.
+// Widget teardown unregisters the browser under the same lock before its last
+// FImpl reference can be released, eliminating the raw-pointer lifetime gap.
+bool WNBTryEnqueueMessagesBatchForBrowser(
+	void* Browser,
 	const std::vector<std::pair<std::string, std::string>>& Messages)
 {
-	SWebNativeBrowser::FImpl::StaticBatchEnqueue(InImpl, Messages);
+	FScopeLock Lock(&GBrowserToImplMapLock);
+	const WNBImplHandle* Found = GBrowserToImplMap.Find(Browser);
+	if (!Found || !*Found)
+	{
+		return false;
+	}
+
+	SWebNativeBrowser::FImpl::StaticBatchEnqueue(*Found, Messages);
+	return true;
 }
 #endif
 
@@ -5615,6 +5823,80 @@ void SWebNativeBrowser::SetActiveBrowserHidden(bool bHidden)
 	{
 		WebView->Impl->SetHidden(bHidden);
 	}
+#endif
+}
+
+int32 SWebNativeBrowser::RequestCloseAllBrowsersForShutdown()
+{
+#if WITH_WN
+	// First detach every live Slate view. This closes both message directions,
+	// clears their pending queues, and waits for any in-flight accelerated
+	// paint callback before the widget may release its render resources.
+	TArray<TSharedPtr<SWebNativeBrowser>> WebViews;
+	{
+		FScopeLock Lock(&GAllWebViewsLock);
+		WebViews.Reserve(GAllWebViews.Num());
+		for (const TWeakPtr<SWebNativeBrowser>& WeakView : GAllWebViews)
+		{
+			if (TSharedPtr<SWebNativeBrowser> View = WeakView.Pin())
+			{
+				WebViews.Add(MoveTemp(View));
+			}
+		}
+		GAllWebViews.RemoveAll(
+			[](const TWeakPtr<SWebNativeBrowser>& WeakView)
+			{
+				return !WeakView.IsValid();
+			});
+	}
+	for (const TSharedPtr<SWebNativeBrowser>& View : WebViews)
+	{
+		View->CloseBrowser();
+	}
+	WebViews.Reset();
+
+	TArray<CefRefPtr<CefBrowser>> Browsers;
+	{
+		FScopeLock Lock(&GTrackedCefBrowsersLock);
+		GClosingAllCefBrowsers = true;
+		GTrackedCefBrowsers.GenerateValueArray(Browsers);
+	}
+
+	for (const CefRefPtr<CefBrowser>& Browser : Browsers)
+	{
+		if (Browser && Browser->IsValid())
+		{
+			Browser->GetHost()->CloseBrowser(true);
+		}
+	}
+	return Browsers.Num();
+#else
+	return 0;
+#endif
+}
+
+int32 SWebNativeBrowser::GetTrackedBrowserCount()
+{
+#if WITH_WN
+	FScopeLock Lock(&GTrackedCefBrowsersLock);
+	return GTrackedCefBrowsers.Num();
+#else
+	return 0;
+#endif
+}
+
+void SWebNativeBrowser::ClearTrackedBrowsersForShutdown()
+{
+#if WITH_WN
+	TArray<CefRefPtr<CefBrowser>> ReferencesToRelease;
+	{
+		FScopeLock Lock(&GTrackedCefBrowsersLock);
+		GTrackedCefBrowsers.GenerateValueArray(ReferencesToRelease);
+		GTrackedCefBrowsers.Empty();
+	}
+	// Keep copies while clearing the map so the last reference, if any, is
+	// never released while the tracking lock is held.
+	ReferencesToRelease.Empty();
 #endif
 }
 
@@ -7154,21 +7436,19 @@ bool SWebNativeBrowser::CopyAcceleratedFrame(void* SharedHandle, int32 InWidth, 
 		return false;
 	}
 
+	FScopeLock TextureGuard(&AcceleratedTextureLock);
+	if (!AcceleratedTexture || AcceleratedTextureSize != FIntPoint(InWidth, InHeight))
 	{
-		FScopeLock Lock(&AcceleratedTextureLock);
-		if (!AcceleratedTexture || AcceleratedTextureSize != FIntPoint(InWidth, InHeight))
+		PendingAcceleratedTextureSize = FIntPoint(InWidth, InHeight);
+		bOutRetryLater = true;
+		static bool bLogged2 = false;
+		if (!bLogged2)
 		{
-			PendingAcceleratedTextureSize = FIntPoint(InWidth, InHeight);
-			bOutRetryLater = true;
-			static bool bLogged2 = false;
-			if (!bLogged2)
-			{
-				bLogged2 = true;
-				UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: CopyAcceleratedFrame texture not ready: %dx%d (current size=%dx%d), requested resize"),
-					InWidth, InHeight, AcceleratedTextureSize.X, AcceleratedTextureSize.Y);
-			}
-			return false;
+			bLogged2 = true;
+			UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: CopyAcceleratedFrame texture not ready: %dx%d (current size=%dx%d), requested resize"),
+				InWidth, InHeight, AcceleratedTextureSize.X, AcceleratedTextureSize.Y);
 		}
+		return false;
 	}
 
 	const ERHIInterfaceType RHIType = GDynamicRHI ? GDynamicRHI->GetInterfaceType() : ERHIInterfaceType::Hidden;
@@ -7228,21 +7508,19 @@ bool SWebNativeBrowser::CopyAcceleratedFrame(const FWebNativeLinuxDmaBufFrame& F
 	//   2. If not, set PendingAcceleratedTextureSize → Tick calls CreateAcceleratedTexture.
 	//   3. If yes, call CopyDmaBufToTexture (mmap + RHIUpdateTexture2D).
 	FIntPoint ContentSize(InWidth, InHeight);
+	FScopeLock TextureGuard(&AcceleratedTextureLock);
+	if (!AcceleratedTexture || AcceleratedTextureSize != ContentSize)
 	{
-		FScopeLock Lock(&AcceleratedTextureLock);
-		if (!AcceleratedTexture || AcceleratedTextureSize != ContentSize)
+		PendingAcceleratedTextureSize = ContentSize;
+		bOutRetryLater = true;
+		static bool bLoggedOnce = false;
+		if (!bLoggedOnce)
 		{
-			PendingAcceleratedTextureSize = ContentSize;
-			bOutRetryLater = true;
-			static bool bLoggedOnce = false;
-			if (!bLoggedOnce)
-			{
-				bLoggedOnce = true;
-				UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: CopyAcceleratedFrame (Vulkan DMA-BUF) texture not ready: %dx%d (current size=%dx%d), requesting resize."),
-					InWidth, InHeight, AcceleratedTextureSize.X, AcceleratedTextureSize.Y);
-			}
-			return false;
+			bLoggedOnce = true;
+			UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: CopyAcceleratedFrame (Vulkan DMA-BUF) texture not ready: %dx%d (current size=%dx%d), requesting resize."),
+				InWidth, InHeight, AcceleratedTextureSize.X, AcceleratedTextureSize.Y);
 		}
+		return false;
 	}
 
 	// Plan D: upload DMA-BUF content into the persistent HOST_VISIBLE texture

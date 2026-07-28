@@ -66,9 +66,13 @@ public:
 	int32 GetRemoteDebuggingPort() const { return ActualRemoteDebuggingPort; }
 
 private:
+	void EnsureMultiOpenInstanceId();
 	void LoadRuntimeOptionsFromConfig();
 	void ShutdownCefRuntime();
 	void KillResidualCefSubprocesses() const;
+	void CleanupInstanceDirectories();
+	void LaunchDeferredInstanceCleanup() const;
+	bool DeleteInstanceDirectoryWithRetry(const FString& Directory, const TCHAR* DirectoryType) const;
 
 	FWebNativeBrowserRuntimeOptions RuntimeOptions;
 	bool bCefInitialized = false;

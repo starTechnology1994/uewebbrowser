@@ -116,6 +116,15 @@ public:
 	/** 控制活动浏览器实例的CEF渲染: bHidden=true停止渲染, bHidden=false恢复渲染 */
 	static void SetActiveBrowserHidden(bool bHidden);
 
+	/** Request closure of every CEF browser owned by this UE process. Returns the tracked count before closing. */
+	static int32 RequestCloseAllBrowsersForShutdown();
+
+	/** Number of CEF browsers that have not completed OnBeforeClose yet. */
+	static int32 GetTrackedBrowserCount();
+
+	/** Release shutdown-only tracking references before CefShutdown(). */
+	static void ClearTrackedBrowsersForShutdown();
+
 	virtual int32 OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements, int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const override;
 	virtual FVector2D ComputeDesiredSize(float LayoutScaleMultiplier) const override;
 	virtual void Tick(const FGeometry& AllottedGeometry, const double InCurrentTime, const float InDeltaTime) override;
@@ -146,7 +155,9 @@ public:
 private:
 #if PLATFORM_LINUX
 	// Allow the single-process bridge function to access FImpl.
-	friend void WNBEnqueueMessagesBatchDirect(WNBImplHandle, const std::vector<std::pair<std::string, std::string>>&);
+	friend bool WNBTryEnqueueMessagesBatchForBrowser(
+		void* Browser,
+		const std::vector<std::pair<std::string, std::string>>& Messages);
 #endif
 	struct FImpl;
 

@@ -34,9 +34,8 @@ using WNBImplHandle = void*;
 
 extern void WNBRegisterBrowserImpl(void* Browser, WNBImplHandle Impl);
 extern void WNBUnregisterBrowserImpl(void* Browser);
-extern WNBImplHandle WNBLookupImplByBrowser(void* Browser);
-extern void WNBEnqueueMessagesBatchDirect(
-	WNBImplHandle InImpl,
+extern bool WNBTryEnqueueMessagesBatchForBrowser(
+	void* Browser,
 	const std::vector<std::pair<std::string, std::string>>& Messages);
 
 #endif // PLATFORM_LINUX
