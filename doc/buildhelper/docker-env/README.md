@@ -1,6 +1,6 @@
 # CEF Linux 编译环境
 
-在任意安装了 Docker 的 Windows/Linux 机器上,从零还原与当前完全一致的 CEF 138 / Chromium 144.0.7559.255 编译环境。
+在任意安装了 Docker 的 Windows/Linux 机器上,从零还原与当前完全一致的 CEF 7559 / Chromium 144.0.7559.255 编译环境。
 
 ## 文件说明
 

@@ -732,10 +732,10 @@ ninja -C out/Release_GN_x64 -j8 cefsimple chrome_sandbox
 
 ### 10.5 自动化补丁脚本
 
-`Scripts/patch_video_consumer.py` — 使用 Python 精确替换 `SizeChanged()` 方法，附带验证步骤。
+`doc/buildhelper/patch_video_consumer.py` — 使用 Python 精确替换 `SizeChanged()` 方法，附带验证步骤。
 
 ```bash
-docker cp Scripts/patch_video_consumer.py fa-cef-build-v3:/tmp/
+docker cp doc/buildhelper/patch_video_consumer.py fa-cef-build-v3:/tmp/
 docker exec fa-cef-build-v3 python3 /tmp/patch_video_consumer.py
 ```
 

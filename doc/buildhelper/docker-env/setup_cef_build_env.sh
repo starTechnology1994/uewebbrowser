@@ -37,7 +37,7 @@ OUT_ARM64="${CHROMIUM_SRC}/out/Release_GN_arm64"
 FA_SDK="${WORK_ROOT}/fa_sdk"
 
 echo "============================================================"
-echo "CEF 138 / Chromium ${CHROMIUM_VERSION} 编译环境初始化"
+echo "CEF 7559 / Chromium ${CHROMIUM_VERSION} 编译环境初始化"
 echo "============================================================"
 echo "CEF commit:       ${CEF_COMMIT}"
 echo "Chromium commit:  ${CHROMIUM_COMMIT}"
