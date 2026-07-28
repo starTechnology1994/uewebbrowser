@@ -1139,13 +1139,22 @@ private:
 		// override individual switches (CEF's AppendSwitch is idempotent —
 		// the last value wins for switch-with-value, and duplicate boolean
 		// switches are ignored).
-		AppendCefArgs(CommandLine,
-			TEXT("disable-features=SitePerProcess,IsolateOrigins,OutOfBlinkCors,"
+		FString DisabledFeatures =
+			TEXT("SitePerProcess,IsolateOrigins,OutOfBlinkCors,"
 				 "BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights,"
 				 "PrivateNetworkAccessRespectPreflightResults,PrivateNetworkAccessPermissionPrompt,"
 				 "SameSiteByDefaultCookies,CookiesWithoutSameSiteMustBeSecure,SchemefulSameSite,"
 				 "ThirdPartyStoragePartitioning,PartitionedCookies,ThirdPartyCookiesDeprecationTrial,"
-				 "TrackingProtection3pcd"));
+				 "TrackingProtection3pcd");
+#if PLATFORM_LINUX
+		if (Options.bLinuxSingleProcess)
+		{
+			DisabledFeatures += TEXT(",NetworkService");
+		}
+#endif
+		CommandLine->AppendSwitchWithValue(
+			"disable-features",
+			std::string(TCHAR_TO_UTF8(*DisabledFeatures)));
 		AppendCefArgs(CommandLine, TEXT("disable-site-isolation-trials"));
 		AppendCefArgs(CommandLine, TEXT("disable-web-security"));
 		AppendCefArgs(CommandLine, TEXT("allow-file-access-from-files"));
@@ -1160,9 +1169,7 @@ private:
 		if (Options.bLinuxSingleProcess)
 		{
 			CommandLine->AppendSwitch("single-process");
-			AppendCefArgs(CommandLine, TEXT("disable-features=NetworkService"));
 		}
-		
 #endif
 
 		AppendCefArgs(CommandLine, Options.CefCoreArgs);
@@ -1859,7 +1866,7 @@ bool FWebNativeBrowserModule::EnsureCefInitialized()
 #else
 			const TCHAR* CefArchDir = TEXT("Linux/x86_64");
 #endif
-			FString CefLibDir = Plugin->GetBaseDir() / TEXT("Binaries/ThirdParty/CEF") / CefArchDir;
+			FString CefLibDir = FPaths::ConvertRelativePathToFull(Plugin->GetBaseDir() / TEXT("Binaries/ThirdParty/CEF") / CefArchDir);
 			FTCHARToUTF8 CefLibDirUtf8(*CefLibDir);
 			const char* Existing = getenv("LD_LIBRARY_PATH");
 			FString CefLdPath = CefLibDir;

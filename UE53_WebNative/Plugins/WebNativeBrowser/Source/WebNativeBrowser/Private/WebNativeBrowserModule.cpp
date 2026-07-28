@@ -1967,7 +1967,7 @@ bool FWebNativeBrowserModule::EnsureCefInitialized()
 #else
 			const TCHAR* CefArchDir = TEXT("Linux/x86_64");
 #endif
-			FString CefLibDir = Plugin->GetBaseDir() / TEXT("Binaries/ThirdParty/CEF") / CefArchDir;
+			FString CefLibDir = FPaths::ConvertRelativePathToFull(Plugin->GetBaseDir() / TEXT("Binaries/ThirdParty/CEF") / CefArchDir);
 			FTCHARToUTF8 CefLibDirUtf8(*CefLibDir);
 			const char* Existing = getenv("LD_LIBRARY_PATH");
 			FString CefLdPath = CefLibDir;

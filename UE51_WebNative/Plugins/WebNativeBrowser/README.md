@@ -548,6 +548,7 @@ allow_protected_media=true
 | `keyboard_f5`                  | bool | `false` | 允许 F5 键刷新网页                                                                                                                                                              |
 | `ctrl_scale`                   | bool | `false` | 允许 Ctrl + 鼠标滚轮缩放网页                                                                                                                                                    |
 | `gpu_shared_mutex_per_adapter` | bool | `true`  | 按 GPU 适配器限制 shared_texture 并发数（每物理 GPU 仅 1 个实例 GPU 加速，其余自动 CPU 降级）。设为`false` 允许所有实例直接 GPU 加速（NVIDIA 修复 D3D12 共享纹理 Bug 后使用） |
+| `linux_single_process`         | bool | `true`  | 仅 Linux：`true` 使用兼容性优先的单进程模式；`false` 使用 Helper 多进程模式。CEF 初始化后不能动态切换，修改后需要重启程序                                                        |
 
 ### 调试与性能
 
@@ -602,20 +603,31 @@ allow_protected_media=true
 > - `cefcore` → CEF 核心命令行，所有 CEF 子进程（GPU、网络、渲染等）共用
 > - `cef_args` → 仅传递给渲染进程（Renderer Process），如背景色、Feature Flag 等
 
-### Linux 内置默认参数
+### Linux 单进程/多进程配置
 
-插件在 Linux 平台内置以下 CEF 参数（无需配置，自动生效）：
+Linux 默认使用兼容性优先的单进程模式。客户可以在项目配置中选择：
 
-| 参数                                  | 说明                                                         |
-| ------------------------------------- | ------------------------------------------------------------ |
-| `--single-process`                  | 强制 CEF 单进程模式，所有子进程（渲染/GPU/网络）与主进程合并 |
-| `--disable-features=NetworkService` | 禁用 Chromium 进程外网络服务，网络请求在主进程直接处理       |
+```ini
+[WebNative]
+linux_single_process=true
+```
 
-**为什么需要这些参数？**
+| 配置值  | CEF 参数与行为 |
+| ------- | -------------- |
+| `true`  | 添加 `--single-process`，并把 `NetworkService` 合并到唯一一条 `--disable-features` 参数中；适合国产 CPU/GPU 和兼容性优先的环境 |
+| `false` | 不添加 `--single-process`，不禁用 `NetworkService`；Renderer、GPU、Network、Utility 等使用 CEF Helper 多进程运行，隔离性和并行能力更好 |
+
+配置在 CEF 第一次初始化时读取，运行过程中不能切换。修改项目的
+`DefaultGame.ini` 或打包后的 `Saved/Config/Linux/Game.ini` 后，需要完全退出并重启程序。
+多进程模式依赖随插件打包的对应架构 `WebNativeBrowserHelper`。
+
+**为什么默认使用单进程？**
 
 Chromium 144 默认将网络栈拆分为独立的 `NetworkService` 子进程，通过 Mojo IPC 与主进程通信。在国内 CPU（如飞腾、鲲鹏）+ 国产 GPU（如砺算）等硬件组合上，Mojo IPC 的 Unix domain socket / eventfd 机制可能卡死，导致后续 HTTP 请求全部 Pending，表现为网页图片加载不全、视频脚本加载失败等问题。
 
-这两个参数将 NetworkService 降级为进程内模式，绕过 IPC 通信，兼容性更好，且对此类嵌入场景无实际性能损失。
+默认配置会让 NetworkService 在进程内运行，绕过上述 IPC 通信。经过验证的 Intel/AMD
+或服务器环境可以设置 `linux_single_process=false` 启用多进程；国产化硬件建议先保留默认值，
+完成网页加载、视频播放、消息通道和长时间稳定性测试后再切换。
 
 ### 推荐配置示例
 
