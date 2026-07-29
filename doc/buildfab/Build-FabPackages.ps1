@@ -326,6 +326,103 @@ function Assert-RuntimeFiles
 	}
 }
 
+function New-ProtectedPrecompiledStore
+{
+	param([Parameter(Mandatory = $true)][string]$PackageRoot)
+
+	$storeRoot = Join-Path $PackageRoot 'Resources\WebNativePrecompiled'
+	$payloadRoot = Join-Path $storeRoot 'Payload'
+	if (Test-Path -LiteralPath $storeRoot)
+	{
+		Remove-DirectoryTree -Path $storeRoot
+	}
+	New-Item -ItemType Directory -Path $payloadRoot -Force | Out-Null
+
+	$artifactFiles = @()
+	$intermediateRoot = Join-Path $PackageRoot 'Intermediate\Build'
+	if (Test-Path -LiteralPath $intermediateRoot)
+	{
+		$artifactFiles += @(
+			Get-ChildItem -LiteralPath $intermediateRoot -Recurse -File |
+				Where-Object {
+					$segments = $_.FullName -split '[\\/]'
+					$segments -contains 'WebNativeBrowserCore'
+				})
+	}
+
+	$binariesRoot = Join-Path $PackageRoot 'Binaries'
+	if (Test-Path -LiteralPath $binariesRoot)
+	{
+		$artifactFiles += @(
+			Get-ChildItem -LiteralPath $binariesRoot -Recurse -File |
+				Where-Object {
+					$_.Name -match 'WebNativeBrowserCore' -and
+					$_.Extension -ne '.pdb'
+				})
+	}
+
+	$artifactFiles = @($artifactFiles | Sort-Object FullName -Unique)
+	if ($artifactFiles.Count -eq 0)
+	{
+		throw '没有找到可保护的 WebNativeBrowserCore 预编译产物。'
+	}
+
+	$manifestFiles = @()
+	$totalBytes = [int64]0
+	$normalizedPackageRoot = Get-NormalizedPath $PackageRoot
+	foreach ($artifactFile in $artifactFiles)
+	{
+		$relativePath = $artifactFile.FullName.Substring(
+			$normalizedPackageRoot.Length).TrimStart('\', '/')
+		if ([string]::IsNullOrWhiteSpace($relativePath) -or
+			$relativePath.StartsWith('Resources\WebNativePrecompiled\'))
+		{
+			throw "无效的保护仓库源路径：$($artifactFile.FullName)"
+		}
+
+		$destination = Join-Path $payloadRoot $relativePath
+		$destinationDirectory = Split-Path -Parent $destination
+		New-Item -ItemType Directory -Path $destinationDirectory -Force |
+			Out-Null
+		[System.IO.File]::Copy($artifactFile.FullName, $destination, $true)
+		$copiedFile = Get-Item -LiteralPath $destination
+		if ($copiedFile.Length -ne $artifactFile.Length)
+		{
+			throw "保护仓库文件长度校验失败：$relativePath"
+		}
+
+		$totalBytes += $artifactFile.Length
+		$manifestFiles += [ordered]@{
+			Path = $relativePath.Replace('\', '/')
+			Bytes = $artifactFile.Length
+		}
+	}
+
+	$storeManifest = [ordered]@{
+		FormatVersion = 1
+		PayloadFiles = $artifactFiles.Count
+		PayloadBytes = $totalBytes
+		Files = $manifestFiles
+	}
+	[System.IO.File]::WriteAllText(
+		(Join-Path $storeRoot 'Manifest.json'),
+		($storeManifest | ConvertTo-Json -Depth 8),
+		[System.Text.UTF8Encoding]::new($false))
+
+	$protectedFiles = @(
+		Get-ChildItem -LiteralPath $payloadRoot -Recurse -File)
+	if ($protectedFiles.Count -ne $artifactFiles.Count)
+	{
+		throw "保护仓库文件数量校验失败：预期 $($artifactFiles.Count)，实际 $($protectedFiles.Count)。"
+	}
+	$protectedBytes = [int64](
+		($protectedFiles | Measure-Object Length -Sum).Sum)
+	if ($protectedBytes -ne $totalBytes)
+	{
+		throw "保护仓库字节数校验失败：预期 $totalBytes，实际 $protectedBytes。"
+	}
+}
+
 function ConvertTo-ClosedPackage
 {
 	param(
@@ -359,6 +456,7 @@ function ConvertTo-ClosedPackage
 	Remove-UnselectedPlatformPayloads `
 		-PackageRoot $PackageRoot `
 		-TargetPlatforms $TargetPlatforms
+	New-ProtectedPrecompiledStore -PackageRoot $PackageRoot
 
 	if (Test-Path -LiteralPath $corePrivate)
 	{
@@ -403,6 +501,16 @@ function ConvertTo-ClosedPackage
 	if (@(Get-ChildItem -LiteralPath $PackageRoot -Recurse -File -Filter '*.license').Count -ne 0)
 	{
 		throw '封闭包中仍有开发许可证。'
+	}
+
+	$protectedManifest = Join-Path $PackageRoot (
+		'Resources\WebNativePrecompiled\Manifest.json')
+	$protectedPayload = Join-Path $PackageRoot (
+		'Resources\WebNativePrecompiled\Payload')
+	if (-not (Test-Path -LiteralPath $protectedManifest -PathType Leaf) -or
+		-not (Test-Path -LiteralPath $protectedPayload -PathType Container))
+	{
+		throw '封闭包缺少 Project Plugin Rebuild 保护仓库。'
 	}
 }
 
@@ -663,6 +771,7 @@ foreach ($engineInfo in $availableVersions)
 			GeneratedAt = [System.DateTimeOffset]::Now.ToString('o')
 			Installed = $true
 			ClosedCore = $true
+			ProjectPluginRebuildRecovery = $true
 		}
 		$zipName = "WebNativeBrowser-UE$engineVersion-$platformLabel.zip"
 		$zipStaging = Join-Path $outputRootPath (

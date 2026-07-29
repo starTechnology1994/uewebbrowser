@@ -25,6 +25,12 @@ BuildFabPackages.bat All Linux
 不传平台参数时默认使用 `All`，生成 Windows 编辑器可加载并能交叉打包
 Win64、Linux x86_64、Linux ARM64 的完整交付包。
 
+发布包会在 `Resources/WebNativePrecompiled` 中保存 Core 预编译产物保护镜像。
+当插件放在项目 `Plugins` 目录并执行 Rebuild 时，UBT Clean 删除的 Core DLL、
+导入库、对象文件和预编译清单会在模块规则解析阶段自动恢复。放在
+`Engine/Plugins/Marketplace` 时仍使用 UE 原生只读预编译机制。该恢复逻辑只在
+构建阶段运行，不进入插件运行时代码，也不影响浏览器、消息通道或渲染性能。
+
 Windows 上选择 Linux 或 LinuxArm64 会生成对应 Game Development/Shipping
 交叉编译对象，适合从 Windows 打包 Linux 应用；它不会生成 Linux 本机 Unreal Editor
 所需的 `.so`。Fab 的完整 Linux 编辑器包仍需在 Linux 机器上使用对应版本引擎原生构建。

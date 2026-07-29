@@ -14,7 +14,7 @@ public class WebNativeBrowserVulkanBootstrap : ModuleRules
 			PrivateDependencyModuleNames.Add("RHI");
 			PrivateDependencyModuleNames.Add("VulkanRHI");
 
-			if (Target.Version.MajorVersion == 5 && Target.Version.MinorVersion <= 3)
+			if (Target.Version.MajorVersion == 5 && Target.Version.MinorVersion <= 4)
 			{
 				string VulkanIncludeBase = Path.Combine(EngineDirectory, "Source", "ThirdParty", "Vulkan", "Include");
 				PublicSystemIncludePaths.Add(VulkanIncludeBase);

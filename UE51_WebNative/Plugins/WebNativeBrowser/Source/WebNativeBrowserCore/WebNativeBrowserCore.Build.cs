@@ -1,10 +1,133 @@
+using System;
 using System.IO;
 using UnrealBuildTool;
 
 public class WebNativeBrowserCore : ModuleRules
 {
+	private static bool ProtectedFilesMatch(string Source, string Destination)
+	{
+		if (!File.Exists(Destination))
+		{
+			return false;
+		}
+
+		FileInfo SourceInfo = new FileInfo(Source);
+		FileInfo DestinationInfo = new FileInfo(Destination);
+		return SourceInfo.Length == DestinationInfo.Length;
+	}
+
+	private static void RestoreProtectedFile(string Source, string Destination)
+	{
+		string DestinationDirectory = Path.GetDirectoryName(Destination);
+		if (!Directory.Exists(DestinationDirectory))
+		{
+			Directory.CreateDirectory(DestinationDirectory);
+		}
+
+		for (int Attempt = 0; Attempt < 3; ++Attempt)
+		{
+			if (ProtectedFilesMatch(Source, Destination))
+			{
+				return;
+			}
+
+			string Temporary = Destination + ".wnbrestore." +
+				System.Diagnostics.Process.GetCurrentProcess().Id + "." +
+				Guid.NewGuid().ToString("N");
+			try
+			{
+				File.Copy(Source, Temporary, false);
+				try
+				{
+					File.Move(Temporary, Destination);
+				}
+				catch (IOException)
+				{
+					if (!ProtectedFilesMatch(Source, Destination))
+					{
+						File.Copy(Source, Destination, true);
+					}
+				}
+
+				if (ProtectedFilesMatch(Source, Destination))
+				{
+					return;
+				}
+			}
+			finally
+			{
+				if (File.Exists(Temporary))
+				{
+					try
+					{
+						File.Delete(Temporary);
+					}
+					catch
+					{
+						// A concurrent UBT process may still be completing the same restore.
+					}
+				}
+			}
+
+			System.Threading.Thread.Sleep(20 * (Attempt + 1));
+		}
+
+		throw new BuildException(
+			"WebNativeBrowser could not restore protected precompiled artifact '{0}'.",
+			Destination);
+	}
+
+	private void UseProtectedPrecompiledArtifacts()
+	{
+		string PayloadRoot = Path.Combine(
+			PluginDirectory,
+			"Resources",
+			"WebNativePrecompiled",
+			"Payload");
+		if (!Directory.Exists(PayloadRoot))
+		{
+			return;
+		}
+
+		// Project-plugin Rebuild cleans Plugin/Binaries and Plugin/Intermediate.
+		// The immutable mirror under Resources survives Clean and is restored while
+		// UBT is evaluating module rules, before it resolves precompiled manifests
+		// and import libraries.
+		bUsePrecompiled = true;
+
+		int RestoredFiles = 0;
+		foreach (string Source in Directory.EnumerateFiles(
+			PayloadRoot,
+			"*",
+			SearchOption.AllDirectories))
+		{
+			string RelativePath = Source.Substring(PayloadRoot.Length).TrimStart(
+				Path.DirectorySeparatorChar,
+				Path.AltDirectorySeparatorChar);
+			if (String.IsNullOrEmpty(RelativePath))
+			{
+				continue;
+			}
+
+			string Destination = Path.Combine(PluginDirectory, RelativePath);
+			if (!ProtectedFilesMatch(Source, Destination))
+			{
+				RestoreProtectedFile(Source, Destination);
+				++RestoredFiles;
+			}
+		}
+
+		if (RestoredFiles > 0)
+		{
+			System.Console.WriteLine(
+				"WebNativeBrowser: restored {0} protected precompiled artifact(s) after Clean.",
+				RestoredFiles);
+		}
+	}
+
 	public WebNativeBrowserCore(ReadOnlyTargetRules Target) : base(Target)
 	{
+		UseProtectedPrecompiledArtifacts();
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 
 		// UE PCH includes Windows.h (via MinWindows.h), which pulls in winsock.h (not winsock2.h).
@@ -173,11 +296,11 @@ public class WebNativeBrowserCore : ModuleRules
 		}
 		else if (Target.Platform == UnrealTargetPlatform.Linux || Target.Platform == UnrealTargetPlatform.LinuxArm64)
 		{
-			// UE5.3 VulkanRHI module does not propagate Vulkan ThirdParty include
+			// UE5.1-5.4 VulkanRHI does not propagate all Vulkan ThirdParty include
 			// paths to dependent modules when cross-compiling. Add them explicitly.
 			// Include/vulkan/ is needed for #include <vulkan.h> in IVulkanDynamicRHI.h.
 			// Include/ is needed for #include "vk_video/..." in vulkan_core.h.
-			if (Target.Version.MajorVersion == 5 && Target.Version.MinorVersion <= 3)
+			if (Target.Version.MajorVersion == 5 && Target.Version.MinorVersion <= 4)
 			{
 				string VulkanIncludeBase = Path.Combine(EngineDirectory, "Source", "ThirdParty", "Vulkan", "Include");
 				string VulkanIncludeVulkan = Path.Combine(VulkanIncludeBase, "vulkan");
