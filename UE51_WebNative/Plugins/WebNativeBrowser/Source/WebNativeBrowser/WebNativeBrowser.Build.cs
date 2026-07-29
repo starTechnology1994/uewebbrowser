@@ -368,7 +368,7 @@ public class WebNativeBrowser : ModuleRules
 		// for staging without first copying it into the project root.
 		if (Target.Type != TargetType.Editor)
 		{
-			string HtmlSourceDir = Path.Combine(PluginDirectory, "Content", "html");
+			string HtmlSourceDir = Path.Combine(PluginDirectory, "Content", "webnative", "html");
 			if (Directory.Exists(HtmlSourceDir))
 			{
 				// Stage all files recursively (HTML + assets/ subdirectory with JS libs, images, etc.)
@@ -381,20 +381,20 @@ public class WebNativeBrowser : ModuleRules
 					// Normalize to forward slashes for the destination path
 					RelativePath = RelativePath.Replace('\\', '/');
 					RuntimeDependencies.Add(
-						Path.Combine("$(PluginDir)", "Content", "html", RelativePath),
+						Path.Combine("$(PluginDir)", "Content", "webnative", "html", RelativePath),
 						StagedFileType.NonUFS);
 				}
 			}
 
 			// License files are read directly from plugin Content at runtime too.
-			string LicenseSourceDir = Path.Combine(PluginDirectory, "Content", "Licenses");
+			string LicenseSourceDir = Path.Combine(PluginDirectory, "Content", "webnative", "Licenses");
 			if (Directory.Exists(LicenseSourceDir))
 			{
 				foreach (string LicenseFile in Directory.EnumerateFiles(LicenseSourceDir, "*.license"))
 				{
 					string FileName = Path.GetFileName(LicenseFile);
 					RuntimeDependencies.Add(
-						Path.Combine("$(PluginDir)", "Content", "Licenses", FileName),
+						Path.Combine("$(PluginDir)", "Content", "webnative", "Licenses", FileName),
 						StagedFileType.NonUFS);
 				}
 			}

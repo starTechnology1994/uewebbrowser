@@ -8,11 +8,13 @@ WebNativeBrowser 是面向 Unreal Engine 5 的高性能企业级跨平台 Web UI
 2. [5 分钟快速开始](Quick-Start.md)
 3. [JS ↔ UE 消息通信](Messaging.md)
 4. [Vue、React 与 AI UI 工作流](Vue-React-AI.md)
-5. [文件选择、上传与下载](File-Workflows.md)
-6. [Linux 与中文输入](Linux.md)
-7. [多开与 Pixel Streaming](Multi-Instance-Pixel-Streaming.md)
-8. [兼容性与发布检查](Compatibility.md)
-9. [常见问题](FAQ.md)
+5. [数字孪生、游戏、AI 与报表解决方案](Solution-Scenarios.md)
+6. [从 Web 拖拽/点击放置到 UE 场景](Web-to-UE-Placement.md)
+7. [文件选择、上传与下载](File-Workflows.md)
+8. [Linux 与中文输入](Linux.md)
+9. [多开与 Pixel Streaming](Multi-Instance-Pixel-Streaming.md)
+10. [兼容性与发布检查](Compatibility.md)
+11. [常见问题](FAQ.md)
 
 ## 主要能力
 
@@ -20,6 +22,8 @@ WebNativeBrowser 是面向 Unreal Engine 5 的高性能企业级跨平台 Web UI
 - Vue、React、HTML、CSS、JavaScript。
 - 本地、内网与在线页面。
 - 蓝图/C++ ↔ JavaScript 双向消息。
+- Web 资产拖拽/点击放置到 UE 场景。
+- 数字孪生、游戏工具、AI 应用界面、报表与数据大屏。
 - 视频、WebGL、Canvas、iframe。
 - 透明背景、鼠标透明区域穿透。
 - 键盘、鼠标、触摸、剪贴板与中文输入。
