@@ -6,6 +6,11 @@ SourceArt/**/*.tga
 Binaries/*
 Plugins/*/Binaries/*
 
+# CEF ThirdParty SDK (large runtime files, managed via local backup)
+Plugins/WebNativeBrowser/Source/ThirdParty/CEF/Linux/
+Plugins/WebNativeBrowser/Source/ThirdParty/CEF/Win64/
+Plugins/WebNativeBrowser/Source/ThirdParty/CEF/Win32/
+
 # Builds
 Build/*
 
@@ -30,21 +35,24 @@ Plugins/*/Intermediate/*
 # Cache files for the editor to use
 DerivedDataCache/*
 
-# CEF large binaries (exceed Gitee 50MB limit)
-Plugins/WebNativeBrowser/Source/ThirdParty/CEF/Linux/
-Plugins/WebNativeBrowser/Source/ThirdParty/CEF/Win64/
-Plugins/WebNativeBrowser/Source/ThirdParty/CEF/Win32/
-
 # VS / IDE
 .vs/
 .idea/
+
+# dtstudio
+/Plugins/CefBase
+/Plugins/WebView
+Samples/
 
 # Project Content (engine resources, not needed in git)
 /Content/
 
 # Release / Packaging
+/webview.machine.code.dat
+/Paks
 /Release
 /Releases
 /Packaged
 /Package
-/Paks
+/CosmoSim
+/WebNativeBrowser

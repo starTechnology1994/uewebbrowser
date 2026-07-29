@@ -37,38 +37,99 @@ public:
 		// sufficient and injecting ours would cause symbol conflicts.
 #if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION <= 5
 		{
-			// Do NOT dlopen libvulkan.so.1 here.  Preloading with
-			// RTLD_GLOBAL causes symbol conflicts with VulkanRHI's
-			// own loader initialization (the engine needs to set up
-			// layer paths before the loader is loaded).
-			//
-			// Instead we append our bundled loader directory to
-			// LD_LIBRARY_PATH.  If the system has a working loader
-			// it will be found first; our copy acts as a pure
-			// fallback for server / headless environments that have
-			// no Vulkan loader installed at all.
-			TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("WebNativeBrowser"));
-			if (Plugin.IsValid())
+			// Probe whether the system has a working Vulkan loader.
+			// Use RTLD_LOCAL to avoid polluting the global symbol
+			// namespace — VulkanRHI will open its own handle later.
+			void* ProbeHandle = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+			if (ProbeHandle)
 			{
-				FString LoaderDir = FPaths::Combine(
-					Plugin->GetBaseDir(),
-#if PLATFORM_CPU_ARM_FAMILY
-					TEXT("Binaries/ThirdParty/CEF/Linux/arm64"));
-#else
-					TEXT("Binaries/ThirdParty/CEF/Linux/x86_64"));
-#endif
-				if (FPaths::DirectoryExists(LoaderDir))
+				// The handle succeeded, but it might be our bundled
+				// GLIBC-2.17 loader (picked up via linker RUNPATH on
+				// older package layouts, or via LD_LIBRARY_PATH).
+				// Verify that the loaded library has WSI support
+				// (x86_64 bundled: full WSI X11/XCB; arm64: headless).
+				bool bHasWSI = (dlsym(ProbeHandle, "vkCreateXlibSurfaceKHR") != nullptr);
+				dlclose(ProbeHandle);
+
+				if (bHasWSI)
 				{
-					FString OldPath = FPlatformMisc::GetEnvironmentVariable(TEXT("LD_LIBRARY_PATH"));
-					FString NewPath = LoaderDir;
-					if (!OldPath.IsEmpty())
-					{
-						NewPath = OldPath + TEXT(":") + NewPath;
-					}
-					FPlatformMisc::SetEnvironmentVar(TEXT("LD_LIBRARY_PATH"), *NewPath);
-					UE_LOG(LogTemp, Verbose,
-						TEXT("WebNativeBrowser: appended bundled loader dir to LD_LIBRARY_PATH (UE 5.%d)."),
+					UE_LOG(LogTemp, Display,
+						TEXT("WebNativeBrowser: system libvulkan.so.1 found with WSI support, using system loader (UE 5.%d)."),
 						ENGINE_MINOR_VERSION);
+				}
+				else
+				{
+					// Handle loaded but has no WSI symbols → it is our
+					// bundled fallback (e.g. arm64 headless build) being
+					// picked up instead of the system loader.
+					// Force the system path via LD_PRELOAD so VulkanRHI
+					// uses the real system loader instead.
+					UE_LOG(LogTemp, Error,
+						TEXT("WebNativeBrowser: loaded libvulkan.so.1 lacks WSI symbols (bundled headless fallback detected)! ")
+						TEXT("The system may lack GPU drivers. Attempting LD_PRELOAD of system Vulkan loader path. ")
+						TEXT("If this fails, install GPU drivers: 'apt install libvulkan1 mesa-vulkan-drivers' (Debian/Ubuntu) ")
+						TEXT("or 'dnf install vulkan-loader mesa-vulkan-drivers' (RHEL/Fedora)."));
+					FPlatformMisc::SetEnvironmentVar(
+						TEXT("LD_PRELOAD"),
+						TEXT("/usr/lib/x86_64-linux-gnu/libvulkan.so.1"));
+				}
+			}
+			else
+			{
+				// ── No system Vulkan loader detected ─────────────────
+				// This system is likely a headless server or a minimal
+				// desktop install without GPU drivers.
+				// Fall back to our bundled GLIBC-2.17-compatible copy
+				// (x86_64: full WSI X11/XCB support; arm64: headless).
+				//
+				// IMPORTANT: Even with our fallback loader, UE cannot
+				// render without a Vulkan-capable GPU driver + ICD.
+				// Users MUST install their GPU vendor's Vulkan driver
+				// package (e.g. mesa-vulkan-drivers, nvidia-utils,
+				// amdgpu-pro-vulkan) which will provide the system
+				// libvulkan.so.1 with full WSI support.
+				//
+				// NOTE: the loader is staged to Binaries/ThirdParty/VulkanLoader
+				// (NOT under Binaries/ThirdParty/CEF) so it does NOT get
+				// picked up by the linker RUNPATH automatically.
+				UE_LOG(LogTemp, Error,
+					TEXT("WebNativeBrowser: SYSTEM VULKAN LOADER NOT FOUND! This system does not have libvulkan.so.1 installed. ")
+					TEXT("We will use our bundled fallback loader (GLIBC 2.17) as a temporary workaround, ")
+					TEXT("but Vulkan rendering will still fail without a GPU driver and ICD (Installable Client Driver). ")
+					TEXT("Please install the Vulkan loader package for your distribution: ")
+					TEXT("'apt install libvulkan1 mesa-vulkan-drivers' (Debian/Ubuntu) or ")
+					TEXT("'dnf install vulkan-loader mesa-vulkan-drivers' (RHEL/Fedora) or ")
+					TEXT("the equivalent package for your Linux distribution."));
+
+				TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("WebNativeBrowser"));
+				if (Plugin.IsValid())
+				{
+					FString LoaderDir = FPaths::Combine(
+						Plugin->GetBaseDir(),
+#if PLATFORM_CPU_ARM_FAMILY
+						TEXT("Binaries/ThirdParty/VulkanLoader/Linux/arm64"));
+#else
+						TEXT("Binaries/ThirdParty/VulkanLoader/Linux/x86_64"));
+#endif
+					if (FPaths::DirectoryExists(LoaderDir))
+					{
+						FString OldPath = FPlatformMisc::GetEnvironmentVariable(TEXT("LD_LIBRARY_PATH"));
+						FString NewPath = LoaderDir;
+						if (!OldPath.IsEmpty())
+						{
+							NewPath = OldPath + TEXT(":") + NewPath;
+						}
+						FPlatformMisc::SetEnvironmentVar(TEXT("LD_LIBRARY_PATH"), *NewPath);
+						UE_LOG(LogTemp, Display,
+							TEXT("WebNativeBrowser: added bundled fallback libvulkan.so.1 to LD_LIBRARY_PATH (%s)."),
+							*LoaderDir);
+					}
+					else
+					{
+						UE_LOG(LogTemp, Error,
+							TEXT("WebNativeBrowser: bundled Vulkan loader directory not found at %s! Vulkan will not initialize."),
+							*LoaderDir);
+					}
 				}
 			}
 		}

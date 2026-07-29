@@ -1169,13 +1169,13 @@ function handleDownload() {
 
 // 监听 WebNative 下载事件（由 C++ OnDownloadUpdated 注入）
 if (window.WebNative && window.WebNative.on) {
-  window.WebNative.on('downloadProgress', function(body) {
+  window.WebNative.on('webNativeDownloadProgress', function(body) {
     try {
       var data = JSON.parse(body);
       console.log('[WebNative] Download progress:', data.percent + '%', data.received + '/' + data.total);
     } catch (e) {}
   });
-  window.WebNative.on('downloadComplete', function(body) {
+  window.WebNative.on('webNativeDownloadComplete', function(body) {
     try {
       var data = JSON.parse(body);
       console.log('[WebNative] Download complete:', data.filename, 'size:', data.size, 'path:', data.path);
@@ -1184,7 +1184,7 @@ if (window.WebNative && window.WebNative.on) {
   // 监听下载失败/取消事件
   // 当用户在保存对话框点取消时, C++ 会通过此事件通知前端
   // data.canceled=true 表示用户主动取消, data.reason=40 (USER_CANCELED)
-  window.WebNative.on('downloadFailed', function(body) {
+  window.WebNative.on('webNativeDownloadFailed', function(body) {
     try {
       var data = JSON.parse(body);
       if (data.canceled) {

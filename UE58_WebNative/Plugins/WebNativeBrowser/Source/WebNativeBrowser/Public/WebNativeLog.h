@@ -1,0 +1,20 @@
+// Copyright (c) 2024-2026. All rights reserved.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Logging/LogMacros.h"
+
+/**
+ * Dedicated log category for the WebNativeBrowser plugin. Using a dedicated
+ * category (rather than LogTemp) makes it easy to filter / grep the engine
+ * log for plugin-specific events:
+ *
+ *     LogWebNative VeryVerbose
+ *     LogWebNative Verbose
+ *     LogWebNative Log
+ *     LogWebNative Display
+ *     LogWebNative Warning
+ *     LogWebNative Error
+ */
+WEBNATIVEBROWSER_API DECLARE_LOG_CATEGORY_EXTERN(LogWebNative, Log, All);

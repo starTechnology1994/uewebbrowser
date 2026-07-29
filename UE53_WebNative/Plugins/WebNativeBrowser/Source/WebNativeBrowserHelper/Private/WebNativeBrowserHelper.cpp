@@ -3,16 +3,26 @@
 #endif
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <limits>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #if defined(_WIN32)
 #include <windows.h>
+#else
+#include <cerrno>
+#include <csignal>
+#include <sys/prctl.h>
+#include <unistd.h>
 #endif
 
 #include "cef_app.h"
 #include "cef_browser.h"
+#include "cef_command_line.h"
 #include "cef_frame.h"
 #include "cef_process_message.h"
 #include "cef_render_process_handler.h"
@@ -32,6 +42,243 @@ constexpr uint32_t WNUEToJSBatchMagic = 0x4A534255; // UBJS
 constexpr uint32_t WNUEToJSBatchVersion = 1;
 constexpr size_t WNMaxSharedBatchBytes = 64ull * 1024ull * 1024ull;
 constexpr size_t WNMaxBatchScriptBytes = 16ull * 1024ull * 1024ull;
+constexpr char WNOwnerPidSwitch[] = "webnative-owner-pid";
+constexpr char WNCleanupOwnerPidSwitch[] = "webnative-cleanup-owner-pid";
+constexpr char WNCleanupCacheSwitch[] = "webnative-cleanup-cache";
+constexpr char WNCleanupLogSwitch[] = "webnative-cleanup-log";
+
+uint32_t GetProcessIdSwitch(
+	CefRefPtr<CefCommandLine> CommandLine,
+	const char* SwitchName)
+{
+	if (!CommandLine || !CommandLine->HasSwitch(SwitchName))
+	{
+		return 0;
+	}
+
+	const std::string Value = CommandLine->GetSwitchValue(SwitchName).ToString();
+	if (Value.empty())
+	{
+		return 0;
+	}
+
+	char* End = nullptr;
+	const unsigned long long Parsed = std::strtoull(Value.c_str(), &End, 10);
+	if (!End || *End != '\0' || Parsed == 0 ||
+		Parsed > static_cast<unsigned long long>(std::numeric_limits<uint32_t>::max()))
+	{
+		return 0;
+	}
+
+	return static_cast<uint32_t>(Parsed);
+}
+
+uint32_t GetOwnerProcessId(CefRefPtr<CefCommandLine> CommandLine)
+{
+	return GetProcessIdSwitch(CommandLine, WNOwnerPidSwitch);
+}
+
+std::filesystem::path GetCleanupPathSwitch(
+	CefRefPtr<CefCommandLine> CommandLine,
+	const char* SwitchName)
+{
+	if (!CommandLine || !CommandLine->HasSwitch(SwitchName))
+	{
+		return {};
+	}
+
+#if defined(_WIN32)
+	return std::filesystem::path(
+		CommandLine->GetSwitchValue(SwitchName).ToWString());
+#else
+	return std::filesystem::path(
+		CommandLine->GetSwitchValue(SwitchName).ToString());
+#endif
+}
+
+bool HasExpectedDirectoryName(
+	const std::filesystem::path& Directory,
+	const std::filesystem::path::string_type& Prefix,
+	uint32_t OwnerProcessId)
+{
+	if (Directory.empty() || !Directory.is_absolute() || OwnerProcessId == 0)
+	{
+		return false;
+	}
+
+	const std::filesystem::path::string_type Name =
+		Directory.filename().native();
+#if defined(_WIN32)
+	const std::filesystem::path::string_type OwnerSuffix =
+		L"_" + std::to_wstring(OwnerProcessId);
+#else
+	const std::filesystem::path::string_type OwnerSuffix =
+		"_" + std::to_string(OwnerProcessId);
+#endif
+	return Name.size() > Prefix.size() &&
+		Name.compare(0, Prefix.size(), Prefix) == 0 &&
+		Name.size() >= OwnerSuffix.size() &&
+		Name.compare(Name.size() - OwnerSuffix.size(), OwnerSuffix.size(), OwnerSuffix) == 0;
+}
+
+void RemoveCleanupDirectory(
+	const std::filesystem::path& Directory,
+	const std::filesystem::path::string_type& ExpectedPrefix,
+	uint32_t OwnerProcessId)
+{
+	if (!HasExpectedDirectoryName(Directory, ExpectedPrefix, OwnerProcessId))
+	{
+		return;
+	}
+
+	for (int Attempt = 0; Attempt < 50; ++Attempt)
+	{
+		std::error_code Error;
+		std::filesystem::remove_all(Directory, Error);
+
+		Error.clear();
+		if (!std::filesystem::exists(Directory, Error))
+		{
+			return;
+		}
+
+#if defined(_WIN32)
+		::Sleep(100);
+#else
+		::usleep(100 * 1000);
+#endif
+	}
+}
+
+bool RunCleanupModeIfRequested(
+	CefRefPtr<CefCommandLine> CommandLine,
+	int& ExitCode)
+{
+	const uint32_t OwnerProcessId =
+		GetProcessIdSwitch(CommandLine, WNCleanupOwnerPidSwitch);
+	if (OwnerProcessId == 0)
+	{
+		return false;
+	}
+
+#if defined(_WIN32)
+	HANDLE OwnerHandle = ::OpenProcess(SYNCHRONIZE, FALSE, OwnerProcessId);
+	if (OwnerHandle)
+	{
+		::WaitForSingleObject(OwnerHandle, INFINITE);
+		::CloseHandle(OwnerHandle);
+	}
+	else if (::GetLastError() != ERROR_INVALID_PARAMETER)
+	{
+		ExitCode = 1;
+		return true;
+	}
+	::Sleep(100);
+#else
+	const pid_t OwnerPid = static_cast<pid_t>(OwnerProcessId);
+	// FUnixPlatformProcess::CreateProc uses posix_spawn, so this cleanup
+	// worker is a direct child of UE. At process exit Linux reparents the
+	// worker immediately, even while the old UE PID is briefly a zombie.
+	while (::getppid() == OwnerPid)
+	{
+		::usleep(50 * 1000);
+	}
+	::usleep(100 * 1000);
+#endif
+
+	const std::filesystem::path CacheDirectory =
+		GetCleanupPathSwitch(CommandLine, WNCleanupCacheSwitch);
+	const std::filesystem::path LogDirectory =
+		GetCleanupPathSwitch(CommandLine, WNCleanupLogSwitch);
+#if defined(_WIN32)
+	RemoveCleanupDirectory(CacheDirectory, L"WebNativeCache_", OwnerProcessId);
+	RemoveCleanupDirectory(LogDirectory, L"cef_", OwnerProcessId);
+#else
+	RemoveCleanupDirectory(CacheDirectory, "WebNativeCache_", OwnerProcessId);
+	RemoveCleanupDirectory(LogDirectory, "cef_", OwnerProcessId);
+#endif
+	ExitCode = 0;
+	return true;
+}
+
+#if defined(_WIN32)
+DWORD WINAPI WaitForOwnerProcess(LPVOID Parameter)
+{
+	HANDLE OwnerHandle = static_cast<HANDLE>(Parameter);
+	const DWORD WaitResult = ::WaitForSingleObject(OwnerHandle, INFINITE);
+	::CloseHandle(OwnerHandle);
+
+	if (WaitResult == WAIT_OBJECT_0)
+	{
+		::TerminateProcess(::GetCurrentProcess(), 0);
+	}
+	return 0;
+}
+
+bool OwnerAlreadyExitedOrEnableProtection(uint32_t OwnerProcessId)
+{
+	if (OwnerProcessId == 0 || OwnerProcessId == ::GetCurrentProcessId())
+	{
+		return false;
+	}
+
+	HANDLE OwnerHandle = ::OpenProcess(SYNCHRONIZE, FALSE, OwnerProcessId);
+	if (!OwnerHandle)
+	{
+		// ERROR_INVALID_PARAMETER means the PID no longer exists. For access
+		// or policy failures, preserve the previous CEF behavior.
+		return ::GetLastError() == ERROR_INVALID_PARAMETER;
+	}
+
+	HANDLE WaitThread = ::CreateThread(
+		nullptr,
+		0,
+		&WaitForOwnerProcess,
+		OwnerHandle,
+		0,
+		nullptr);
+	if (!WaitThread)
+	{
+		const bool bOwnerExited = ::WaitForSingleObject(OwnerHandle, 0) == WAIT_OBJECT_0;
+		::CloseHandle(OwnerHandle);
+		return bOwnerExited;
+	}
+
+	::CloseHandle(WaitThread);
+	return false;
+}
+#else
+bool OwnerAlreadyExitedOrEnableProtection(uint32_t OwnerProcessId)
+{
+	if (OwnerProcessId == 0 ||
+		OwnerProcessId > static_cast<uint32_t>(std::numeric_limits<pid_t>::max()))
+	{
+		return false;
+	}
+
+	const pid_t OwnerPid = static_cast<pid_t>(OwnerProcessId);
+	if (::kill(OwnerPid, 0) != 0 && errno == ESRCH)
+	{
+		return true;
+	}
+
+	const pid_t ParentPid = ::getppid();
+	if (ParentPid <= 1)
+	{
+		return true;
+	}
+
+	// The kernel delivers SIGKILL if the process/thread that spawned this
+	// Helper exits unexpectedly. Reapplying from CefApp also covers CEF
+	// processes created through the Linux zygote/fork path.
+	if (::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0)
+	{
+		return false;
+	}
+
+	return ::getppid() != ParentPid;
+}
+#endif
 
 constexpr char WNNativeBridgeScript[] = R"JS(
 (() => {
@@ -45,6 +292,7 @@ constexpr char WNNativeBridgeScript[] = R"JS(
   }
 
   const listeners = Object.create(null);
+  let listenerVersion = 0;
   const pendingNames = [];
   const pendingBodies = [];
   let pendingChars = 0;
@@ -79,20 +327,10 @@ constexpr char WNNativeBridgeScript[] = R"JS(
   const emit = (functionName, messageBody) => {
     const name = String(functionName || '');
     const raw = messageBody == null ? '' : String(messageBody);
-    let body = raw;
-    if (raw.length === 0) {
-      body = {};
-    } else {
-      try {
-        body = JSON.parse(raw);
-      } catch (_) {
-        // Not valid JSON, keep original string.
-      }
-    }
     const callbacks = listeners[name] ? listeners[name].slice() : [];
     for (const callback of callbacks) {
       try {
-        callback(body);
+        callback(raw);
       } catch (error) {
         console.error(error);
       }
@@ -112,13 +350,18 @@ constexpr char WNNativeBridgeScript[] = R"JS(
       }
       listeners[name] = listeners[name] || [];
       listeners[name].push(callback);
+      listenerVersion++;
     },
     off(functionName, callback) {
       const name = String(functionName || '');
       if (!listeners[name]) {
         return;
       }
-      listeners[name] = listeners[name].filter((entry) => entry !== callback);
+      const updated = listeners[name].filter((entry) => entry !== callback);
+      if (updated.length !== listeners[name].length) {
+        listeners[name] = updated;
+        listenerVersion++;
+      }
     },
     send(functionName, messageBody) {
       const name = String(functionName || '');
@@ -127,10 +370,15 @@ constexpr char WNNativeBridgeScript[] = R"JS(
         body = '';
       } else if (typeof messageBody === 'object') {
         try {
-          body = JSON.stringify(messageBody);
+          const serialized = JSON.stringify(messageBody);
+          if (serialized === undefined) {
+            console.error('[WebNative] send: JSON.stringify returned undefined for', functionName);
+            return false;
+          }
+          body = serialized;
         } catch (error) {
           console.error('[WebNative] send: JSON.stringify failed for', functionName, error);
-          body = '';
+          return false;
         }
       } else {
         body = String(messageBody);
@@ -155,29 +403,32 @@ constexpr char WNNativeBridgeScript[] = R"JS(
     },
     __receiveBatch(messages) {
       if (!Array.isArray(messages)) return;
-      // Cache last listener lookup: test scenarios send 100K same-name messages,
-      // avoiding 5000 hash-table lookups per chunk → 1.
-      let lastName = '', lastCbs = null;
+      let lastName = '';
+      let lastCallbacks = null;
+      let lastListenerVersion = -1;
+
       for (let i = 0; i < messages.length; i++) {
         const pair = messages[i];
-        if (!pair || !pair[0]) continue;
-        const name = pair[0];
-        const raw = pair[1] == null ? '' : pair[1];
+        if (!pair) continue;
+        const name = String(pair[0] || '');
+        const raw = pair[1] == null ? '' : String(pair[1]);
         let cbs;
-        if (name === lastName) {
-          cbs = lastCbs;
+        if (name === lastName && listenerVersion === lastListenerVersion) {
+          cbs = lastCallbacks;
         } else {
           cbs = listeners[name];
           lastName = name;
-          lastCbs = cbs || null;
+          lastCallbacks = cbs || null;
+          lastListenerVersion = listenerVersion;
         }
-        if (!cbs) continue;
-        // Fast path: single-callback (common case) skips inner loop overhead
+        if (!cbs || cbs.length === 0) continue;
+
         if (cbs.length === 1) {
-          try { cbs[0](raw); } catch (_) {}
+          try { cbs[0](raw); } catch (error) { console.error(error); }
         } else {
-          for (let j = 0; j < cbs.length; j++) {
-            try { cbs[j](raw); } catch (_) {}
+          const callbacks = cbs.slice();
+          for (let j = 0; j < callbacks.length; j++) {
+            try { callbacks[j](raw); } catch (error) { console.error(error); }
           }
         }
       }
@@ -412,7 +663,8 @@ std::string MakeDispatchScript(const std::string& FunctionName, const std::strin
 
 bool ReadUInt32FromPtr(const uint8_t*& Cursor, const uint8_t* End, uint32_t& OutValue)
 {
-	if (!Cursor || Cursor + sizeof(uint32_t) > End)
+	if (!Cursor || !End || Cursor > End
+		|| static_cast<size_t>(End - Cursor) < sizeof(uint32_t))
 	{
 		return false;
 	}
@@ -686,6 +938,24 @@ class FWebNativeHelperApp final
 	, public CefRenderProcessHandler
 {
 public:
+	void OnBeforeCommandLineProcessing(
+		const CefString& ProcessType,
+		CefRefPtr<CefCommandLine> CommandLine) override
+	{
+		(void)ProcessType;
+#if !defined(_WIN32)
+		// PR_SET_PDEATHSIG is cleared by fork(). CEF calls this method on the
+		// main thread for each process, so restore the protection after a
+		// zygote-created renderer or utility process starts.
+		if (OwnerAlreadyExitedOrEnableProtection(GetOwnerProcessId(CommandLine)))
+		{
+			::_exit(0);
+		}
+#else
+		(void)CommandLine;
+#endif
+	}
+
 	CefRefPtr<CefRenderProcessHandler> GetRenderProcessHandler() override
 	{
 		return this;
@@ -755,7 +1025,9 @@ public:
 		}
 
 		CefRefPtr<CefSharedMemoryRegion> Region = Message->GetSharedMemoryRegion();
-		if (!Region || !Region->IsValid() || !Region->Memory() || Region->Size() < sizeof(uint32_t) * 3)
+		if (!Region || !Region->IsValid() || !Region->Memory()
+			|| Region->Size() < sizeof(uint32_t) * 3
+			|| Region->Size() > WNMaxSharedBatchBytes)
 		{
 			return true;
 		}
@@ -775,6 +1047,12 @@ public:
 			return true;
 		}
 
+		const size_t RemainingBytes = static_cast<size_t>(End - ReadPtr);
+		if (static_cast<size_t>(Count) > RemainingBytes / (sizeof(uint32_t) * 2))
+		{
+			return true;
+		}
+
 		std::vector<std::pair<std::string, std::string>> Messages;
 		Messages.reserve(Count);
 
@@ -784,7 +1062,7 @@ public:
 			uint32_t BodyLength = 0;
 			if (!ReadUInt32FromPtr(ReadPtr, End, NameLength)
 				|| !ReadUInt32FromPtr(ReadPtr, End, BodyLength)
-				|| ReadPtr + NameLength > End)
+				|| static_cast<size_t>(NameLength) > static_cast<size_t>(End - ReadPtr))
 			{
 				return true;
 			}
@@ -794,7 +1072,7 @@ public:
 				static_cast<size_t>(NameLength));
 			ReadPtr += NameLength;
 
-			if (ReadPtr + BodyLength > End)
+			if (static_cast<size_t>(BodyLength) > static_cast<size_t>(End - ReadPtr))
 			{
 				return true;
 			}
@@ -848,6 +1126,19 @@ int APIENTRY wWinMain(HINSTANCE Instance, HINSTANCE PrevInstance, LPWSTR CmdLine
 
 	ConfigureCefRuntimeDllDirectory();
 
+	CefRefPtr<CefCommandLine> CommandLine = CefCommandLine::CreateCommandLine();
+	CommandLine->InitFromString(::GetCommandLineW());
+	int CleanupExitCode = 0;
+	if (RunCleanupModeIfRequested(CommandLine, CleanupExitCode))
+	{
+		return CleanupExitCode;
+	}
+	const uint32_t OwnerProcessId = GetOwnerProcessId(CommandLine);
+	if (OwnerAlreadyExitedOrEnableProtection(OwnerProcessId))
+	{
+		return 0;
+	}
+
 	CefMainArgs MainArgs(Instance);
 	CefRefPtr<CefApp> App = new FWebNativeHelperApp();
 	return CefExecuteProcess(MainArgs, App, nullptr);
@@ -855,6 +1146,19 @@ int APIENTRY wWinMain(HINSTANCE Instance, HINSTANCE PrevInstance, LPWSTR CmdLine
 #else
 int main(int Argc, char* Argv[])
 {
+	CefRefPtr<CefCommandLine> CommandLine = CefCommandLine::CreateCommandLine();
+	CommandLine->InitFromArgv(Argc, Argv);
+	int CleanupExitCode = 0;
+	if (RunCleanupModeIfRequested(CommandLine, CleanupExitCode))
+	{
+		return CleanupExitCode;
+	}
+	const uint32_t OwnerProcessId = GetOwnerProcessId(CommandLine);
+	if (OwnerAlreadyExitedOrEnableProtection(OwnerProcessId))
+	{
+		return 0;
+	}
+
 	CefMainArgs MainArgs(Argc, Argv);
 	CefRefPtr<CefApp> App = new FWebNativeHelperApp();
 	return CefExecuteProcess(MainArgs, App, nullptr);

@@ -4,10 +4,12 @@
 #include "WebNativeLog.h"
 #include "LicenseManager.h"
 #include "SWebNativeBrowser.h"
+#include "WNBMessageBridge.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformFileManager.h"
 #include "HAL/PlatformMisc.h"
 #include "HAL/PlatformProcess.h"
+#include "HAL/PlatformTime.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/CoreDelegates.h"
@@ -155,116 +157,6 @@ THIRD_PARTY_INCLUDES_END
 #include <sys/types.h>
 #include <unistd.h>
 #endif
-
-// SlateFileDialogs 资源覆盖: UE 引擎自带的 Engine/Content/SlateFileDialogs/ 不会
-// 被 cook/pack 到独立 runtime 中,导致 Linux 桌面 FDesktopPlatformModule 弹出的
-// 保存/打开对话框图标空白。我们把 PNG 资源 stage 到 <ProjectDir>/Content/SlateFileDialogs/,
-// 然后在启动时注册同名 FSlateStyleSet 覆盖默认,使其从项目 Content 加载图标。
-#include "Styling/SlateStyle.h"
-#include "Styling/SlateStyleRegistry.h"
-#include "Interfaces/IPluginManager.h"
-#include "Modules/ModuleManager.h"
-#include "Misc/Paths.h"
-#include "HAL/FileManager.h"
-
-namespace
-{
-	// 注册的 StyleSet 名称必须与 FSlateFileDialogsStyle::GetStyleSetName() 一致
-	// 才能覆盖 UE 默认的 SlateFileDialogsStyle。
-	const FName GSlateFileDialogsStyleName(TEXT("SlateFileDialogsStyle"));
-	TSharedPtr<FSlateStyleSet> GOverridingSlateFileDialogsStyle;
-
-	void RegisterProjectSlateFileDialogsStyleOverride()
-	{
-		// 资源路径与 html 文件一致(打包后路径):
-		//   <ProjectDir>/WebNativeBrowser/SlateFileDialogs/<Icons|Common>/xxx.png
-		// 由 Build.cs 用 RuntimeDependencies + NonUFS 从 Engine/Content/SlateFileDialogs 复制过来。
-		// 编辑器下也用同样路径(在运行 RunUAT BuildEditor 之前需要手动 copy 一次,见 docs)。
-
-		// 优先查找项目根的 WebNativeBrowser/SlateFileDialogs 目录
-		FString StagedDir = FPaths::Combine(FPaths::ProjectDir(), TEXT("WebNativeBrowser"), TEXT("SlateFileDialogs"));
-
-		// 备用:也可能是 Engine/Content/SlateFileDialogs(纯编辑器,未打包)
-		if (!FPaths::DirectoryExists(StagedDir))
-		{
-			FString EngineFallback = FPaths::Combine(FPaths::EngineContentDir(), TEXT("SlateFileDialogs"));
-			if (FPaths::DirectoryExists(EngineFallback))
-			{
-				StagedDir = EngineFallback;
-			}
-			else
-			{
-				UE_LOG(LogWebNative, Verbose, TEXT("WebNativeBrowser: SlateFileDialogs directory not found at %s or %s, skip override."), *StagedDir, *EngineFallback);
-				return;
-			}
-		}
-
-		// 验证至少存在一个 PNG(防止空覆盖)
-		// 注意: IFileManager::FindFiles 不支持相对路径,
-		// FPaths::ProjectDir() 在打包程序里返回的是相对路径 "..\\..\\..\\UE5_8Webview",
-		// 必须用 IPlatformFile::IterateDirectoryRecursively 递归遍历(参考 LicenseManager.cpp)
-		IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
-		int32 PngFound = 0;
-		if (FPaths::DirectoryExists(StagedDir))
-		{
-			PlatformFile.IterateDirectoryRecursively(*StagedDir, [&PngFound](const TCHAR* Filename, bool bIsDir) -> bool
-			{
-				if (!bIsDir && FString(Filename).EndsWith(TEXT(".png"), ESearchCase::IgnoreCase))
-				{
-					++PngFound;
-				}
-				return true; // 继续遍历
-			});
-		}
-		if (PngFound == 0)
-		{
-			UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: %s exists but contains no PNG, skip override."), *StagedDir);
-			return;
-		}
-
-		// ContentRoot 必须是 StagedDir 的父目录(因为 StyleSet 内部用 "SlateFileDialogs/Icons/icon_file_folder_40x" 拼接)
-		FString ContentRoot = FPaths::GetPath(StagedDir);
-		// 此时 ContentRoot = <ProjectDir>/WebNativeBrowser/
-		// StyleSet 内部加载 SlateFileDialogs/Icons/icon_file_folder_40x.png 时会拼接为:
-		//   <ProjectDir>/WebNativeBrowser/SlateFileDialogs/Icons/icon_file_folder_40x.png
-
-		// 构造同名 StyleSet
-		GOverridingSlateFileDialogsStyle = MakeShared<FSlateStyleSet>(GSlateFileDialogsStyleName);
-		GOverridingSlateFileDialogsStyle->SetContentRoot(ContentRoot);
-
-		// 关键修复: 必须先强制加载 ISlateFileDialogsModule, 让引擎先注册它的
-		// SlateFileDialogsStyle, 然后我们再 Unregister + Register 覆盖。
-		// 如果不先加载引擎模块, 我们先注册后, 用户点 Upload 时引擎模块才被
-		// 首次加载, 它的 Initialize() 会 check(!FindSlateStyle(...)) 失败 → 崩溃。
-		if (IModuleInterface* SlateFileDialogsModule = FModuleManager::Get().LoadModulePtr<IModuleInterface>(TEXT("SlateFileDialogs")))
-		{
-			UE_LOG(LogWebNative, Log, TEXT("WebNativeBrowser: SlateFileDialogs module loaded."));
-		}
-
-		// 现在引擎的 SlateFileDialogsStyle 应该已经注册, Unregister 它再注册我们的
-		if (const ISlateStyle* ExistingStyle = FSlateStyleRegistry::FindSlateStyle(GSlateFileDialogsStyleName))
-		{
-			UE_LOG(LogWebNative, Log, TEXT("WebNativeBrowser: existing SlateFileDialogsStyle found, unregistering before override."));
-			// UnRegisterSlateStyle 接受 const FSlateStyleSet&, 现有 style 必须是 FSlateStyleSet
-			// (UE 引擎的 SlateFileDialogsStyle 就是 FSlateStyleSet)
-			FSlateStyleRegistry::UnRegisterSlateStyle(*static_cast<const FSlateStyleSet*>(ExistingStyle));
-		}
-
-		// 注册到 SlateStyleRegistry,同名会覆盖默认
-		FSlateStyleRegistry::RegisterSlateStyle(*GOverridingSlateFileDialogsStyle);
-		UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: registered SlateFileDialogs style override at %s (PNGs=%d)"),
-			*StagedDir, PngFound);
-	}
-
-	void UnregisterProjectSlateFileDialogsStyleOverride()
-	{
-		if (GOverridingSlateFileDialogsStyle.IsValid())
-		{
-			FSlateStyleRegistry::UnRegisterSlateStyle(*GOverridingSlateFileDialogsStyle);
-			GOverridingSlateFileDialogsStyle.Reset();
-		}
-	}
-}
 
 namespace
 {
@@ -467,8 +359,6 @@ static bool IsVaApiAvailable()
 	{
 		return false;
 	}
-	// vaInitialize is the canonical entry-point; it returns 0 (VA_STATUS_SUCCESS)
-	// only when the system has a working VA driver.
 	using VaInitFn = int (*)(void*, int*, int*);
 	VaInitFn VaInit = reinterpret_cast<VaInitFn>(dlsym(VaHandle, "vaInitialize"));
 	bool bAvailable = false;
@@ -497,6 +387,7 @@ constexpr char WNBRMessageUEToJs[] = "WN::UE_TO_JS";
 constexpr char WNBRMessageUEToJsBatch[] = "WN::UE_TO_JS_BATCH";
 constexpr uint32_t WNBRUEToJSBatchMagic = 0x4A534255; // UBJS
 constexpr uint32_t WNBRUEToJSBatchVersion = 1;
+constexpr size_t WNBRMaxSharedBatchBytes = 64ull * 1024ull * 1024ull;
 constexpr size_t WNBRMaxBatchScriptBytes = 16ull * 1024ull * 1024ull;
 constexpr size_t WNBRBatchChunkSize = 20000;
 
@@ -512,6 +403,7 @@ constexpr char WNBridgeScript[] = R"JS(
   }
 
   const listeners = Object.create(null);
+  let listenerVersion = 0;
   const pendingNames = [];
   const pendingBodies = [];
   let pendingChars = 0;
@@ -546,19 +438,10 @@ constexpr char WNBridgeScript[] = R"JS(
   const emit = (functionName, messageBody) => {
     const name = String(functionName || '');
     const raw = messageBody == null ? '' : String(messageBody);
-    let body = raw;
-    if (raw.length === 0) {
-      body = {};
-    } else {
-      try {
-        body = JSON.parse(raw);
-      } catch (_) {
-      }
-    }
     const callbacks = listeners[name] ? listeners[name].slice() : [];
     for (const callback of callbacks) {
       try {
-        callback(body);
+        callback(raw);
       } catch (error) {
         console.error(error);
       }
@@ -576,13 +459,18 @@ constexpr char WNBridgeScript[] = R"JS(
       }
       listeners[name] = listeners[name] || [];
       listeners[name].push(callback);
+      listenerVersion++;
     },
     off(functionName, callback) {
       const name = String(functionName || '');
       if (!listeners[name]) {
         return;
       }
-      listeners[name] = listeners[name].filter((entry) => entry !== callback);
+      const updated = listeners[name].filter((entry) => entry !== callback);
+      if (updated.length !== listeners[name].length) {
+        listeners[name] = updated;
+        listenerVersion++;
+      }
     },
     send(functionName, messageBody) {
       const name = String(functionName || '');
@@ -591,10 +479,15 @@ constexpr char WNBridgeScript[] = R"JS(
         body = '';
       } else if (typeof messageBody === 'object') {
         try {
-          body = JSON.stringify(messageBody);
+          const serialized = JSON.stringify(messageBody);
+          if (serialized === undefined) {
+            console.error('[WebNative] send: JSON.stringify returned undefined for', functionName);
+            return false;
+          }
+          body = serialized;
         } catch (error) {
           console.error('[WebNative] send: JSON.stringify failed for', functionName, error);
-          body = '';
+          return false;
         }
       } else {
         body = String(messageBody);
@@ -607,29 +500,44 @@ constexpr char WNBridgeScript[] = R"JS(
       } else {
         scheduleFlush();
       }
+      return true;
+    },
+    __receive(payload) {
+      payload = payload || {};
+      const functionName = payload.functionName || payload.name || '';
+      const messageBody = payload.messageBody == null
+        ? (payload.body == null ? '' : payload.body)
+        : payload.messageBody;
+      emit(functionName, messageBody);
     },
     __receiveBatch(messages) {
       if (!Array.isArray(messages)) return;
-      let lastName = '', lastCbs = null;
+      let lastName = '';
+      let lastCallbacks = null;
+      let lastListenerVersion = -1;
+
       for (let i = 0; i < messages.length; i++) {
         const pair = messages[i];
-        if (!pair || !pair[0]) continue;
-        const name = pair[0];
-        const raw = pair[1] == null ? '' : pair[1];
+        if (!pair) continue;
+        const name = String(pair[0] || '');
+        const raw = pair[1] == null ? '' : String(pair[1]);
         let cbs;
-        if (name === lastName) {
-          cbs = lastCbs;
+        if (name === lastName && listenerVersion === lastListenerVersion) {
+          cbs = lastCallbacks;
         } else {
           cbs = listeners[name];
           lastName = name;
-          lastCbs = cbs || null;
+          lastCallbacks = cbs || null;
+          lastListenerVersion = listenerVersion;
         }
-        if (!cbs) continue;
+        if (!cbs || cbs.length === 0) continue;
+
         if (cbs.length === 1) {
-          try { cbs[0](raw); } catch (_) {}
+          try { cbs[0](raw); } catch (error) { console.error(error); }
         } else {
-          for (let j = 0; j < cbs.length; j++) {
-            try { cbs[j](raw); } catch (_) {}
+          const callbacks = cbs.slice();
+          for (let j = 0; j < callbacks.length; j++) {
+            try { callbacks[j](raw); } catch (error) { console.error(error); }
           }
         }
       }
@@ -674,7 +582,13 @@ constexpr char WNBridgeScript[] = R"JS(
       try {
         Object.defineProperty(window, 'alert', { value: function(message) { createModal(escapeHtml(message), '', [{ text: 'OK', style: btnPrimary }]); }, writable: true, configurable: true, enumerable: false });
         Object.defineProperty(window, 'confirm', { value: function(message, callback) { let result = false; createModal(escapeHtml(message), '', [{ text: 'OK', style: btnPrimary, onClick: () => { result = true; if (callback) callback(true); } }, { text: 'Cancel', style: btnSecondary, onClick: () => { if (callback) callback(false); } }]); return result; }, writable: true, configurable: true, enumerable: false });
-      } catch (e) {}
+        Object.defineProperty(window, 'prompt', { value: function(message, defaultValue, callback) { createModal(escapeHtml(message), '<input type="text" id="__wnPromptInput" style="width:100%;margin-top:16px;padding:10px 12px;background:#f1f3f4;border:1px solid #dadce0;border-radius:4px;color:#202124;font-size:14px;outline:none;font-family:inherit;" value="' + escapeHtml(defaultValue || '') + '" />', [{ text: 'OK', style: btnPrimary, onClick: () => { const input = document.getElementById('__wnPromptInput'); if (callback) callback(input ? input.value : ''); } }, { text: 'Cancel', style: btnSecondary, onClick: () => { if (callback) callback(null); } }]); setTimeout(() => { const input = document.getElementById('__wnPromptInput'); if (input) { input.focus(); input.select(); } }, 200); return defaultValue || ''; }, writable: true, configurable: true, enumerable: false });
+      } catch (e) {
+        // fallback: 直接赋值(部分环境 Object.defineProperty 会失败)
+        window.alert = function(message) { createModal(escapeHtml(message), '', [{ text: 'OK', style: btnPrimary }]); };
+        window.confirm = function(message, callback) { let result = false; createModal(escapeHtml(message), '', [{ text: 'OK', style: btnPrimary, onClick: () => { result = true; if (callback) callback(true); } }, { text: 'Cancel', style: btnSecondary, onClick: () => { if (callback) callback(false); } }]); return result; };
+        window.prompt = function(message, defaultValue, callback) { createModal(escapeHtml(message), '<input type="text" id="__wnPromptInput" style="width:100%;margin-top:16px;padding:10px 12px;background:#f1f3f4;border:1px solid #dadce0;border-radius:4px;color:#202124;font-size:14px;outline:none;font-family:inherit;" value="' + escapeHtml(defaultValue || '') + '" />', [{ text: 'OK', style: btnPrimary, onClick: () => { const input = document.getElementById('__wnPromptInput'); if (callback) callback(input ? input.value : ''); } }, { text: 'Cancel', style: btnSecondary, onClick: () => { if (callback) callback(null); } }]); setTimeout(() => { const input = document.getElementById('__wnPromptInput'); if (input) { input.focus(); input.select(); } }, 200); return defaultValue || ''; };
+      }
     };
     installOverride();
   }
@@ -773,7 +687,11 @@ static std::string WNBMakeDispatchScript(const std::string& FunctionName, const 
 
 static bool WNBReadUInt32FromPtr(const uint8_t*& Cursor, const uint8_t* End, uint32_t& OutValue)
 {
-	if (!Cursor || Cursor + sizeof(uint32_t) > End) { return false; }
+	if (!Cursor || !End || Cursor > End
+		|| static_cast<size_t>(End - Cursor) < sizeof(uint32_t))
+	{
+		return false;
+	}
 	std::memcpy(&OutValue, Cursor, sizeof(uint32_t));
 	Cursor += sizeof(uint32_t);
 	return true;
@@ -927,11 +845,38 @@ public:
 		CefRefPtr<CefFrame> Frame = Context ? Context->GetFrame() : nullptr;
 		if (!Frame) { ReturnValue = CefV8Value::CreateBool(false); return true; }
 #if PLATFORM_LINUX
-		// Single-process mode: CefSharedProcessMessageBuilder is designed for
-		// cross-process IPC and may not route correctly in-process. Use the
-		// individual CefProcessMessage fallback path instead.
-		WNBSendFallbackMessages(Frame, Arguments[0], Arguments[1]);
-		ReturnValue = CefV8Value::CreateBool(true);
+		// Single-process mode: SendProcessMessage (Mojo IPC) is broken.
+		// Directly enqueue messages into the FImpl message queue via the
+		// global browser->impl bridge. This bypasses IPC entirely and is
+		// significantly faster (direct function call vs IPC round-trip).
+		CefRefPtr<CefBrowser> Browser = Context ? Context->GetBrowser() : nullptr;
+		if (Browser)
+		{
+			const int32 BrowserIdentifier = Browser->GetIdentifier();
+			const int NameCount = Arguments[0]->IsArray() ? Arguments[0]->GetArrayLength() : 0;
+			const int BodyCount = Arguments[1]->IsArray() ? Arguments[1]->GetArrayLength() : 0;
+			const int Count = std::min(NameCount, BodyCount);
+			std::vector<std::pair<std::string, std::string>> Msgs;
+			Msgs.reserve(Count);
+			for (int Index = 0; Index < Count; ++Index)
+			{
+				CefRefPtr<CefV8Value> NameValue = Arguments[0]->GetValue(Index);
+				CefRefPtr<CefV8Value> BodyValue = Arguments[1]->GetValue(Index);
+				Msgs.emplace_back(
+					NameValue ? NameValue->GetStringValue().ToString() : std::string(),
+					BodyValue ? BodyValue->GetStringValue().ToString() : std::string());
+			}
+			if (WNBTryEnqueueMessagesBatchForBrowser(BrowserIdentifier, Msgs))
+			{
+				ReturnValue = CefV8Value::CreateBool(true);
+				return true;
+			}
+		}
+
+		// No implementation is registered while browser creation/teardown is
+		// crossing its lifetime boundary. The channel is not available then;
+		// do not send through the unsupported in-process Mojo fallback.
+		ReturnValue = CefV8Value::CreateBool(false);
 #else
 		CefRefPtr<CefProcessMessage> SharedMessage;
 		const bool bBuilt = WNBBuildSharedMessage(Arguments[0], Arguments[1], SharedMessage);
@@ -994,6 +939,12 @@ public:
 			return;
 		}
 		AppendCommonCommandLineSwitches(CommandLine);
+
+		// Bind every native Helper to this exact UE process. The Helper uses
+		// this private switch only for abnormal-exit cleanup; normal shutdown
+		// continues to use CefShutdown() and KillResidualCefSubprocesses().
+		const FString OwnerPid = FString::Printf(TEXT("%u"), FPlatformProcess::GetCurrentProcessId());
+		CommandLine->AppendSwitchWithValue("webnative-owner-pid", TCHAR_TO_UTF8(*OwnerPid));
 	}
 
 	// -- CefRenderProcessHandler (for Linux single-process mode) ------------
@@ -1002,12 +953,21 @@ public:
 	// The browser CefApp also serves as the render process handler so that
 	// OnContextCreated fires and the JS bridge (WebNativeNativeFlush +
 	// WNNativeBridgeScript) gets injected into every page.
+	// In multi-process mode these are handled by the WebNativeBrowserHelper
+	// subprocess; the guards below ensure we don't double-inject.
 
 	virtual void OnContextCreated(
 		CefRefPtr<CefBrowser> Browser,
 		CefRefPtr<CefFrame> Frame,
 		CefRefPtr<CefV8Context> Context) override
 	{
+#if PLATFORM_LINUX
+		// 多进程模式下由 Helper 子进程处理，主进程跳过
+		if (!FWebNativeBrowserModule::Get().GetRuntimeOptions().bLinuxSingleProcess)
+		{
+			return;
+		}
+#endif
 		CefRefPtr<CefV8Value> Global = Context->GetGlobal();
 		CefRefPtr<CefV8Value> FlushFunction = CefV8Value::CreateFunction(
 			"WebNativeNativeFlush",
@@ -1027,6 +987,13 @@ public:
 		CefProcessId SourceProcess,
 		CefRefPtr<CefProcessMessage> Message) override
 	{
+#if PLATFORM_LINUX
+		// 多进程模式下由 Helper 子进程处理，主进程跳过
+		if (!FWebNativeBrowserModule::Get().GetRuntimeOptions().bLinuxSingleProcess)
+		{
+			return false;
+		}
+#endif
 		if (!Frame || SourceProcess != PID_BROWSER)
 		{
 			return false;
@@ -1062,7 +1029,9 @@ private:
 	{
 		if (!Message) return true;
 		CefRefPtr<CefSharedMemoryRegion> Region = Message->GetSharedMemoryRegion();
-		if (!Region || !Region->IsValid() || !Region->Memory() || Region->Size() < sizeof(uint32_t) * 3)
+		if (!Region || !Region->IsValid() || !Region->Memory()
+			|| Region->Size() < sizeof(uint32_t) * 3
+			|| Region->Size() > WNBRMaxSharedBatchBytes)
 			return true;
 
 		const uint8_t* ReadPtr = static_cast<const uint8_t*>(Region->Memory());
@@ -1076,6 +1045,10 @@ private:
 			|| Version != WNBRUEToJSBatchVersion)
 			return true;
 
+		const size_t RemainingBytes = static_cast<size_t>(End - ReadPtr);
+		if (static_cast<size_t>(Count) > RemainingBytes / (sizeof(uint32_t) * 2))
+			return true;
+
 		std::vector<std::pair<std::string, std::string>> Messages;
 		Messages.reserve(Count);
 		for (uint32_t Index = 0; Index < Count; ++Index)
@@ -1083,13 +1056,13 @@ private:
 			uint32_t NameLength = 0, BodyLength = 0;
 			if (!WNBReadUInt32FromPtr(ReadPtr, End, NameLength)
 				|| !WNBReadUInt32FromPtr(ReadPtr, End, BodyLength)
-				|| ReadPtr + NameLength > End)
+				|| static_cast<size_t>(NameLength) > static_cast<size_t>(End - ReadPtr))
 				return true;
 
 			std::string FunctionName(reinterpret_cast<const char*>(ReadPtr), static_cast<size_t>(NameLength));
 			ReadPtr += NameLength;
 
-			if (ReadPtr + BodyLength > End) return true;
+			if (static_cast<size_t>(BodyLength) > static_cast<size_t>(End - ReadPtr)) return true;
 			std::string MessageBody(reinterpret_cast<const char*>(ReadPtr), static_cast<size_t>(BodyLength));
 			ReadPtr += BodyLength;
 			Messages.emplace_back(std::move(FunctionName), std::move(MessageBody));
@@ -1186,13 +1159,22 @@ private:
 		// override individual switches (CEF's AppendSwitch is idempotent —
 		// the last value wins for switch-with-value, and duplicate boolean
 		// switches are ignored).
-		AppendCefArgs(CommandLine,
-			TEXT("disable-features=SitePerProcess,IsolateOrigins,OutOfBlinkCors,"
+		FString DisabledFeatures =
+			TEXT("SitePerProcess,IsolateOrigins,OutOfBlinkCors,"
 				 "BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights,"
 				 "PrivateNetworkAccessRespectPreflightResults,PrivateNetworkAccessPermissionPrompt,"
 				 "SameSiteByDefaultCookies,CookiesWithoutSameSiteMustBeSecure,SchemefulSameSite,"
 				 "ThirdPartyStoragePartitioning,PartitionedCookies,ThirdPartyCookiesDeprecationTrial,"
-				 "TrackingProtection3pcd"));
+				 "TrackingProtection3pcd");
+#if PLATFORM_LINUX
+		if (Options.bLinuxSingleProcess)
+		{
+			DisabledFeatures += TEXT(",NetworkService");
+		}
+#endif
+		CommandLine->AppendSwitchWithValue(
+			"disable-features",
+			std::string(TCHAR_TO_UTF8(*DisabledFeatures)));
 		AppendCefArgs(CommandLine, TEXT("disable-site-isolation-trials"));
 		AppendCefArgs(CommandLine, TEXT("disable-web-security"));
 		AppendCefArgs(CommandLine, TEXT("allow-file-access-from-files"));
@@ -1201,11 +1183,13 @@ private:
 		AppendCefArgs(CommandLine, TEXT("allow-insecure-localhost"));
 
 #if PLATFORM_LINUX
-		// On Linux, keep CEF single-process to avoid NetworkService IPC failures
-		// on certain hardware combinations (e.g. Kylin + domestic CPUs + Lisuan GPU).
-		// NetworkService runs in-process, bypassing Mojo IPC that can hang.
-		CommandLine->AppendSwitch("single-process");
-		AppendCefArgs(CommandLine, TEXT("disable-features=NetworkService"));
+		// Linux 下根据配置选择单进程/多进程模式。
+		// 单进程（默认）：兼容性好，避免国产化硬件上 NetworkService Mojo IPC 挂起。
+		// 多进程：性能更好（V8 独立 malloc arena），Renderer/Utility 为独立子进程。
+		if (Options.bLinuxSingleProcess)
+		{
+			CommandLine->AppendSwitch("single-process");
+		}
 #endif
 
 		AppendCefArgs(CommandLine, Options.CefCoreArgs);
@@ -1222,6 +1206,23 @@ private:
 FWebNativeBrowserModule& FWebNativeBrowserModule::Get()
 {
 	return FModuleManager::LoadModuleChecked<FWebNativeBrowserModule>("WebNativeBrowser");
+}
+
+void FWebNativeBrowserModule::EnsureMultiOpenInstanceId()
+{
+	if (!MultiOpenInstanceId.IsEmpty())
+	{
+		return;
+	}
+
+	// Keep the human-readable timestamp while adding the owning UE PID. A
+	// timestamp with one-second precision is not unique when two instances
+	// start together and could otherwise make one instance delete the other's
+	// cache/log directory.
+	MultiOpenInstanceId = FString::Printf(
+		TEXT("%s_%u"),
+		*FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S")),
+		FPlatformProcess::GetCurrentProcessId());
 }
 
 void FWebNativeBrowserModule::StartupModule()
@@ -1251,73 +1252,12 @@ void FWebNativeBrowserModule::StartupModule()
 	// 先加载配置,然后清除旧日志/缓存 (必须在日志设备注册之前,否则文件被占用无法删除)
 	LoadRuntimeOptionsFromConfig();
 
-	// 单开模式: 清理多开遗留的 cef_* 和 WebNativeCache_* 目录 (带日期的)
-	// cef 和 WebNativeCache 目录由 clearlog/clearcache 配置决定是否清除
-	if (!RuntimeOptions.bMultiOpen)
-	{
-		// 清理多开遗留的 cef_* 日志目录 (带日期的,不含 cef 本身)
-		{
-			FString LogDirPath = FPaths::ConvertRelativePathToFull(FPaths::ProjectLogDir());
-			LogDirPath.RemoveFromEnd(TEXT("/"));
-			LogDirPath.RemoveFromEnd(TEXT("\\"));
-			TArray<FString> LogDirs;
-			IFileManager::Get().FindFiles(LogDirs, *(LogDirPath / TEXT("*")), false, true);
-			for (const FString& Dir : LogDirs)
-			{
-				if (Dir.StartsWith(TEXT("cef_")))
-				{
-					const FString FullPath = FPaths::Combine(LogDirPath, Dir);
-					IFileManager::Get().DeleteDirectory(*FullPath, false, true);
-				}
-			}
-		}
-		// 清理多开遗留的 WebNativeCache_* 缓存目录 (带日期的,不含 WebNativeCache 本身)
-		{
-			FString SavedDirPath = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir());
-			SavedDirPath.RemoveFromEnd(TEXT("/"));
-			SavedDirPath.RemoveFromEnd(TEXT("\\"));
-			TArray<FString> CacheDirs;
-			IFileManager::Get().FindFiles(CacheDirs, *(SavedDirPath / TEXT("*")), false, true);
-			for (const FString& Dir : CacheDirs)
-			{
-				if (Dir.StartsWith(TEXT("WebNativeCache_")))
-				{
-					const FString FullPath = FPaths::Combine(SavedDirPath, Dir);
-					IFileManager::Get().DeleteDirectory(*FullPath, false, true);
-				}
-			}
-		}
-		// 由配置决定是否清除 cef 和 WebNativeCache 目录
-		if (RuntimeOptions.bClearLog)
-		{
-			const FString CefLogDir = FPaths::Combine(FPaths::ProjectLogDir(), TEXT("cef"));
-			if (FPaths::DirectoryExists(CefLogDir))
-			{
-				IFileManager::Get().DeleteDirectory(*CefLogDir, false, true);
-			}
-		}
-		if (RuntimeOptions.bClearCache)
-		{
-			const FString CefCacheDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("WebNativeCache"));
-			if (FPaths::DirectoryExists(CefCacheDir))
-			{
-				IFileManager::Get().DeleteDirectory(*CefCacheDir, false, true);
-			}
-		}
-	}
-
 	// 创建日志文件,确保后续所有日志都写入文件
 	FString PluginLogPath;
-	if (RuntimeOptions.bMultiOpen)
-	{
-		MultiOpenInstanceId = FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S"));
-		PluginLogPath = FPaths::Combine(FPaths::ProjectLogDir(),
-			*FString::Printf(TEXT("cef_%s/WebNativeBrowser.log"), *MultiOpenInstanceId));
-	}
-	else
-	{
-		PluginLogPath = FPaths::Combine(FPaths::ProjectLogDir(), TEXT("cef/WebNativeBrowser.log"));
-	}
+	EnsureMultiOpenInstanceId();
+	PluginLogPath = FPaths::Combine(FPaths::ProjectLogDir(),
+		*FString::Printf(TEXT("cef_%s"), *MultiOpenInstanceId),
+		TEXT("WebNativeBrowser.log"));
 	CefLogDevice = new FWebNativeBrowserLogDevice(PluginLogPath);
 	static_cast<FWebNativeBrowserLogDevice*>(CefLogDevice)->Register();
 
@@ -1349,14 +1289,6 @@ void FWebNativeBrowserModule::StartupModule()
 		});
 	}
 
-	// 覆盖 SlateFileDialogs 默认 StyleSet,使其从项目 Content/SlateFileDialogs/ 加载图标
-	// 必须在 SlateFileDialogs 模块 Initialize() 之后执行才能覆盖,
-	// 而 SlateFileDialogs 是 Default LoadingPhase,与本模块同阶段,顺序不一定。
-	// 因此在 OnPostEngineInit 之后执行最稳。
-	PostEngineInitHandle = WN_ON_POST_ENGINE_INIT.AddLambda([]()
-	{
-		RegisterProjectSlateFileDialogsStyleOverride();
-	});
 }
 
 void FWebNativeBrowserModule::ShutdownModule()
@@ -1368,27 +1300,20 @@ void FWebNativeBrowserModule::ShutdownModule()
 		PreExitHandle.Reset();
 	}
 
-	if (PostEngineInitHandle.IsValid())
-	{
-		WN_ON_POST_ENGINE_INIT.Remove(PostEngineInitHandle);
-		PostEngineInitHandle.Reset();
-	}
-
-	UnregisterProjectSlateFileDialogsStyleOverride();
-
 	if (AppActivationHandle.IsValid() && FSlateApplication::IsInitialized())
 	{
 		FSlateApplication::Get().OnApplicationActivationStateChanged().Remove(AppActivationHandle);
 		AppActivationHandle.Reset();
 	}
 
-	if (CefLogDevice)
-	{
-		delete static_cast<FWebNativeBrowserLogDevice*>(CefLogDevice);
-		CefLogDevice = nullptr;
-	}
-
 	ShutdownCefRuntime();
+
+	// OnPreExit normally performs the first cleanup. A few Chromium database
+	// handles can finish releasing later in UE's shutdown sequence, so retry
+	// the same exact per-process directories at module unload. This remains
+	// safe for multi-open because no directory discovery or wildcard is used.
+	CleanupInstanceDirectories();
+	LaunchDeferredInstanceCleanup();
 }
 
 void FWebNativeBrowserModule::ShutdownCefRuntime()
@@ -1402,13 +1327,282 @@ void FWebNativeBrowserModule::ShutdownCefRuntime()
 #if WITH_WN
 	if (bCefInitialized)
 	{
-		UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: calling CefShutdown()."));
-		CefShutdown();
+		const int32 CloseRequestedCount = SWebNativeBrowser::RequestCloseAllBrowsersForShutdown();
+		if (CloseRequestedCount > 0)
+		{
+			UE_LOG(
+				LogWebNative,
+				Display,
+				TEXT("WebNativeBrowser: requested close for %d tracked CEF browser(s)."),
+				CloseRequestedCount);
+		}
+
+		// Require a short stable-zero interval so an asynchronous CreateBrowser
+		// completion cannot race between the first snapshot and CefShutdown().
+		const double CloseDeadline = FPlatformTime::Seconds() + 5.0;
+		double ZeroBrowserSince = 0.0;
+		int32 RemainingBrowserCount = SWebNativeBrowser::GetTrackedBrowserCount();
+		while (FPlatformTime::Seconds() < CloseDeadline)
+		{
+			const double Now = FPlatformTime::Seconds();
+			if (RemainingBrowserCount == 0)
+			{
+				if (ZeroBrowserSince == 0.0)
+				{
+					ZeroBrowserSince = Now;
+				}
+				else if (Now - ZeroBrowserSince >= 0.1)
+				{
+					break;
+				}
+			}
+			else
+			{
+				ZeroBrowserSince = 0.0;
+			}
+
+			FPlatformProcess::Sleep(0.01f);
+			RemainingBrowserCount = SWebNativeBrowser::GetTrackedBrowserCount();
+		}
+
+		if (RemainingBrowserCount > 0)
+		{
+			UE_LOG(
+				LogWebNative,
+				Warning,
+				TEXT("WebNativeBrowser: %d CEF browser(s) did not complete OnBeforeClose within 5 seconds; continuing shutdown."),
+				RemainingBrowserCount);
+		}
+		else if (CloseRequestedCount > 0)
+		{
+			UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: all CEF browsers completed OnBeforeClose."));
+		}
+
+		// Release shutdown-only CefRefPtr values before CefShutdown(), after
+		// which no CEF object may be referenced.
+		SWebNativeBrowser::ClearTrackedBrowsersForShutdown();
+		bool bCallCefShutdown = true;
+#if PLATFORM_LINUX
+		if (RuntimeOptions.bLinuxSingleProcess)
+		{
+			// Chromium/CEF's --single-process switch is an unsupported
+			// diagnostic mode. Current Linux CEF builds raise SIGTRAP from
+			// CefShutdown even after every browser reached OnBeforeClose.
+			// All browser-facing objects are already detached and closed above;
+			// let process termination reclaim the remaining in-process Chromium
+			// runtime instead of turning a normal UE exit into a crash.
+			bCallCefShutdown = false;
+			UE_LOG(
+				LogWebNative,
+				Warning,
+				TEXT("WebNativeBrowser: skipping CefShutdown() for unsupported Linux single-process mode to avoid Chromium SIGTRAP during application exit."));
+		}
+#endif
+		if (bCallCefShutdown)
+		{
+			UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: calling CefShutdown()."));
+			CefShutdown();
+			UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: CefShutdown() returned."));
+		}
 		bCefInitialized = false;
 	}
 #endif
 
 	KillResidualCefSubprocesses();
+
+	UE_LOG(
+		LogWebNative,
+		Display,
+		TEXT("WebNativeBrowser: instance cleanup requested: id=%s, clear_cache=%d, clear_log=%d."),
+		*MultiOpenInstanceId,
+		RuntimeOptions.bClearCache ? 1 : 0,
+		RuntimeOptions.bClearLog ? 1 : 0);
+
+	// Stop writing to WebNativeBrowser.log before removing its per-instance
+	// directory.
+	if (CefLogDevice)
+	{
+		delete static_cast<FWebNativeBrowserLogDevice*>(CefLogDevice);
+		CefLogDevice = nullptr;
+	}
+
+	CleanupInstanceDirectories();
+}
+
+void FWebNativeBrowserModule::CleanupInstanceDirectories()
+{
+	if (MultiOpenInstanceId.IsEmpty())
+	{
+		UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: skipped instance cleanup because the instance id is empty."));
+		return;
+	}
+
+	if (RuntimeOptions.bClearCache)
+	{
+		const FString CefCacheDir = FPaths::ConvertRelativePathToFull(FPaths::Combine(
+			FPaths::ProjectSavedDir(),
+			*FString::Printf(TEXT("WebNativeCache_%s"), *MultiOpenInstanceId)));
+		DeleteInstanceDirectoryWithRetry(CefCacheDir, TEXT("cache"));
+	}
+
+	if (RuntimeOptions.bClearLog)
+	{
+		const FString CefLogDir = FPaths::ConvertRelativePathToFull(FPaths::Combine(
+			FPaths::ProjectLogDir(),
+			*FString::Printf(TEXT("cef_%s"), *MultiOpenInstanceId)));
+		DeleteInstanceDirectoryWithRetry(CefLogDir, TEXT("log"));
+	}
+}
+
+void FWebNativeBrowserModule::LaunchDeferredInstanceCleanup() const
+{
+	if (MultiOpenInstanceId.IsEmpty())
+	{
+		return;
+	}
+
+	const FString CacheDirectory = FPaths::ConvertRelativePathToFull(FPaths::Combine(
+		FPaths::ProjectSavedDir(),
+		*FString::Printf(TEXT("WebNativeCache_%s"), *MultiOpenInstanceId)));
+	const FString LogDirectory = FPaths::ConvertRelativePathToFull(FPaths::Combine(
+		FPaths::ProjectLogDir(),
+		*FString::Printf(TEXT("cef_%s"), *MultiOpenInstanceId)));
+	const bool bCacheStillExists =
+		RuntimeOptions.bClearCache && FPaths::DirectoryExists(CacheDirectory);
+	const bool bLogStillExists =
+		RuntimeOptions.bClearLog && FPaths::DirectoryExists(LogDirectory);
+	if (!bCacheStillExists && !bLogStillExists)
+	{
+		return;
+	}
+
+	const FString HelperPath = GetCefHelperPath();
+	if (HelperPath.IsEmpty())
+	{
+		UE_LOG(
+			LogWebNative,
+			Warning,
+			TEXT("WebNativeBrowser: deferred cleanup was needed but the Helper executable was not found."));
+		return;
+	}
+
+	FString Arguments = FString::Printf(
+		TEXT("--webnative-cleanup-owner-pid=%u"),
+		FPlatformProcess::GetCurrentProcessId());
+	if (bCacheStillExists)
+	{
+		Arguments += FString::Printf(
+			TEXT(" --webnative-cleanup-cache=\"%s\""),
+			*CacheDirectory);
+	}
+	if (bLogStillExists)
+	{
+		Arguments += FString::Printf(
+			TEXT(" --webnative-cleanup-log=\"%s\""),
+			*LogDirectory);
+	}
+
+	uint32 CleanupProcessId = 0;
+	FProcHandle CleanupProcess = FPlatformProcess::CreateProc(
+		*HelperPath,
+		*Arguments,
+		true,
+		true,
+		true,
+		&CleanupProcessId,
+		0,
+		nullptr,
+		nullptr);
+	if (!CleanupProcess.IsValid())
+	{
+		UE_LOG(
+			LogWebNative,
+			Warning,
+			TEXT("WebNativeBrowser: failed to launch deferred cleanup Helper for instance %s."),
+			*MultiOpenInstanceId);
+		return;
+	}
+
+	FPlatformProcess::CloseProc(CleanupProcess);
+	UE_LOG(
+		LogWebNative,
+		Display,
+		TEXT("WebNativeBrowser: launched deferred cleanup Helper pid=%u for instance %s."),
+		CleanupProcessId,
+		*MultiOpenInstanceId);
+}
+
+bool FWebNativeBrowserModule::DeleteInstanceDirectoryWithRetry(
+	const FString& Directory,
+	const TCHAR* DirectoryType) const
+{
+	FString NormalizedDirectory = FPaths::ConvertRelativePathToFull(Directory);
+	FString NormalizedSavedRoot = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir());
+	FPaths::NormalizeDirectoryName(NormalizedDirectory);
+	FPaths::NormalizeDirectoryName(NormalizedSavedRoot);
+
+	const FString SavedRootPrefix = NormalizedSavedRoot + TEXT("/");
+#if PLATFORM_WINDOWS
+	const ESearchCase::Type PathSearchCase = ESearchCase::IgnoreCase;
+#else
+	const ESearchCase::Type PathSearchCase = ESearchCase::CaseSensitive;
+#endif
+	if (!NormalizedDirectory.StartsWith(SavedRootPrefix, PathSearchCase))
+	{
+		UE_LOG(
+			LogWebNative,
+			Error,
+			TEXT("WebNativeBrowser: refused to delete %s directory outside Saved: %s"),
+			DirectoryType,
+			*NormalizedDirectory);
+		return false;
+	}
+
+	if (!FPaths::DirectoryExists(NormalizedDirectory))
+	{
+		UE_LOG(
+			LogWebNative,
+			Display,
+			TEXT("WebNativeBrowser: %s directory already absent for instance %s: %s"),
+			DirectoryType,
+			*MultiOpenInstanceId,
+			*NormalizedDirectory);
+		return true;
+	}
+
+	constexpr int32 MaxDeleteAttempts = 5;
+	for (int32 Attempt = 1; Attempt <= MaxDeleteAttempts; ++Attempt)
+	{
+		const bool bDeleteReportedSuccess =
+			IFileManager::Get().DeleteDirectory(*NormalizedDirectory, false, true);
+		if (bDeleteReportedSuccess || !FPaths::DirectoryExists(NormalizedDirectory))
+		{
+			UE_LOG(
+				LogWebNative,
+				Display,
+				TEXT("WebNativeBrowser: removed %s directory for instance %s on attempt %d: %s"),
+				DirectoryType,
+				*MultiOpenInstanceId,
+				Attempt,
+				*NormalizedDirectory);
+			return true;
+		}
+
+		if (Attempt < MaxDeleteAttempts)
+		{
+			FPlatformProcess::Sleep(0.05f * Attempt);
+		}
+	}
+
+	UE_LOG(
+		LogWebNative,
+		Warning,
+		TEXT("WebNativeBrowser: failed to remove %s directory for instance %s after %d attempts: %s"),
+		DirectoryType,
+		*MultiOpenInstanceId,
+		MaxDeleteAttempts,
+		*NormalizedDirectory);
+	return false;
 }
 
 void FWebNativeBrowserModule::KillResidualCefSubprocesses() const
@@ -1526,6 +1720,9 @@ void FWebNativeBrowserModule::LoadRuntimeOptionsFromConfig()
 		GConfig->GetBool(Section, TEXT("touch_events"), RuntimeOptions.bTouch, GGameIni);
 		GConfig->GetBool(Section, TEXT("keyboard_f5"), RuntimeOptions.bKeyboardF5, GGameIni);
 		GConfig->GetBool(Section, TEXT("ctrl_scale"), RuntimeOptions.bCtrlScale, GGameIni);
+#if PLATFORM_LINUX
+		GConfig->GetBool(Section, TEXT("linux_single_process"), RuntimeOptions.bLinuxSingleProcess, GGameIni);
+#endif
 		GConfig->GetString(Section, TEXT("media_permission_policy"), RuntimeOptions.MediaPermissionPolicy, GGameIni);
 		GConfig->GetString(Section, TEXT("permission_prompt_policy"), RuntimeOptions.PermissionPromptPolicy, GGameIni);
 		GConfig->GetBool(Section, TEXT("allow_microphone"), RuntimeOptions.bAllowMicrophone, GGameIni);
@@ -1548,7 +1745,7 @@ void FWebNativeBrowserModule::LoadRuntimeOptionsFromConfig()
 		GConfig->GetBool(Section, TEXT("allow_other_permission_prompts"), RuntimeOptions.bAllowOtherPermissionPrompts, GGameIni);
 		GConfig->GetBool(Section, TEXT("show_cef_performance_monitor"), RuntimeOptions.bShowCefPerformanceMonitor, GGameIni);
 		GConfig->GetBool(Section, TEXT("show_download_notification"), RuntimeOptions.bShowDownloadNotification, GGameIni);
-		GConfig->GetBool(Section, TEXT("multi_open"), RuntimeOptions.bMultiOpen, GGameIni);
+		GConfig->GetBool(Section, TEXT("gpu_shared_mutex_per_adapter"), RuntimeOptions.bGpuSharedMutexPerAdapter, GGameIni);
 		GConfig->GetInt(Section, TEXT("debugging_port_min"), RuntimeOptions.RemoteDebuggingPortMin, GGameIni);
 		GConfig->GetInt(Section, TEXT("debugging_port_max"), RuntimeOptions.RemoteDebuggingPortMax, GGameIni);
 		GConfig->GetString(Section, TEXT("cefcore"), RuntimeOptions.CefCoreArgs, GGameIni);
@@ -1556,12 +1753,13 @@ void FWebNativeBrowserModule::LoadRuntimeOptionsFromConfig()
 	}
 
 	bRuntimeOptionsLoaded = true;
-	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: runtime options loaded: offgpu=%d, touch_events=%d, keyboard_f5=%d, ctrl_scale=%d, multi_open=%d, cefcore='%s', cef_args='%s'."),
+	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: runtime options loaded: clear_cache=%d, clear_log=%d, offgpu=%d, touch_events=%d, keyboard_f5=%d, ctrl_scale=%d, cefcore='%s', cef_args='%s'."),
+		RuntimeOptions.bClearCache ? 1 : 0,
+		RuntimeOptions.bClearLog ? 1 : 0,
 		RuntimeOptions.bOffGpu ? 1 : 0,
 		RuntimeOptions.bTouch ? 1 : 0,
 		RuntimeOptions.bKeyboardF5 ? 1 : 0,
 		RuntimeOptions.bCtrlScale ? 1 : 0,
-		RuntimeOptions.bMultiOpen ? 1 : 0,
 		*RuntimeOptions.CefCoreArgs,
 		*RuntimeOptions.CefArgs);
 }
@@ -1599,14 +1797,12 @@ void FWebNativeBrowserModule::ApplyRuntimeOptions(const FWebNativeBrowserRuntime
 		return;
 	}
 
-	const bool bPreservedMultiOpen = RuntimeOptions.bMultiOpen;
 	const int32 PreservedPortMin = RuntimeOptions.RemoteDebuggingPortMin;
 	const int32 PreservedPortMax = RuntimeOptions.RemoteDebuggingPortMax;
 
 	RuntimeOptions = InOptions;
 	// Preserve ini-only fields that widgets / Blueprint shouldn't override
 	// (they come exclusively from [WebView] section in DefaultGame.ini).
-	RuntimeOptions.bMultiOpen = bPreservedMultiOpen;
 	RuntimeOptions.RemoteDebuggingPortMin = PreservedPortMin;
 	RuntimeOptions.RemoteDebuggingPortMax = PreservedPortMax;
 	bRuntimeOptionsLoaded = true;
@@ -1728,6 +1924,11 @@ bool FWebNativeBrowserModule::EnsureCefInitialized()
 {
 #if WITH_WN
 	LoadRuntimeOptionsFromConfig();
+	if (bCefShutdownRequested)
+	{
+		UE_LOG(LogWebNative, Verbose, TEXT("WebNativeBrowser: CEF initialization rejected because shutdown has started."));
+		return false;
+	}
 	if (bCefInitialized)
 	{
 		UE_LOG(LogWebNative, Verbose, TEXT("WebNativeBrowser: EnsureCefInitialized() called, CEF already initialized."));
@@ -1790,7 +1991,6 @@ bool FWebNativeBrowserModule::EnsureCefInitialized()
 
 	// --- port Auto-Selection ---
 	int32 SelectedPort = 9223;
-	if (RuntimeOptions.bMultiOpen)
 	{
 		bool bFound = false;
 		for (int32 Port = RuntimeOptions.RemoteDebuggingPortMin; Port <= RuntimeOptions.RemoteDebuggingPortMax; ++Port)
@@ -1804,7 +2004,7 @@ bool FWebNativeBrowserModule::EnsureCefInitialized()
 		}
 		if (!bFound)
 		{
-			UE_LOG(LogWebNative, Error, TEXT("WebNativeBrowser: multi_open=1 but no available port in range %d-%d."),
+			UE_LOG(LogWebNative, Error, TEXT("WebNativeBrowser: no available port in range %d-%d."),
 				RuntimeOptions.RemoteDebuggingPortMin, RuntimeOptions.RemoteDebuggingPortMax);
 			return false;
 		}
@@ -1842,30 +2042,17 @@ bool FWebNativeBrowserModule::EnsureCefInitialized()
 
 	const FString LocalesPath = FPaths::Combine(RuntimeDir, TEXT("locales"));
 	FString CachePath;
-	if (RuntimeOptions.bMultiOpen)
 	{
-		if (MultiOpenInstanceId.IsEmpty())
-		{
-			MultiOpenInstanceId = FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S"));
-		}
+		EnsureMultiOpenInstanceId();
 		CachePath = FPaths::ConvertRelativePathToFull(FPaths::Combine(
 			FPaths::ProjectSavedDir(),
 			*FString::Printf(TEXT("WebNativeCache_%s"), *MultiOpenInstanceId)));
 	}
-	else
-	{
-		CachePath = FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("WebNativeCache")));
-	}
 	FString LogDir;
-	if (RuntimeOptions.bMultiOpen)
 	{
 		LogDir = FPaths::ConvertRelativePathToFull(FPaths::Combine(
 			FPaths::ProjectLogDir(),
 			*FString::Printf(TEXT("cef_%s"), *MultiOpenInstanceId)));
-	}
-	else
-	{
-		LogDir = FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::ProjectLogDir(), TEXT("cef")));
 	}
 	const FString CefLogFilePath = FPaths::Combine(LogDir, TEXT("cef.log"));
 
@@ -2022,11 +2209,10 @@ bool FWebNativeBrowserModule::EnsureCefInitialized()
 	}
 #endif
 
-	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: calling CefInitialize(cache=%s, log=%s, remote_debugging_port=%d, multi_open=%d, no_sandbox=1, windowless_rendering=1, multi_threaded_message_loop=1)."),
+	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: calling CefInitialize(cache=%s, log=%s, remote_debugging_port=%d, no_sandbox=1, windowless_rendering=1, multi_threaded_message_loop=1)."),
 		*CachePath,
 		*CefLogFilePath,
-		(int32)Settings.remote_debugging_port,
-		RuntimeOptions.bMultiOpen ? 1 : 0);
+		(int32)Settings.remote_debugging_port);
 	bCefInitialized = CefInitialize(MainArgs, Settings, BrowserApp, nullptr);
 	if (!bCefInitialized)
 	{

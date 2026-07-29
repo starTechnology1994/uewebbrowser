@@ -13,6 +13,10 @@ struct FWebNativeBrowserRuntimeOptions
 	bool bTouch = false;
 	bool bKeyboardF5 = false;
 	bool bCtrlScale = false;
+#if PLATFORM_LINUX
+	// Linux 下 CEF 进程模式：true=单进程（默认，兼容性好），false=多进程（性能更好，依赖 Helper 子进程）
+	bool bLinuxSingleProcess = true;
+#endif
 	FString MediaPermissionPolicy = TEXT("allow");
 	FString PermissionPromptPolicy = TEXT("allow");
 	bool bAllowMicrophone = true;
@@ -35,7 +39,7 @@ struct FWebNativeBrowserRuntimeOptions
 	bool bAllowOtherPermissionPrompts = false;
 	bool bShowCefPerformanceMonitor = false;
 	bool bShowDownloadNotification = true;
-	bool bMultiOpen = true;
+	bool bGpuSharedMutexPerAdapter = true;
 	int32 RemoteDebuggingPortMin = 9223;
 	int32 RemoteDebuggingPortMax = 9262;
 	FString CefCoreArgs = TEXT("disable-web-security no-proxy-server allow-file-access-from-files allow-universal-access-from-files allow-running-insecure-content allow-insecure-localhost");
@@ -62,9 +66,13 @@ public:
 	int32 GetRemoteDebuggingPort() const { return ActualRemoteDebuggingPort; }
 
 private:
+	void EnsureMultiOpenInstanceId();
 	void LoadRuntimeOptionsFromConfig();
 	void ShutdownCefRuntime();
 	void KillResidualCefSubprocesses() const;
+	void CleanupInstanceDirectories();
+	void LaunchDeferredInstanceCleanup() const;
+	bool DeleteInstanceDirectoryWithRetry(const FString& Directory, const TCHAR* DirectoryType) const;
 
 	FWebNativeBrowserRuntimeOptions RuntimeOptions;
 	bool bCefInitialized = false;
@@ -74,7 +82,6 @@ private:
 	FString ActiveSubprocessExecutableName;
 	FDelegateHandle PreExitHandle;
 	FDelegateHandle AppActivationHandle;
-	FDelegateHandle PostEngineInitHandle;
 	void* LibCefHandle = nullptr;
 	FOutputDevice* CefLogDevice = nullptr;
 	int32 ActualRemoteDebuggingPort = 9223;
