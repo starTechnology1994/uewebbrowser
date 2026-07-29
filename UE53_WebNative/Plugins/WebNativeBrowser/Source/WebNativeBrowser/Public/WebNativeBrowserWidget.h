@@ -53,7 +53,7 @@ public:
 	int32 MouseTransparencyMaskBlockSize = 1;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "WebNative|Message", meta = (ClampMin = "1", ClampMax = "100000"))
-	int32 MessageDispatchBudgetPerFrame = 3000;
+	int32 MessageDispatchBudgetPerFrame = 5000;
 
 	/** 开启后，即使焦点在UE场景中，键盘事件也会转发给CEF（用于撤销重做等双重处理场景） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "WebNative|Input")

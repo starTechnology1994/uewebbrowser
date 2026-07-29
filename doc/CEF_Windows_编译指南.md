@@ -189,65 +189,53 @@ Windows 平台使用 MSVC，不存在 Linux 上的 `libstdc++` vs `libc++` ABI �
 
 ### 4.4 编译命令
 
-编译脚本位于 `Plugins/WebNativeBrowser/Intermediate/build_helper.bat`:
+使用 PowerShell 脚本 [build_helper_win64.ps1](./buildhelper/build_helper_win64.ps1) 编译，该脚本自动探测 VS2022 安装位置和插件根目录：
+
+```powershell
+.\doc\buildhelper\build_helper_win64.ps1
+# 或指定 Debug 模式:
+.\doc\buildhelper\build_helper_win64.ps1 -Configuration Debug
+```
+
+脚本内部等价于以下 MSVC 编译命令（路径由脚本自动推算，无需手动设置）：
 
 ```bat
-@echo off
-REM 初始化 VS2022 编译环境
-call "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat" x64 >nul 2>&1
-
-REM 路径配置
-set SRC=e:\GitProjects\SmartFactory\UE5_8Webview\Plugins\WebNativeBrowser\Source\WebNativeBrowserHelper\Private\WebNativeBrowserHelper.cpp
-set CEF=e:\GitProjects\SmartFactory\UE5_8Webview\Plugins\WebNativeBrowser\Source\ThirdParty\CEF\Win64
-set OUT=e:\GitProjects\SmartFactory\UE5_8Webview\Plugins\WebNativeBrowser\Binaries\ThirdParty\CEF\Win64
-set BIN=e:\GitProjects\SmartFactory\UE5_8Webview\Plugins\WebNativeBrowser\Intermediate\Helper
-
-REM 编译
-cl /nologo /std:c++17 /O2 /MD /EHsc ^
-  /D_WINDOWS /DNDEBUG /DNOMINMAX /DUNICODE /D_UNICODE ^
-  /DWIN32_LEAN_AND_MEAN ^
-  /I"%CEF%" /I"%CEF%\include" ^
-  /Fo"%BIN%\" ^
-  /Fe"%OUT%\WebNativeBrowserHelper.exe" ^
-  "%SRC%" ^
-  /link /SUBSYSTEM:WINDOWS /MACHINE:x64 ^
-  "%CEF%\lib\libcef.lib" ^
-  "%CEF%\lib\libcef_dll_wrapper.lib" ^
-  kernel32.lib user32.lib gdi32.lib advapi32.lib ^
-  shell32.lib ole32.lib oleaut32.lib comdlg32.lib ^
-  ws2_32.lib dbghelp.lib
+cl /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /DNDEBUG ^
+  /DWIN32 /D_WINDOWS /DNOMINMAX ^
+  /I"{CEF_ROOT}" /I"{CEF_ROOT}\include" ^
+  /Fo"{Intermediate}\" ^
+  /Fe:"{Output}\WebNativeBrowserHelper.exe" ^
+  "{SourceFile}" ^
+  /link /SUBSYSTEM:WINDOWS ^
+  /LIBPATH:"{CEF_ROOT}\lib" ^
+  libcef.lib libcef_dll_wrapper.lib ^
+  delayimp.lib user32.lib shell32.lib ole32.lib gdi32.lib advapi32.lib ^
+  /DELAYLOAD:libcef.dll
 ```
+
+> 脚本通过 `vswhere.exe` 自动查找 VS2022（Community / Professional / Enterprise 均支持），通过脚本自身位置推算插件根目录。两台电脑之间无需修改任何路径。
 
 ### 4.5 关键编译参数说明
 
 | 参数                      | 说明                                                                 |
 | ------------------------- | -------------------------------------------------------------------- |
-| `/std:c++17`            | C++17 标准                                                           |
+| `/std:c++20`            | C++20 标准                                                           |
 | `/O2`                   | 发布版优化（速度优先）                                               |
 | `/MD`                   | 动态链接 MSVC 运行时 (`vcruntime140.dll` / `msvcp140.dll`)       |
 | `/EHsc`                 | C++ 异常处理                                                         |
-| `/D_WINDOWS`            | Windows 平台宏                                                       |
+| `/utf-8`                | 源文件和执行字符集均为 UTF-8                                         |
 | `/DNOMINMAX`            | 禁止`windows.h` 定义 `min`/`max` 宏（与 `<algorithm>` 冲突） |
-| `/DWIN32_LEAN_AND_MEAN` | 精简`windows.h` 包含                                               |
 | `/SUBSYSTEM:WINDOWS`    | **关键!** 无控制台窗口（CEF 子进程不需要终端）                 |
-| `/MACHINE:x64`          | 64 位目标                                                            |
+| `/DELAYLOAD:libcef.dll` | 延迟加载 libcef.dll，加快子进程启动速度                              |
 
-### 4.6 Windows 系统库依赖
+### 4.6 链接库说明
 
-链接时必须的 Windows 系统库:
-
-| 库               | 用途                                       |
-| ---------------- | ------------------------------------------ |
-| `kernel32.lib` | 进程/线程/内存管理                         |
-| `user32.lib`   | 窗口管理                                   |
-| `gdi32.lib`    | GDI 图形                                   |
-| `advapi32.lib` | 注册表/安全                                |
-| `shell32.lib`  | Shell API                                  |
-| `ole32.lib`    | COM 基础                                   |
-| `oleaut32.lib` | COM 自动化                                 |
-| `comdlg32.lib` | 通用对话框                                 |
-| `ws2_32.lib`   | Winsock 网络                               |
-| `dbghelp.lib`  | 调试符号/崩溃堆栈（Chromium 崩溃报告需要） |
+| 库                          | 说明                                         |
+| --------------------------- | -------------------------------------------- |
+| `libcef.lib`              | libcef.dll 导入库                            |
+| `libcef_dll_wrapper.lib`  | CEF C++ 包装层静态库（CMake 编译版）         |
+| `delayimp.lib`            | 延迟导入库（配合 `/DELAYLOAD` 使用）       |
+| `user32.lib` / `shell32.lib` / `ole32.lib` / `gdi32.lib` / `advapi32.lib` | Windows 系统 API 库 |
 
 ### 4.7 部署位置
 
@@ -360,7 +348,7 @@ CEF 子进程启动时需要以下 DLL 在同一目录（或系统 PATH 中）:
 | C++ 标准库        | MSVC STL (静态链接)         | Chromium libc++ (静态链接)              |
 | ABI 兼容风险      | 无（同一编译器体系）        | **有**（必须用 Chromium clang++） |
 | 完整源码编译      | 不推荐（资源消耗巨大）      | Docker 容器中完成                       |
-| Helper 编译方式   | 本地 VS 终端运行 bat 脚本   | Docker 容器内运行 bash 脚本             |
+| Helper 编译方式   | 本地 VS 终端运行 ps1 脚本  | Docker 容器内运行 bash 脚本             |
 | 架构支持          | x64 only                    | x86_64 + arm64                          |
 | 辅助工具          | `vcvars64.bat` 初始化环境 | depot_tools + GN + Ninja                |
 | GPU 后端          | D3D11/D3D12                 | OpenGL / Vulkan / EGL                   |

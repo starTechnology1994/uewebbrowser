@@ -124,6 +124,7 @@ input,textarea{user-select:text;-webkit-user-select:text;}
   display:flex;gap:10px;align-items:center;
   text-decoration:none;color:inherit;
 }
+.card{user-drag:none;-webkit-user-drag:none;}
 .card:hover{border-color:#30363d;background:#1a1e26;transform:translateY(-1px);}
 .card:active{transform:translateY(0);}
 .card .c-icon{
@@ -395,13 +396,60 @@ input,textarea{user-select:text;-webkit-user-select:text;}
 </div>
 
 <script>
+// 禁止拖拽卡片的怪异行为
+document.addEventListener('dragstart', function(e) { e.preventDefault(); });
+
+// 点击卡片时通知 UE 加载对应案例，并显示加载进度提示
 (function() {
+  // 注入 spin 动画样式
+  var styleEl = document.createElement('style');
+  styleEl.textContent = '@keyframes wn-spin{to{transform:rotate(360deg);}}';
+  document.head.appendChild(styleEl);
+
+  function showLoading(text) {
+    // 全屏半透明覆盖层
+    var overlay = document.createElement('div');
+    overlay.id = 'wn-loading-overlay';
+    overlay.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(13,17,23,0.85);z-index:99998;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;';
+
+    var spinner = document.createElement('div');
+    spinner.style.cssText = 'width:40px;height:40px;border:3px solid #30363d;border-top-color:#58a6ff;border-radius:50%;animation:wn-spin 0.8s linear infinite;';
+
+    var label = document.createElement('div');
+    label.style.cssText = 'color:#8b949e;font-size:14px;';
+    label.textContent = text || '加载中...';
+
+    overlay.appendChild(spinner);
+    overlay.appendChild(label);
+    document.body.appendChild(overlay);
+
+    // 顶部进度条
+    var bar = document.createElement('div');
+    bar.id = 'wn-loading-bar';
+    bar.style.cssText = 'position:fixed;top:0;left:0;right:0;height:3px;z-index:99999;background:transparent;pointer-events:none;';
+    var fill = document.createElement('div');
+    fill.style.cssText = 'height:100%;width:0%;background:linear-gradient(90deg,#58a6ff,#1a73e8);transition:width 0.3s ease;';
+    bar.appendChild(fill);
+    document.body.appendChild(bar);
+
+    // 模拟进度（渐进到 85%，导航完成时浏览器自动替换页面）
+    var progress = 0;
+    var timer = setInterval(function() {
+      progress += (85 - progress) * 0.08;
+      fill.style.width = progress + '%';
+    }, 200);
+  }
+
   var cards = document.querySelectorAll('.cards .card');
   for (var i = 0; i < cards.length; i++) {
     cards[i].addEventListener('click', function(e) {
       e.preventDefault();
       var href = this.getAttribute('href');
       if (!href) return;
+
+      var cardName = this.querySelector('.c-name');
+      var displayName = cardName ? cardName.textContent : '案例';
+      showLoading('正在加载 ' + displayName + ' ...');
 
       if (window.WebNative && window.WebNative.send) {
         window.WebNative.send('loadDemo', { name: href });

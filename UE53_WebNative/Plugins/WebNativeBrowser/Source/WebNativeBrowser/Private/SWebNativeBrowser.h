@@ -4,6 +4,9 @@
 #include "Rendering/RenderingCommon.h"
 #include "Widgets/SLeafWidget.h"
 #include "Engine/Texture2D.h"
+#if PLATFORM_LINUX
+#include "WNBMessageBridge.h"
+#endif
 
 DECLARE_DELEGATE_TwoParams(FWebNativeBrowserNativeMessageDelegate, const FString& /*FunctionName*/, const FString& /*MessageBody*/);
 DECLARE_DELEGATE_ThreeParams(FWebNativeBrowserLoadStateDelegate, bool /*bIsLoading*/, bool /*bCanGoBack*/, bool /*bCanGoForward*/);
@@ -43,7 +46,7 @@ public:
 		, _KeyboardF5(true)
 		, _CtrlScale(false)
 		, _TransparentBackground(true)
-		, _MessageDispatchBudgetPerFrame(3000)
+		, _MessageDispatchBudgetPerFrame(5000)
 	{
 	}
 		SLATE_ARGUMENT(FString, InitialURL)
@@ -113,6 +116,15 @@ public:
 	/** 控制活动浏览器实例的CEF渲染: bHidden=true停止渲染, bHidden=false恢复渲染 */
 	static void SetActiveBrowserHidden(bool bHidden);
 
+	/** Request closure of every CEF browser owned by this UE process. Returns the tracked count before closing. */
+	static int32 RequestCloseAllBrowsersForShutdown();
+
+	/** Number of CEF browsers that have not completed OnBeforeClose yet. */
+	static int32 GetTrackedBrowserCount();
+
+	/** Release shutdown-only tracking references before CefShutdown(). */
+	static void ClearTrackedBrowsersForShutdown();
+
 	virtual int32 OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements, int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const override;
 	virtual FVector2D ComputeDesiredSize(float LayoutScaleMultiplier) const override;
 	virtual void Tick(const FGeometry& AllottedGeometry, const double InCurrentTime, const float InDeltaTime) override;
@@ -141,6 +153,12 @@ public:
 	bool ShouldMouseEventPassThrough(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent, bool bRequireAccurateAlpha = false) const;
 
 private:
+#if PLATFORM_LINUX
+	// Allow the single-process bridge function to access FImpl.
+	friend bool WNBTryEnqueueMessagesBatchForBrowser(
+		int32 BrowserIdentifier,
+		const std::vector<std::pair<std::string, std::string>>& Messages);
+#endif
 	struct FImpl;
 
 	void CreateTexture(int32 InWidth, int32 InHeight);
@@ -216,7 +234,7 @@ private:
 	bool bForwardUEKeyEvents = false;
 	bool bHasFirstFrame = false;
 	bool bTransparentBackground = true;
-	int32 MessageDispatchBudgetPerFrame = 3000;
+	int32 MessageDispatchBudgetPerFrame = 5000;
 	int32 MouseTransparencyAlphaThreshold = 0;
 	uint8 CapturedMouseButtonMask = 0;
 	mutable FCriticalSection HitTestAlphaLock;

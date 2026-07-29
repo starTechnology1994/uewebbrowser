@@ -1,6 +1,6 @@
 # =============================================================================
 # Dockerfile.cefbuilder
-# CEF 138 / Chromium 144.0.7559.255 编译环境基础镜像
+# CEF 7559 / Chromium 144.0.7559.255 编译环境基础镜像
 #
 # 构建方法:
 #   docker build -t fa-cef-linux-env:7559 -f Dockerfile.cefbuilder .

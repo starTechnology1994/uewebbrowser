@@ -30,6 +30,15 @@
 			]
 		},
 		{
+			"Name": "WebNativeBrowserFileDialog",
+			"Type": "Runtime",
+			"LoadingPhase": "Default",
+			"PlatformAllowList": [
+				"Linux",
+				"LinuxArm64"
+			]
+		},
+		{
 			"Name": "WebNativeBrowser",
 			"Type": "Runtime",
 			"LoadingPhase": "Default"

@@ -37,7 +37,7 @@ Linux 编译在 Docker 容器中进行，与 Windows 不同，**修改没有提�
 | **文件**     | `libcef/browser/osr/video_consumer_osr.cc`      |
 | **函数**     | `CefVideoConsumerOSR::SizeChanged()`            |
 | **改动量**   | +10 行（插入到第 73 行后）                        |
-| **补丁脚本** | `Scripts/patch_video_consumer.py`（项目仓库内） |
+| **补丁脚本** | `doc/buildhelper/patch_video_consumer.py`（项目仓库内） |
 | **修复日期** | 2026-06-26                                        |
 
 #### 问题
@@ -112,10 +112,10 @@ void CefVideoConsumerOSR::SizeChanged(const gfx::Size& size_in_pixels) {
 
 #### 自动化补丁
 
-补丁脚本 `Scripts/patch_video_consumer.py` 使用 Python 精确替换 `SizeChanged()` 方法体：
+补丁脚本 `doc/buildhelper/patch_video_consumer.py` 使用 Python 精确替换 `SizeChanged()` 方法体：
 
 ```bash
-docker cp Scripts/patch_video_consumer.py fa-cef-build-v3:/tmp/
+docker cp doc/buildhelper/patch_video_consumer.py fa-cef-build-v3:/tmp/
 docker exec fa-cef-build-v3 python3 /tmp/patch_video_consumer.py
 ```
 
