@@ -166,6 +166,7 @@ private:
 	void RecreateBrowserInstance(bool bInUseGpuAcceleratedRendering);
 	bool CreateAcceleratedTexture(int32 InWidth, int32 InHeight);
 	void ReleaseAcceleratedTexture();
+	void ProcessPendingTextureDestructions();
 #if PLATFORM_WINDOWS
 	bool CopyAcceleratedFrame(void* SharedHandle, int32 InWidth, int32 InHeight, TArray<FIntRect>&& DirtyRects, bool& bOutRetryLater);
 #endif
@@ -239,6 +240,17 @@ private:
 	TAtomic<bool> bHasAcceleratedFrame{ false };
 	TAtomic<bool> bAcceleratedFrameDirty{ false };
 	TAtomic<bool> bCpuRenderingFallbackRequested{ false };
+
+	// Deferred texture destruction queue.  When CreateAcceleratedTexture queues
+	// the old texture here instead of immediately releasing it, the D3D12
+	// resource stays alive until at least 2 frames have elapsed (UE render
+	// pipeline latency).  This prevents GPU PageFaults on RTX 5080 / Blackwell.
+	struct FPendingTextureDestruction
+	{
+		FSlateTexture2DRHIRef* Texture = nullptr;
+		uint64 EarliestReleaseFrame = 0;
+	};
+	TArray<FPendingTextureDestruction> PendingTextureDestructions;
 
 	// CPU rendering upload buffer pool (avoids per-frame Malloc/Free)
 	static constexpr int32 CpuUploadPoolSize = 4;

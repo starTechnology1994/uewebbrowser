@@ -6507,6 +6507,11 @@ void SWebNativeBrowser::Tick(const FGeometry& AllottedGeometry, const double InC
 		CreateAcceleratedTexture(RequestedAcceleratedTextureSize.X, RequestedAcceleratedTextureSize.Y);
 	}
 
+	// Release old textures that were deferred from previous CreateAcceleratedTexture
+	// calls.  By now at least 2 frames have elapsed, so the GPU is guaranteed to
+	// have finished all commands referencing the old D3D12 resources.
+	ProcessPendingTextureDestructions();
+
 #if PLATFORM_LINUX && WN_USE_VULKAN_DMABUF
 	// Poll async DMA-BUF copy fences with vkGetFenceStatus (non-blocking).
 	// When a fence signals, the corresponding temp VkImage/VkDeviceMemory/
@@ -7375,7 +7380,15 @@ bool SWebNativeBrowser::CreateAcceleratedTexture(int32 InWidth, int32 InHeight)
 	FSlateTexture2DRHIRef* OldTexture = AcceleratedTexture;
 	if (OldTexture)
 	{
-		RHIHelper->ReleaseTexture(OldTexture);
+		// Defer destruction: instead of releasing the old D3D12 resource immediately
+		// (which races with Slate's DrawElement cache on RTX 5080 / Blackwell),
+		// queue it for release after 2 frames.  By frame N+2, the GPU has
+		// definitely finished all commands that could reference the old texture,
+		// and Slate has regenerated its DrawElements from the new texture.
+		FPendingTextureDestruction Pending;
+		Pending.Texture = OldTexture;
+		Pending.EarliestReleaseFrame = GFrameCounter + 2;
+		PendingTextureDestructions.Add(Pending);
 	}
 
 	AcceleratedTexture = RHIHelper->CreateTexture(FIntPoint(InWidth, InHeight));
@@ -7402,9 +7415,41 @@ bool SWebNativeBrowser::CreateAcceleratedTexture(int32 InWidth, int32 InHeight)
 	return AcceleratedTexture != nullptr;
 }
 
+void SWebNativeBrowser::ProcessPendingTextureDestructions()
+{
+	if (PendingTextureDestructions.Num() == 0 || !RHIHelper)
+	{
+		return;
+	}
+
+	FScopeLock Lock(&AcceleratedTextureLock);
+	const uint64 CurrentFrame = GFrameCounter;
+	for (int32 i = PendingTextureDestructions.Num() - 1; i >= 0; --i)
+	{
+		if (CurrentFrame >= PendingTextureDestructions[i].EarliestReleaseFrame)
+		{
+			FSlateTexture2DRHIRef* TexPtr = PendingTextureDestructions[i].Texture;
+			RHIHelper->ReleaseTexture(TexPtr);
+			PendingTextureDestructions.RemoveAtSwap(i);
+		}
+	}
+}
+
 void SWebNativeBrowser::ReleaseAcceleratedTexture()
 {
 	FScopeLock Lock(&AcceleratedTextureLock);
+
+	// Flush any deferred texture destructions so no old textures leak.
+	for (FPendingTextureDestruction& Pending : PendingTextureDestructions)
+	{
+		if (RHIHelper)
+		{
+			FSlateTexture2DRHIRef* TexPtr = Pending.Texture;
+			RHIHelper->ReleaseTexture(TexPtr);
+		}
+	}
+	PendingTextureDestructions.Reset();
+
 	if (RHIHelper)
 	{
 		RHIHelper->ReleaseTexture(AcceleratedTexture);
@@ -7437,7 +7482,27 @@ bool SWebNativeBrowser::CopyAcceleratedFrame(void* SharedHandle, int32 InWidth, 
 	}
 
 	FScopeLock TextureGuard(&AcceleratedTextureLock);
-	if (!AcceleratedTexture || AcceleratedTextureSize != FIntPoint(InWidth, InHeight))
+
+	// Discard stale frames during resize.  When SetViewSize has already created
+	// a texture matching ViewSize, CEF's rendering pipeline still sends old-size
+	// frames for 1-3 frames due to pipeline lag.  Accepting them would flip
+	// PendingAcceleratedTextureSize back to the old size, triggering redundant
+	// texture rebuilds that cause GPU PageFaults on RTX 5080 / Blackwell.
+	const FIntPoint IncomingSize(InWidth, InHeight);
+	if (AcceleratedTexture && AcceleratedTextureSize == ViewSize && IncomingSize != ViewSize)
+	{
+		static bool bLoggedStaleDrop = false;
+		if (!bLoggedStaleDrop)
+		{
+			bLoggedStaleDrop = true;
+			UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: dropping stale frame %dx%d (texture=%dx%d matches ViewSize=%dx%d)"),
+				InWidth, InHeight, AcceleratedTextureSize.X, AcceleratedTextureSize.Y, ViewSize.X, ViewSize.Y);
+		}
+		bOutRetryLater = true;
+		return false;
+	}
+
+	if (!AcceleratedTexture || AcceleratedTextureSize != IncomingSize)
 	{
 		PendingAcceleratedTextureSize = FIntPoint(InWidth, InHeight);
 		bOutRetryLater = true;
@@ -7509,6 +7574,22 @@ bool SWebNativeBrowser::CopyAcceleratedFrame(const FWebNativeLinuxDmaBufFrame& F
 	//   3. If yes, call CopyDmaBufToTexture (mmap + RHIUpdateTexture2D).
 	FIntPoint ContentSize(InWidth, InHeight);
 	FScopeLock TextureGuard(&AcceleratedTextureLock);
+
+	// Discard stale frames during resize (same rationale as Windows path).
+	const FIntPoint IncomingSize(InWidth, InHeight);
+	if (AcceleratedTexture && AcceleratedTextureSize == ViewSize && IncomingSize != ViewSize)
+	{
+		static bool bLoggedStaleDropLinux = false;
+		if (!bLoggedStaleDropLinux)
+		{
+			bLoggedStaleDropLinux = true;
+			UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: (Linux) dropping stale frame %dx%d (texture=%dx%d matches ViewSize=%dx%d)"),
+				InWidth, InHeight, AcceleratedTextureSize.X, AcceleratedTextureSize.Y, ViewSize.X, ViewSize.Y);
+		}
+		bOutRetryLater = true;
+		return false;
+	}
+
 	if (!AcceleratedTexture || AcceleratedTextureSize != ContentSize)
 	{
 		PendingAcceleratedTextureSize = ContentSize;
