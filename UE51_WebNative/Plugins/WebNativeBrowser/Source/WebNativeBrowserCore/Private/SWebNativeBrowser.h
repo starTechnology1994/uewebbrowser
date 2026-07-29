@@ -1,18 +1,13 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "IWebNativeBrowserCore.h"
 #include "Rendering/RenderingCommon.h"
 #include "Widgets/SLeafWidget.h"
 #include "Engine/Texture2D.h"
 #if PLATFORM_LINUX
 #include "WNBMessageBridge.h"
 #endif
-
-DECLARE_DELEGATE_TwoParams(FWebNativeBrowserNativeMessageDelegate, const FString& /*FunctionName*/, const FString& /*MessageBody*/);
-DECLARE_DELEGATE_ThreeParams(FWebNativeBrowserLoadStateDelegate, bool /*bIsLoading*/, bool /*bCanGoBack*/, bool /*bCanGoForward*/);
-DECLARE_DELEGATE_OneParam(FWebNativeBrowserUrlChangedDelegate, const FString& /*URL*/);
-DECLARE_DELEGATE_TwoParams(FWebNativeBrowserBeforePopupDelegate, const FString& /*TargetURL*/, const FString& /*TargetFrameName*/);
-DECLARE_DELEGATE_TwoParams(FWebNativeBrowserLoadEndDelegate, const FString& /*URL*/, int32 /*HttpStatusCode*/);
 
 class FWebNativeBrowserRHIHelper;
 class FSlateTexture2DRHIRef;
@@ -24,7 +19,7 @@ struct FWebNativeLinuxDmaBufFrame;
 #endif
 #endif
 
-class SWebNativeBrowser final : public SLeafWidget, public ISlateViewport
+class SWebNativeBrowser final : public SLeafWidget, public ISlateViewport, public IWebNativeBrowserView
 {
 	// Bring ISlateViewport overloads into scope to avoid -Woverloaded-virtual
 	using ISlateViewport::OnFocusReceived;
@@ -76,33 +71,34 @@ public:
 	void Construct(const FArguments& InArgs);
 	virtual ~SWebNativeBrowser() override;
 
-	void LoadURL(const FString& URL);
-	void GoBack();
-	void GoForward();
-	void Reload(bool bIgnoreCache);
-	void ExecuteJavaScript(const FString& Script);
-	void SendMessageToJavaScript(const FString& FunctionName, const FString& MessageBody);
-	void FlushMessagesToJS();
-	void ShowDevTools();
-	void CloseDevTools();
-	void ToggleDevTools();
-	void CloseBrowser();
+	virtual TSharedRef<SWidget> GetSlateWidget() override { return AsShared(); }
+	virtual void LoadURL(const FString& URL) override;
+	virtual void GoBack() override;
+	virtual void GoForward() override;
+	virtual void Reload(bool bIgnoreCache) override;
+	virtual void ExecuteJavaScript(const FString& Script) override;
+	virtual void SendMessageToJavaScript(const FString& FunctionName, const FString& MessageBody) override;
+	virtual void FlushMessagesToJS() override;
+	virtual void ShowDevTools() override;
+	virtual void CloseDevTools() override;
+	virtual void ToggleDevTools() override;
+	virtual void CloseBrowser() override;
 
-	void SetViewSize(FIntPoint InViewSize);
-	void SetRenderOptions(bool bInUseGpuAcceleratedRendering, bool bInAllowCpuRenderFallback);
-	void SetAcceptsInput(bool bInAcceptsInput);
+	virtual void SetViewSize(FIntPoint InViewSize) override;
+	virtual void SetRenderOptions(bool bInUseGpuAcceleratedRendering, bool bInAllowCpuRenderFallback) override;
+	virtual void SetAcceptsInput(bool bInAcceptsInput) override;
 	void SetSuspendPaint(bool bInSuspendPaint);
-	void SetAutoFocusOnMouseDown(bool bInAutoFocusOnMouseDown);
-	void SetMouseTransparency(bool bInEnableMouseTransparency, int32 InAlphaThreshold, int32 InMaskBlockSize = 1);
-	void SetAutoResizeToWidget(bool bInAutoResizeToWidget);
+	virtual void SetAutoFocusOnMouseDown(bool bInAutoFocusOnMouseDown) override;
+	virtual void SetMouseTransparency(bool bInEnableMouseTransparency, int32 InAlphaThreshold, int32 InMaskBlockSize = 1) override;
+	virtual void SetAutoResizeToWidget(bool bInAutoResizeToWidget) override;
 	void SetKeyboardShortcuts(bool bInKeyboardF5, bool bInCtrlScale);
-	void SetMessageDispatchBudgetPerFrame(int32 InMessageDispatchBudgetPerFrame);
-	void SetForwardUEKeyEvents(bool bInForwardUEKeyEvents);
-	void SetOnMessage(FWebNativeBrowserNativeMessageDelegate InOnMessage);
-	void SetOnLoadStateChanged(FWebNativeBrowserLoadStateDelegate InOnLoadStateChanged);
-	void SetOnUrlChanged(FWebNativeBrowserUrlChangedDelegate InOnUrlChanged);
-	void SetOnBeforePopup(FWebNativeBrowserBeforePopupDelegate InOnBeforePopup);
-	void SetOnLoadEnd(FWebNativeBrowserLoadEndDelegate InOnLoadEnd);
+	virtual void SetMessageDispatchBudgetPerFrame(int32 InMessageDispatchBudgetPerFrame) override;
+	virtual void SetForwardUEKeyEvents(bool bInForwardUEKeyEvents) override;
+	virtual void SetOnMessage(FWebNativeBrowserNativeMessageDelegate InOnMessage) override;
+	virtual void SetOnLoadStateChanged(FWebNativeBrowserLoadStateDelegate InOnLoadStateChanged) override;
+	virtual void SetOnUrlChanged(FWebNativeBrowserUrlChangedDelegate InOnUrlChanged) override;
+	virtual void SetOnBeforePopup(FWebNativeBrowserBeforePopupDelegate InOnBeforePopup) override;
+	virtual void SetOnLoadEnd(FWebNativeBrowserLoadEndDelegate InOnLoadEnd) override;
 	bool ForwardKeyDownFromInputPreProcessor(const FKeyEvent& InKeyEvent);
 	bool ForwardKeyUpFromInputPreProcessor(const FKeyEvent& InKeyEvent);
 	bool ForwardMouseButtonDownFromInputPreProcessor(const FPointerEvent& MouseEvent);

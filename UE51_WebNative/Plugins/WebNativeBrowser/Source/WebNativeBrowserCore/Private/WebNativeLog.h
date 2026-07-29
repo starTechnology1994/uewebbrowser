@@ -17,4 +17,4 @@
  *     LogWebNative Warning
  *     LogWebNative Error
  */
-WEBNATIVEBROWSER_API DECLARE_LOG_CATEGORY_EXTERN(LogWebNative, Log, All);
+WEBNATIVEBROWSERCORE_API DECLARE_LOG_CATEGORY_EXTERN(LogWebNative, Log, All);

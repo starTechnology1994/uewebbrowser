@@ -18,6 +18,7 @@
 
 #include <cstdlib>
 
+#if defined(PLATFORM_LINUX)
 #if PLATFORM_LINUX
 
 // Mimic libc++ namespace layout (libc++ uses inline namespace __1 for ABI
@@ -38,3 +39,4 @@ inline namespace __1 {
 }  // namespace std
 
 #endif  // PLATFORM_LINUX
+#endif  // defined(PLATFORM_LINUX)
