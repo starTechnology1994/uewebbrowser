@@ -229,16 +229,17 @@ FString FWebNativeBrowserLicenseManager::GetLicenseFilePath() const
 		return FPaths::Combine(SavedLicensesDir, FoundFiles[0]);
 	}
 
-	// --- 2. Plugin Content/Licenses/ (packaged NonUFS deployment license) ---
+	// --- 2. Plugin Content/webnative/Licenses/ (packaged NonUFS deployment license) ---
 	// Packaged builds stage the deployment license as a physical file under the
 	// plugin Content directory.
 	TSharedPtr<IPlugin> PackagedPlugin = IPluginManager::Get().FindPlugin(TEXT("WebNativeBrowser"));
 	if (PackagedPlugin.IsValid())
 	{
-		const FString PluginLicensesDir = FPaths::Combine(PackagedPlugin->GetContentDir(), TEXT("Licenses"));
+		const FString PluginLicensesDir = FPaths::Combine(
+			PackagedPlugin->GetContentDir(), TEXT("webnative"), TEXT("Licenses"));
 		FoundFiles.Reset();
 		FindLicenseFiles(PluginLicensesDir, FoundFiles);
-		UE_LOG(LogWebNative, Display, TEXT("Plugin Content/Licenses/ found %d .license files"), FoundFiles.Num());
+		UE_LOG(LogWebNative, Display, TEXT("Plugin Content/webnative/Licenses/ found %d .license files"), FoundFiles.Num());
 		if (FoundFiles.Num() > 0)
 		{
 			FoundFiles.Sort();

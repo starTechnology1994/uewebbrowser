@@ -8,7 +8,7 @@
 
 #include "Async/Async.h"
 #include "Containers/Ticker.h"
-#include "WebNativeBrowserModule.h"
+#include "WebNativeBrowserCoreModule.h"
 #include "WebNativeLog.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
@@ -433,7 +433,7 @@ static bool WNBBuildLinuxBatchScriptChunks(
 
 	static FString GetRemoteDebuggingBaseURL()
 {
-	return FString::Printf(TEXT("http://127.0.0.1:%d"), FWebNativeBrowserModule::Get().GetRemoteDebuggingPort());
+	return FString::Printf(TEXT("http://127.0.0.1:%d"), FWebNativeBrowserCoreModule::Get().GetRemoteDebuggingPort());
 }
 TWeakPtr<SWebNativeBrowser> GActiveWebView;
 TSharedPtr<IInputProcessor> GInputPreProcessor;
@@ -2517,7 +2517,7 @@ struct SWebNativeBrowser::FImpl final
 
 	void CreateBrowser()
 	{
-		FWebNativeBrowserModule& CefModule = FWebNativeBrowserModule::Get();
+		FWebNativeBrowserCoreModule& CefModule = FWebNativeBrowserCoreModule::Get();
 		UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: CreateBrowser() called, URL='%s', bExisting=%d, bCefInitialized=%d, accelerated_paint=%d"),
 			*InitialURL,
 			Browser ? 1 : 0,
@@ -2546,7 +2546,7 @@ struct SWebNativeBrowser::FImpl final
 #if PLATFORM_WINDOWS
 		if (bWantsAcceleratedPaint && FWebNativeBrowserRHIHelper::IsSupported())
 		{
-			const bool bUseMutex = FWebNativeBrowserModule::Get().GetRuntimeOptions().bGpuSharedMutexPerAdapter;
+			const bool bUseMutex = FWebNativeBrowserCoreModule::Get().GetRuntimeOptions().bGpuSharedMutexPerAdapter;
 			if (bUseMutex)
 			{
 				// 多实例 GPU 共享纹理互斥：按 Adapter LUID 分区
@@ -2831,7 +2831,7 @@ struct SWebNativeBrowser::FImpl final
 		{
 			// 单条消息走简单 IPC，避免共享内存开销
 #if PLATFORM_LINUX
-			if (FWebNativeBrowserModule::Get().GetRuntimeOptions().bLinuxSingleProcess)
+			if (FWebNativeBrowserCoreModule::Get().GetRuntimeOptions().bLinuxSingleProcess)
 			{
 				// 单进程：绕过 SendProcessMessage（Mojo IPC 不可用），直接执行 JS
 				const std::string NameUtf8 = WNBFStringToUtf8(Messages[0].Key);
@@ -2859,7 +2859,7 @@ struct SWebNativeBrowser::FImpl final
 		else
 		{
 #if PLATFORM_LINUX
-			if (FWebNativeBrowserModule::Get().GetRuntimeOptions().bLinuxSingleProcess)
+			if (FWebNativeBrowserCoreModule::Get().GetRuntimeOptions().bLinuxSingleProcess)
 			{
 				// 单进程：直接在主帧上执行批量 JS 脚本
 				const std::string FrameUrl = MainFrame->GetURL();
@@ -4570,7 +4570,7 @@ if(f)f.style.width=d.percent+'%%';
 		uint32_t RequestedPermissions,
 		CefRefPtr<CefMediaAccessCallback> Callback) override
 	{
-		const FWebNativeBrowserRuntimeOptions& Options = FWebNativeBrowserModule::Get().GetRuntimeOptions();
+		const FWebNativeBrowserRuntimeOptions& Options = FWebNativeBrowserCoreModule::Get().GetRuntimeOptions();
 		const EWebNativePermissionPolicy Policy = ParsePermissionPolicy(Options.MediaPermissionPolicy);
 		if (Policy == EWebNativePermissionPolicy::Default)
 		{
@@ -4607,7 +4607,7 @@ if(f)f.style.width=d.percent+'%%';
 		uint32_t RequestedPermissions,
 		CefRefPtr<CefPermissionPromptCallback> Callback) override
 	{
-		const FWebNativeBrowserRuntimeOptions& Options = FWebNativeBrowserModule::Get().GetRuntimeOptions();
+		const FWebNativeBrowserRuntimeOptions& Options = FWebNativeBrowserCoreModule::Get().GetRuntimeOptions();
 		const EWebNativePermissionPolicy Policy = ParsePermissionPolicy(Options.PermissionPromptPolicy);
 		if (Policy == EWebNativePermissionPolicy::Default)
 		{
@@ -6191,7 +6191,7 @@ void SWebNativeBrowser::DrawPerformanceOverlay(const FGeometry& AllottedGeometry
 	static double LastCefMemTime = 0.0;
 	if (FPlatformTime::Seconds() - LastCefMemTime > 1.0)
 	{
-		CachedCefMemMB = FWebNativeBrowserModule::Get().GetCefSubprocessMemoryMB();
+		CachedCefMemMB = FWebNativeBrowserCoreModule::Get().GetCefSubprocessMemoryMB();
 		LastCefMemTime = FPlatformTime::Seconds();
 	}
 

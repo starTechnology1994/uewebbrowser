@@ -9,6 +9,19 @@ Linux（x86_64、ARM64）。Linux 最低要求 **GLIBC 2.17**，详见
 
 ## 核心特性
 
+### 面向快速开发的四大解决方案
+
+| 方向 | Web 侧能力 | UE 侧能力 | 适用成果 |
+| --- | --- | --- | --- |
+| **数字孪生** | 设备树、告警、工单、报表、GIS 与业务流程 | 园区、产线、建筑、设备与实时状态 | 可视、可查、可控的三维数字世界 |
+| **游戏与运行时工具** | 道具库、商城、活动页、任务面板和编辑工具 | 游戏世界、Actor、玩法和权威逻辑 | 快速迭代的游戏 UI 与场景工具 |
+| **AI 应用界面** | AI 助手、知识库、生成式页面和结果展示 | 三维角色、场景反馈和业务动作 | AI 与实时三维融合体验 |
+| **报表与数据大屏** | 图表、表格、地图、筛选和响应式布局 | 三维态势、对象状态和空间表达 | 数据与三维联动驾驶舱 |
+
+WebNativeBrowser 特别适用于数字孪生：让成熟 Web 技术承载数据与业务系统，让 Unreal Engine 专注实时三维场景，再通过 JS ↔ UE 消息实现设备选择、镜头定位、状态更新和场景控制。
+
+> AI 方向指承载 AI 应用界面、复用 AI 辅助生成的前端成果并连接 UE 场景；插件本身不内置大语言模型或第三方推理服务。
+
 ### 高性能 GPU 加速渲染
 
 - 基于 GPU 共享内存的跨进程纹理传输，画面直通 UE5 渲染管线，无 CPU 拷贝开销
@@ -83,6 +96,16 @@ Linux（x86_64、ARM64）。Linux 最低要求 **GLIBC 2.17**，详见
 | ----------------------- | ---------------------------------------------------------------------------- |
 | `bForwardUEKeyEvents` | 开启后，焦点在 UE 场景中时键盘事件也转发给 CEF（用于撤销重做等双重处理场景） |
 
+### Web 到 UE 场景放置
+
+- Web 页面可作为道具库、资产库、建筑目录、设备列表或运行时工具栏
+- 支持从 Web 拖拽资源进入 UE 场景的放置工作流
+- 支持点击 Web 条目后切换到 UE 游戏视口，再在场景中点击放置
+- 蓝图可直接调用 `SetFocusToGameViewport`、`GetRawPlatformCursorPos` 和 `DeprojectCursorToWorld`
+- 项目可自行组合射线检测、预览体、吸附、碰撞、权限与 Actor 创建规则
+
+> WebNativeBrowser 负责 Web/UE 之间的消息、焦点与光标空间衔接；最终 UObject/Actor 操作应由项目在 UE 游戏线程中执行，并校验网页传入的资源 ID 和业务参数。
+
 ---
 
 ## 快速开始
@@ -102,7 +125,7 @@ Linux（x86_64、ARM64）。Linux 最低要求 **GLIBC 2.17**，详见
 | ---- | ---------------------------------------------------------------------------------------------------- |
 | 1    | 启动编辑器运行一次，插件自动在`Saved/Licenses/` 生成 `计算机名_用户名_machine_id.dat` 机器码文件 |
 | 2    | 将该机器码文件发送给授权方，获取`.license` 授权文件                                                |
-| 3    | 将`.license` 文件放入 `Plugins/WebNativeBrowser/Content/Licenses/`                               |
+| 3    | 将`.license` 文件放入 `Plugins/WebNativeBrowser/Content/webnative/Licenses/`                     |
 | 4    | 重启编辑器，授权生效                                                                                 |
 
 *打包后的程序续期，只需将 `.license` 放入 `<项目>/Saved/Licenses/` 即可续期，无需重新打包。
@@ -506,6 +529,34 @@ WebView->ToggleDevTools();   // 切换开关
 ---
 
 ## 高级功能
+
+### 从 Web 拖拽或点击放置到 UE 场景
+
+想加快游戏与三维交互应用开发，可以让 Web 负责资产库、道具栏与复杂工具面板，让 UE 专注实时三维和场景对象。典型流程如下：
+
+1. 用户在 Web 页面拖拽或点击一个资源条目。
+2. 页面通过 `WebNative.send()` 发送资源 ID 和放置命令。
+3. UE 收到消息后调用 `SetFocusToGameViewport()`，把后续输入交给游戏视口。
+4. 调用 `GetRawPlatformCursorPos()` 和 `DeprojectCursorToWorld()` 获取当前世界空间射线。
+5. 项目执行射线检测、显示预览体，并在确认时创建 Actor。
+
+```javascript
+// 事件名称和业务字段由项目自行约定
+WebNative.send("Placement.Begin", {
+  assetId: "Prop.Chair.001",
+  mode: "click"
+});
+```
+
+公开蓝图/C++接口：
+
+| 接口 | 用途 |
+| --- | --- |
+| `SetFocusToGameViewport()` | 将输入焦点切换到 UE 游戏视口 |
+| `GetRawPlatformCursorPos(OutScreenPos)` | 获取当前平台光标屏幕坐标 |
+| `DeprojectCursorToWorld(ScreenPos, OutWorldPos, OutWorldDir)` | 将屏幕坐标反投影为世界空间起点和方向 |
+
+拖拽/点击只负责开始放置流程。资源白名单、UClass/Static Mesh 映射、碰撞、吸附、撤销、联网权限和最终生成规则必须由项目蓝图/C++决定，不要让不可信网页直接指定任意对象路径。
 
 ### 透明背景叠加层
 
