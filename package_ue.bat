@@ -38,7 +38,15 @@ if not "%PLATFORM%"=="" (
     )
 )
 
-set "UE_DIR=E:\Program Files\Epic Games\UE_5.%VER:~1%"
+:: UE installation paths (company: 51/52/53/58 on C:, 54/55/56/57 on D:)
+if "%VER%"=="51" set "UE_DIR=C:\Program Files\Epic Games\UE_5.1"
+if "%VER%"=="52" set "UE_DIR=C:\Program Files\Epic Games\UE_5.2"
+if "%VER%"=="53" set "UE_DIR=C:\Program Files\Epic Games\UE_5.3"
+if "%VER%"=="54" set "UE_DIR=D:\Program Files\Epic Games\UE_5.4"
+if "%VER%"=="55" set "UE_DIR=D:\Program Files\Epic Games\UE_5.5"
+if "%VER%"=="56" set "UE_DIR=D:\Program Files\Epic Games\UE_5.6"
+if "%VER%"=="57" set "UE_DIR=D:\Program Files\Epic Games\UE_5.7"
+if "%VER%"=="58" set "UE_DIR=C:\Program Files\Epic Games\UE_5.8"
 set "PROJ_DIR=e:\WebNativeBrowser\UE%VER%_WebNative"
 set "PROJ=%PROJ_DIR%\UE%VER%_WebNative.uproject"
 set "ARCHIVE=%PROJ_DIR%\Release"
