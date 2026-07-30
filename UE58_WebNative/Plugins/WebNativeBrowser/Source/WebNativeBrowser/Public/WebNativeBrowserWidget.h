@@ -3,7 +3,7 @@
 #include "Components/Widget.h"
 #include "WebNativeBrowserWidget.generated.h"
 
-class SWebNativeBrowser;
+class IWebNativeBrowserView;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FWebNativeBrowserMessageReceivedEvent, const FString&, FunctionName, const FString&, MessageBody);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FWebNativeBrowserLoadStateChangedEvent, bool, bIsLoading, bool, bCanGoBack, bool, bCanGoForward);
@@ -157,6 +157,6 @@ private:
 	void HandleSlateBeforePopup(const FString& TargetURL, const FString& TargetFrameName);
 	void HandleSlateLoadEnd(const FString& URL, int32 HttpStatusCode);
 
-	TSharedPtr<SWebNativeBrowser> WebView;
+	TSharedPtr<IWebNativeBrowserView> WebView;
 	FString LastAppliedInitialURL;
 };

@@ -3,10 +3,9 @@
 #include "Engine/GameViewportClient.h"
 #include "Engine/World.h"
 #include "Framework/Application/SlateApplication.h"
+#include "IWebNativeBrowserCore.h"
 #include "Kismet/GameplayStatics.h"
 #include "Misc/Paths.h"
-#include "SWebNativeBrowser.h"
-#include "WebNativeBrowserModule.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/SViewport.h"
 
@@ -196,7 +195,7 @@ void UWebNativeBrowserWidget::SynchronizeProperties()
 
 	if (WebView.IsValid())
 	{
-		const FWebNativeBrowserRuntimeOptions& RuntimeOptions = FWebNativeBrowserModule::Get().GetRuntimeOptions();
+		const FWebNativeBrowserRuntimeOptions& RuntimeOptions = IWebNativeBrowserCoreModule::Get().GetRuntimeOptions();
 
 		if (InitialURL != LastAppliedInitialURL)
 		{
@@ -234,32 +233,34 @@ TSharedRef<SWidget> UWebNativeBrowserWidget::RebuildWidget()
 			.HeightOverride(ViewSize.Y);
 	}
 
-	const FWebNativeBrowserRuntimeOptions& RuntimeOptions = FWebNativeBrowserModule::Get().GetRuntimeOptions();
+	IWebNativeBrowserCoreModule& CoreModule = IWebNativeBrowserCoreModule::Get();
+	const FWebNativeBrowserRuntimeOptions& RuntimeOptions = CoreModule.GetRuntimeOptions();
 
-	SAssignNew(WebView, SWebNativeBrowser)
-		.InitialURL(InitialURL)
-		.ViewSize(ViewSize)
-		.FrameRate(FrameRate)
-		.UseGpuAcceleratedRendering(bUseGpuAcceleratedRendering && !RuntimeOptions.bOffGpu)
-		.AllowCpuRenderFallback(bAllowCpuRenderFallback)
-		.ShowCefPerformanceMonitor(RuntimeOptions.bShowCefPerformanceMonitor)
-		.ShowDownloadNotification(RuntimeOptions.bShowDownloadNotification)
-		.AcceptsInput(bAcceptsInput)
-		.AutoFocusOnMouseDown(bAutoFocusOnMouseDown)
-		.EnableMouseTransparency(bEnableMouseTransparency)
-		.MouseTransparencyAlphaThreshold(MouseTransparencyAlphaThreshold)
-		.MouseTransparencyMaskBlockSize(MouseTransparencyMaskBlockSize)
-		.AutoResizeToWidget(bAutoResizeToWidget)
-		.KeyboardF5(RuntimeOptions.bKeyboardF5)
-		.CtrlScale(RuntimeOptions.bCtrlScale)
-		.MessageDispatchBudgetPerFrame(MessageDispatchBudgetPerFrame)
-		.OnMessage(BIND_UOBJECT_DELEGATE(FWebNativeBrowserNativeMessageDelegate, HandleSlateMessage))
-		.OnLoadStateChanged(BIND_UOBJECT_DELEGATE(FWebNativeBrowserLoadStateDelegate, HandleSlateLoadStateChanged))
-		.OnUrlChanged(BIND_UOBJECT_DELEGATE(FWebNativeBrowserUrlChangedDelegate, HandleSlateUrlChanged))
-		.OnBeforePopup(BIND_UOBJECT_DELEGATE(FWebNativeBrowserBeforePopupDelegate, HandleSlateBeforePopup))
-		.OnLoadEnd(BIND_UOBJECT_DELEGATE(FWebNativeBrowserLoadEndDelegate, HandleSlateLoadEnd));
+	FWebNativeBrowserViewArgs Args;
+	Args.InitialURL = InitialURL;
+	Args.ViewSize = ViewSize;
+	Args.FrameRate = FrameRate;
+	Args.bUseGpuAcceleratedRendering = bUseGpuAcceleratedRendering && !RuntimeOptions.bOffGpu;
+	Args.bAllowCpuRenderFallback = bAllowCpuRenderFallback;
+	Args.bShowCefPerformanceMonitor = RuntimeOptions.bShowCefPerformanceMonitor;
+	Args.bShowDownloadNotification = RuntimeOptions.bShowDownloadNotification;
+	Args.bAcceptsInput = bAcceptsInput;
+	Args.bAutoFocusOnMouseDown = bAutoFocusOnMouseDown;
+	Args.bEnableMouseTransparency = bEnableMouseTransparency;
+	Args.MouseTransparencyAlphaThreshold = MouseTransparencyAlphaThreshold;
+	Args.MouseTransparencyMaskBlockSize = MouseTransparencyMaskBlockSize;
+	Args.bAutoResizeToWidget = bAutoResizeToWidget;
+	Args.bKeyboardF5 = RuntimeOptions.bKeyboardF5;
+	Args.bCtrlScale = RuntimeOptions.bCtrlScale;
+	Args.MessageDispatchBudgetPerFrame = MessageDispatchBudgetPerFrame;
+	Args.OnMessage = BIND_UOBJECT_DELEGATE(FWebNativeBrowserNativeMessageDelegate, HandleSlateMessage);
+	Args.OnLoadStateChanged = BIND_UOBJECT_DELEGATE(FWebNativeBrowserLoadStateDelegate, HandleSlateLoadStateChanged);
+	Args.OnUrlChanged = BIND_UOBJECT_DELEGATE(FWebNativeBrowserUrlChangedDelegate, HandleSlateUrlChanged);
+	Args.OnBeforePopup = BIND_UOBJECT_DELEGATE(FWebNativeBrowserBeforePopupDelegate, HandleSlateBeforePopup);
+	Args.OnLoadEnd = BIND_UOBJECT_DELEGATE(FWebNativeBrowserLoadEndDelegate, HandleSlateLoadEnd);
 
-	return WebView.ToSharedRef();
+	WebView = CoreModule.CreateBrowserView(Args);
+	return WebView->GetSlateWidget();
 }
 
 void UWebNativeBrowserWidget::ReleaseSlateResources(bool bReleaseChildren)

@@ -1,0 +1,63 @@
+{
+    "FileVersion":  3,
+    "Version":  1,
+    "VersionName":  "1.0.0",
+    "FriendlyName":  "WebNative Browser",
+    "Description":  "High-performance CEF WebView for Unreal Engine 5.1-5.8. Native GPU shared-texture rendering on Win64 (D3D11/D3D12) and Linux (Vulkan DMA-BUF) with full drag \u0026 drop, Chinese IME, and clipboard support. Feels native 鈥?Kylin / UOS compatible.",
+    "Category":  "Web Browser",
+    "CreatedBy":  "",
+    "CreatedByURL":  "",
+    "DocsURL":  "",
+    "MarketplaceURL":  "",
+    "SupportURL":  "",
+    "EngineVersion":  "5.1.0",
+    "CanContainContent":  true,
+    "IsBetaVersion":  true,
+    "Installed":  true,
+    "SupportedTargetPlatforms":  [
+                                     "Win64",
+                                     "Linux",
+                                     "LinuxArm64"
+                                 ],
+    "Modules":  [
+                    {
+                        "Name":  "WebNativeBrowserVulkanBootstrap",
+                        "Type":  "Runtime",
+                        "LoadingPhase":  "PostConfigInit",
+                        "PlatformAllowList":  [
+                                                  "Linux",
+                                                  "LinuxArm64"
+                                              ]
+                    },
+                    {
+                        "Name":  "WebNativeBrowserFileDialog",
+                        "Type":  "Runtime",
+                        "LoadingPhase":  "Default",
+                        "PlatformAllowList":  [
+                                                  "Linux",
+                                                  "LinuxArm64"
+                                              ]
+                    },
+                    {
+                        "Name":  "WebNativeBrowserCore",
+                        "Type":  "Runtime",
+                        "LoadingPhase":  "Default"
+                    },
+                    {
+                        "Name":  "WebNativeBrowser",
+                        "Type":  "Runtime",
+                        "LoadingPhase":  "Default"
+                    },
+                    {
+                        "Name":  "WebNativeBrowserEditor",
+                        "Type":  "Editor",
+                        "LoadingPhase":  "PostEngineInit"
+                    }
+                ],
+    "Plugins":  [
+                    {
+                        "Name":  "JsonBlueprintUtilities",
+                        "Enabled":  true
+                    }
+                ]
+}

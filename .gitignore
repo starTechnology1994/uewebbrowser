@@ -52,11 +52,17 @@ __pycache__/
 /.vsconfig
 /*.user
 
+# Generated build artifacts (all projects & plugins)
+**/Binaries/
+**/Intermediate/
+/DerivedDataCache/
+
+# Large third-party binaries (CEF SDK, etc.)
+**/Source/ThirdParty/
+
 # Repo misc
 /*.dat
 .git.bak/
-commit_logs.txt
-获取当前项目所有分支提交日志.sh
 /Downloads
 /backup
 /FabRelease/

@@ -39,6 +39,11 @@
 			]
 		},
 		{
+			"Name": "WebNativeBrowserCore",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		},
+		{
 			"Name": "WebNativeBrowser",
 			"Type": "Runtime",
 			"LoadingPhase": "Default"

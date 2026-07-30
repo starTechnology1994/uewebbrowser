@@ -1,0 +1,159 @@
+{
+    "FormatVersion":  1,
+    "PayloadFiles":  38,
+    "PayloadBytes":  138785726,
+    "Files":  [
+                  {
+                      "Path":  "Binaries/Win64/UnrealEditor-WebNativeBrowserCore.dll",
+                      "Bytes":  1364480
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Linux/B4D820EA/UnrealGame/Development/WebNativeBrowserCore/LicenseManager.cpp.o",
+                      "Bytes":  1481480
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Linux/B4D820EA/UnrealGame/Development/WebNativeBrowserCore/SWebNativeBrowser.cpp.o",
+                      "Bytes":  6805336
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Linux/B4D820EA/UnrealGame/Development/WebNativeBrowserCore/WebNativeBrowserCore.precompiled",
+                      "Bytes":  192
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Linux/B4D820EA/UnrealGame/Development/WebNativeBrowserCore/WebNativeBrowserCoreModule.cpp.o",
+                      "Bytes":  2451032
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Linux/B4D820EA/UnrealGame/Development/WebNativeBrowserCore/WebNativeBrowserRHIHelper.cpp.o",
+                      "Bytes":  2096576
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Linux/B4D820EA/UnrealGame/Development/WebNativeBrowserCore/WebNativeLibCppStub.cpp.o",
+                      "Bytes":  7608
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Linux/B4D820EA/UnrealGame/Shipping/WebNativeBrowserCore/LicenseManager.cpp.o",
+                      "Bytes":  1256808
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Linux/B4D820EA/UnrealGame/Shipping/WebNativeBrowserCore/SWebNativeBrowser.cpp.o",
+                      "Bytes":  5931600
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Linux/B4D820EA/UnrealGame/Shipping/WebNativeBrowserCore/WebNativeBrowserCore.precompiled",
+                      "Bytes":  192
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Linux/B4D820EA/UnrealGame/Shipping/WebNativeBrowserCore/WebNativeBrowserCoreModule.cpp.o",
+                      "Bytes":  2082248
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Linux/B4D820EA/UnrealGame/Shipping/WebNativeBrowserCore/WebNativeBrowserRHIHelper.cpp.o",
+                      "Bytes":  1468056
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Linux/B4D820EA/UnrealGame/Shipping/WebNativeBrowserCore/WebNativeLibCppStub.cpp.o",
+                      "Bytes":  7608
+                  },
+                  {
+                      "Path":  "Intermediate/Build/LinuxArm64/93821A52/UnrealGame/Development/WebNativeBrowserCore/LicenseManager.cpp.o",
+                      "Bytes":  1608120
+                  },
+                  {
+                      "Path":  "Intermediate/Build/LinuxArm64/93821A52/UnrealGame/Development/WebNativeBrowserCore/SWebNativeBrowser.cpp.o",
+                      "Bytes":  7413184
+                  },
+                  {
+                      "Path":  "Intermediate/Build/LinuxArm64/93821A52/UnrealGame/Development/WebNativeBrowserCore/WebNativeBrowserCore.precompiled",
+                      "Bytes":  192
+                  },
+                  {
+                      "Path":  "Intermediate/Build/LinuxArm64/93821A52/UnrealGame/Development/WebNativeBrowserCore/WebNativeBrowserCoreModule.cpp.o",
+                      "Bytes":  2652648
+                  },
+                  {
+                      "Path":  "Intermediate/Build/LinuxArm64/93821A52/UnrealGame/Development/WebNativeBrowserCore/WebNativeBrowserRHIHelper.cpp.o",
+                      "Bytes":  2243232
+                  },
+                  {
+                      "Path":  "Intermediate/Build/LinuxArm64/93821A52/UnrealGame/Development/WebNativeBrowserCore/WebNativeLibCppStub.cpp.o",
+                      "Bytes":  7960
+                  },
+                  {
+                      "Path":  "Intermediate/Build/LinuxArm64/93821A52/UnrealGame/Shipping/WebNativeBrowserCore/LicenseManager.cpp.o",
+                      "Bytes":  1354888
+                  },
+                  {
+                      "Path":  "Intermediate/Build/LinuxArm64/93821A52/UnrealGame/Shipping/WebNativeBrowserCore/SWebNativeBrowser.cpp.o",
+                      "Bytes":  6467424
+                  },
+                  {
+                      "Path":  "Intermediate/Build/LinuxArm64/93821A52/UnrealGame/Shipping/WebNativeBrowserCore/WebNativeBrowserCore.precompiled",
+                      "Bytes":  192
+                  },
+                  {
+                      "Path":  "Intermediate/Build/LinuxArm64/93821A52/UnrealGame/Shipping/WebNativeBrowserCore/WebNativeBrowserCoreModule.cpp.o",
+                      "Bytes":  2234688
+                  },
+                  {
+                      "Path":  "Intermediate/Build/LinuxArm64/93821A52/UnrealGame/Shipping/WebNativeBrowserCore/WebNativeBrowserRHIHelper.cpp.o",
+                      "Bytes":  1560312
+                  },
+                  {
+                      "Path":  "Intermediate/Build/LinuxArm64/93821A52/UnrealGame/Shipping/WebNativeBrowserCore/WebNativeLibCppStub.cpp.o",
+                      "Bytes":  7952
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Win64/UnrealEditor/Development/WebNativeBrowserCore/UnrealEditor-WebNativeBrowserCore.lib",
+                      "Bytes":  6906
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Win64/UnrealGame/Development/WebNativeBrowserCore/LicenseManager.cpp.obj",
+                      "Bytes":  2017712
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Win64/UnrealGame/Development/WebNativeBrowserCore/SWebNativeBrowser.cpp.obj",
+                      "Bytes":  17066957
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Win64/UnrealGame/Development/WebNativeBrowserCore/WebNativeBrowserCore.precompiled",
+                      "Bytes":  202
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Win64/UnrealGame/Development/WebNativeBrowserCore/WebNativeBrowserCoreModule.cpp.obj",
+                      "Bytes":  14452561
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Win64/UnrealGame/Development/WebNativeBrowserCore/WebNativeBrowserRHIHelper.cpp.obj",
+                      "Bytes":  12431726
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Win64/UnrealGame/Development/WebNativeBrowserCore/WebNativeLibCppStub.cpp.obj",
+                      "Bytes":  15447
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Win64/UnrealGame/Shipping/WebNativeBrowserCore/LicenseManager.cpp.obj",
+                      "Bytes":  1782191
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Win64/UnrealGame/Shipping/WebNativeBrowserCore/SWebNativeBrowser.cpp.obj",
+                      "Bytes":  15672483
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Win64/UnrealGame/Shipping/WebNativeBrowserCore/WebNativeBrowserCore.precompiled",
+                      "Bytes":  202
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Win64/UnrealGame/Shipping/WebNativeBrowserCore/WebNativeBrowserCoreModule.cpp.obj",
+                      "Bytes":  13446679
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Win64/UnrealGame/Shipping/WebNativeBrowserCore/WebNativeBrowserRHIHelper.cpp.obj",
+                      "Bytes":  11373381
+                  },
+                  {
+                      "Path":  "Intermediate/Build/Win64/UnrealGame/Shipping/WebNativeBrowserCore/WebNativeLibCppStub.cpp.obj",
+                      "Bytes":  15271
+                  }
+              ]
+}

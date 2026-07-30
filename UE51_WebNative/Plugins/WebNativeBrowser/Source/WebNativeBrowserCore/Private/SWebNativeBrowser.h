@@ -219,6 +219,16 @@ private:
 	mutable double LastGpuAlphaReadbackAttemptSeconds = 0.0;
 	bool bAcceptsInput = true;
 	bool bSuspendPaint = false;
+
+	// Tracks the GFrameCounter value of the most recent OnPaint call.
+	// When the window is minimized or fully occluded, Slate stops calling
+	// OnPaint but Tick continues to consume CPU frames from CEF.  If no
+	// OnPaint has occurred for 3 seconds (~180 frames), Tick skips frame
+	// consumption to prevent CEF's media pipeline from continuously
+	// allocating decoded video frames that the GPU will never display.
+	// Declared mutable because OnPaint is a const method.
+	mutable uint64 LastOnPaintFrameCounter = 0;
+
 	bool bAutoFocusOnMouseDown = true;
 	bool bEnableMouseTransparency = true;
 	bool bAutoResizeToWidget = true;

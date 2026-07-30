@@ -6340,6 +6340,13 @@ void SWebNativeBrowser::DrawLicenseWatermark(const FGeometry& AllottedGeometry, 
 
 int32 SWebNativeBrowser::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements, int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const
 {
+	// Record the engine frame counter on every OnPaint invocation so that Tick
+	// can later detect when the window has been invisible (minimized / fully
+	// occluded) for an extended period.  While the window is invisible Slate
+	// skips painting, but CEF's media pipeline may still decode video frames;
+	// stopping frame consumption in Tick prevents unbound memory growth.
+	LastOnPaintFrameCounter = GFrameCounter;
+
 	int32 NextLayerId = LayerId;
 
 	// 首帧未到达时，绘制加载占位界面
@@ -6617,10 +6624,34 @@ void SWebNativeBrowser::Tick(const FGeometry& AllottedGeometry, const double InC
 		}
 	}
 
+	// When the window is minimized or fully occluded, Slate stops calling
+	// OnPaint but CEF's media pipeline (especially <video> decoders) keeps
+	// producing frames.  If we call WasHidden(true) the compositor pauses,
+	// decoded frames pile up in Chromium's internal pool, and the CEF
+	// process can leak ~100 MB/s for 60 fps video.
+	//
+	// The better strategy: let CEF keep running so the compositor drains the
+	// decoder pool normally.  We still ConsumeFrame every Tick to release
+	// CEF's shared-frame buffer back to its ring, but we skip UpdateTexture
+	// and Invalidate so no GPU upload or UI redraw happens while invisible.
+	// Tick may drop to 1 fps when minimized, which is still sufficient since
+	// CEF overwrites a single-slot PendingFrame and ConsumeFrame reads the
+	// latest one.
+	const bool bWindowVisible = (GFrameCounter - LastOnPaintFrameCounter) <= 180;
+
 	if (Impl && Impl->ConsumeFrame(FrameData, FrameWidth, FrameHeight, DirtyRects))
 	{
-		UpdateTexture(MoveTemp(FrameData), FrameWidth, FrameHeight, MoveTemp(DirtyRects));
-		Invalidate(EInvalidateWidgetReason::Paint);
+		if (bWindowVisible)
+		{
+			UpdateTexture(MoveTemp(FrameData), FrameWidth, FrameHeight, MoveTemp(DirtyRects));
+			Invalidate(EInvalidateWidgetReason::Paint);
+		}
+		else
+		{
+			// Frame consumed from CEF's ring buffer to prevent memory growth,
+			// but no GPU upload or Slate redraw while the window is hidden.
+			// FrameData is discarded here; CEF will reuse the underlying buffer.
+		}
 	}
 
 	// On Linux and Windows, CEF requires the host to issue BeginFrame
