@@ -7172,6 +7172,27 @@ void SWebNativeBrowser::CreateTexture(int32 InWidth, int32 InHeight)
 	Texture->AddToRoot();
 	Texture->UpdateResource();
 
+	// Immediately fill the texture with opaque white so Slate never renders
+	// uninitialized/transparent GPU memory between CreateTexture and the first
+	// async UpdateTextureRegions. Without this, newly created textures show
+	// see-through artifacts for 1-2 frames until the first real upload lands.
+	{
+		const int32 DataSize = InWidth * InHeight * 4;
+		uint8* WhiteData = static_cast<uint8*>(FMemory::Malloc(DataSize));
+		FMemory::Memset(WhiteData, 0xFF, DataSize);
+
+		FUpdateTextureRegion2D* Region = new FUpdateTextureRegion2D(0, 0, 0, 0, InWidth, InHeight);
+		Texture->UpdateTextureRegions(
+			0, 1, Region,
+			InWidth * 4, 4,
+			WhiteData,
+			[](uint8* SrcData, const FUpdateTextureRegion2D* Regions)
+			{
+				delete Regions;
+				FMemory::Free(SrcData);
+			});
+	}
+
 	TextureSize = FIntPoint(InWidth, InHeight);
 	Brush.SetResourceObject(Texture);
 	Brush.ImageSize = FVector2D(TextureSize);

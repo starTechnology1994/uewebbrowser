@@ -345,12 +345,6 @@ public:
 private:
 	bool EnsureShareable(FSlateTexture2DRHIRef* SlateTexture);
 
-#if PLATFORM_WINDOWS
-	// D3D12 native copy path: opens CEF's D3D11 shared handle on UE's D3D12 device,
-	// wraps it as an FRHITexture, and copies through the UE RHI command list.
-	bool CopySharedTextureD3D12RHI(FSlateTexture2DRHIRef* SlateTexture, void* SharedHandle, const FIntRect& DirtyRect);
-#endif
-
 #if PLATFORM_LINUX && WN_USE_VULKAN_DMABUF
 	// Import a DMA-BUF frame shared by CEF into a Vulkan image.
 	// On success the caller owns OutImage and OutMemory; release with ReleaseDmaBufSharedImage.
@@ -378,6 +372,19 @@ private:
 	TComPtr<ID3D11DeviceContext> D3D11DeviceContext;
 	D3D_FEATURE_LEVEL D3D11DeviceFeatureLevel = D3D_FEATURE_LEVEL_11_0;
 	TComPtr<ID3D11Query> D3D11CopySyncQuery;
+
+	// Cached D3D11 wrapper for the UE destination texture (D3D11 RHI only).
+	FSlateTexture2DRHIRef* CachedDestSlateTexture = nullptr;
+	TComPtr<ID3D11Texture2D> CachedDestD3D11Texture;
+
+	// D3D12 pure path: cached command allocator and fence for efficient
+	// per-frame texture copies without creating a D3D11 device.
+	TComPtr<ID3D12CommandAllocator> D3D12CopyAllocator;
+	TComPtr<ID3D12Fence> D3D12CopyFence;
+	uint64 D3D12CopyFenceValue = 0;
+	HANDLE D3D12CopyFenceEvent = nullptr;
+	TComPtr<ID3D12GraphicsCommandList> D3D12CopyCmdList;
+
 	TComPtr<ID3D11Texture2D> AlphaReadbackTexture;
 	FIntPoint AlphaReadbackTextureSize = FIntPoint::ZeroValue;
 	FIntPoint AlphaReadbackPendingOrigin = FIntPoint::ZeroValue;
