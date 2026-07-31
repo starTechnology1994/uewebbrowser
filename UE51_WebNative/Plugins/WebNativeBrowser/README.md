@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
 
 WebNativeBrowser 是面向 Unreal Engine 5 的高性能企业级跨平台 Web UI
 与 Chromium 浏览器解决方案，提供原生浏览器体验，支持 Windows 和
@@ -622,7 +622,7 @@ allow_protected_media=true
 | `touch_events`                 | bool | `false` | 启用触摸输入支持（移动端/触屏设备）                                                                                                                                             |
 | `keyboard_f5`                  | bool | `false` | 允许 F5 键刷新网页                                                                                                                                                              |
 | `ctrl_scale`                   | bool | `false` | 允许 Ctrl + 鼠标滚轮缩放网页                                                                                                                                                    |
-| `gpu_shared_mutex_per_adapter` | bool | `true`  | 按 GPU 适配器限制 shared_texture 并发数（每物理 GPU 仅 1 个实例 GPU 加速，其余自动 CPU 降级）。设为`false` 允许所有实例直接 GPU 加速（NVIDIA 修复 D3D12 共享纹理 Bug 后使用） |
+| `gpu_shared_mutex_per_adapter` | bool | `false` | 按 GPU 适配器限制 shared_texture 并发数（`true`：每物理 GPU 仅 1 个实例 GPU 加速，其余 CPU 降级；`false`：所有实例均可 GPU 加速，纯 D3D12 拷贝路径下已无跨设备冲突，**推荐 `false`**） |
 | `linux_single_process`         | bool | `true`  | 仅 Linux：`true` 使用兼容性优先的单进程模式；`false` 使用 Helper 多进程模式。CEF 初始化后不能动态切换，修改后需要重启程序                                                   |
 
 ### 调试与性能
@@ -909,9 +909,9 @@ exec "$UE_PROJECT_ROOT/YourProject/Binaries/Linux/YourProject" YourProject \
 
 **Q: Windows 下多实例同时运行时，第二个实例崩溃？**
 
-A: 这是 **NVIDIA 驱动已知 Bug**（驱动 580.88 及以上版本），非插件问题。
+A: **已修复。** 插件已实现纯 D3D12 共享纹理拷贝路径，从根本上解决了 D3D11↔D3D12 跨设备冲突。
 
-**问题原因：**
+**历史问题原因（已通过纯 D3D12 路径解决）：**
 NVIDIA 580.88+ 驱动在 Blackwell（RTX 5080/5090）架构上，D3D12 ↔ D3D11（ANGLE）跨进程共享纹理会触发 TDR（Timeout Detection & Recovery，GPU 重置），导致 `GPU process exited unexpectedly: exit_code=-2147483645`，CEF 触发 FATAL 断言退出。
 
 - NVIDIA 官方论坛已确认：[Driver crash with &#34;re-shared&#34; D3D11on12 textures since driver 580.88](https://forums.developer.nvidia.com/t/driver-crash-with-re-shared-d3d11on12-textures-since-driver-580-88/347923)
@@ -919,28 +919,33 @@ NVIDIA 580.88+ 驱动在 Blackwell（RTX 5080/5090）架构上，D3D12 ↔ D3D11
 - AMD、Intel 显卡不受影响
 - 此问题在联网浏览场景中工作稳定了十年，属于 Blackwell 新引入的回归 Bug
 
+**解决方案（纯 D3D12 拷贝路径）：**
+不再创建私有 D3D11 设备桥接 CEF 共享纹理，而是直接在 UE 的 D3D12 命令队列上执行 `CopyTextureRegion`，配合 `ALLOW_SIMULTANEOUS_ACCESS` 标志和独立 fence 同步。所有实例均可安全 GPU 加速，配置 `gpu_shared_mutex_per_adapter=false` 即可。
+
 **解决方案：**
 
 | 方案                                       | 效果                                                                                             | 推荐度                 |
 | ------------------------------------------ | ------------------------------------------------------------------------------------------------ | ---------------------- |
-| 配置`offgpu=true`                        | CEF 关闭 ANGLE GPU 渲染，所有实例均用 CPU 软渲染                                                 | **推荐**         |
+| 纯 D3D12 拷贝路径 + `gpu_shared_mutex_per_adapter=false` | 所有实例均 GPU 加速，通过 UE 的 D3D12 命令队列直接拷贝共享纹理，无跨设备冲突                | **推荐（已实现）** |
+| 配置`offgpu=true`                        | CEF 关闭 ANGLE GPU 渲染，所有实例均用 CPU 软渲染                                                 | 备选（性能较低） |
 | 回退驱动到 577.00                          | 恢复 GPU 共享纹理，多实例正常                                                                    | 不推荐（对客户不可行） |
-| 默认互斥：每 GPU 仅 1 个 GPU 加速          | 第一个实例 GPU 加速，其余自动 CPU 降级（由`gpu_shared_mutex_per_adapter=true` 控制，默认开启） | 备选                   |
-| 配置`gpu_shared_mutex_per_adapter=false` | 关闭按 GPU 互斥限制，所有实例均可 GPU 加速（NVIDIA 修复驱动 Bug 后使用）                         | NVIDIA 修复驱动后      |
+| `gpu_shared_mutex_per_adapter=true`（默认互斥） | 每物理 GPU 仅 1 个实例 GPU 加速，其余 CPU 降级                                                  | 备选                   |
 
 **配置方法：**
 
 ```ini
 [WebNative]
-offgpu=true
-; gpu_shared_mutex_per_adapter=true   ; 默认值，可不写。每 GPU 仅 1 实例 GPU 加速，其余 CPU 降级
+gpu_shared_mutex_per_adapter=false
 ```
 
-`offgpu=true` 仅关闭 CEF 子进程的 ANGLE GPU 渲染，UE 端仍走 D3D12 Slate 合成。视频播放、网页渲染等场景无感知差异。
+插件已实现纯 D3D12 共享纹理拷贝路径，直接在 UE 的 D3D12 命令队列上执行 GPU→GPU 拷贝，不再创建私有 D3D11 设备，从根本上消除了 D3D11↔D3D12 跨设备冲突。所有实例均可安全启用 GPU 加速。
 
-> **NVIDIA 修复驱动后的迁移**：移除 `offgpu=true`，改为 `gpu_shared_mutex_per_adapter=false` 即可恢复全部实例 GPU 加速，无需修改代码：
->
-> ```ini
-> [WebNative]
-> gpu_shared_mutex_per_adapter=false
-> ```
+如果遇到极端驱动兼容性问题，可临时降级：
+
+```ini
+[WebNative]
+offgpu=true
+; gpu_shared_mutex_per_adapter=true   ; 每 GPU 仅 1 实例 GPU 加速，其余 CPU 降级
+```
+
+`offgpu=true` 仅关闭 CEF 子进程的 ANGLE GPU 渲染，UE 端仍走 D3D12 Slate 合成。
