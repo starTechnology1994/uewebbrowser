@@ -265,6 +265,11 @@ FWebNativeBrowserRHIHelper::~FWebNativeBrowserRHIHelper()
 		CloseHandle(D3D12CopyFenceEvent);
 		D3D12CopyFenceEvent = nullptr;
 	}
+	if (D3D12ReadbackFenceEvent)
+	{
+		CloseHandle(D3D12ReadbackFenceEvent);
+		D3D12ReadbackFenceEvent = nullptr;
+	}
 #endif
 
 #if PLATFORM_LINUX
@@ -2503,6 +2508,215 @@ void FWebNativeBrowserRHIHelper::ProcessAsyncDmaBufCleanup()
 }
 #endif // PLATFORM_LINUX && WN_USE_VULKAN_DMABUF
 
+#if PLATFORM_WINDOWS
+// D3D12-native alpha readback: copies a small BGRA region from the UE Slate
+// texture into a READBACK buffer via a private command list on UE's D3D12 queue.
+// This avoids creating a D3D11 device (which causes cross-device page faults on
+// pure-D3D12 textures) and uses an independent allocator/fence/command list so
+// it never races with the copy path submitted from the CEF IPC thread.
+bool FWebNativeBrowserRHIHelper::ReadTextureAlphaD3D12(FSlateTexture2DRHIRef* SlateTexture, int32 X, int32 Y, int32 SampleBlockSize, uint8& OutMaxAlpha)
+{
+	ID3D12DynamicRHI* D3D12RHI = GetID3D12DynamicRHI();
+	if (!D3D12RHI)
+	{
+		return false;
+	}
+	ID3D12Device* D3D12Device = WebNativeRHICompat::GetD3D12PrimaryDevice(D3D12RHI);
+	ID3D12CommandQueue* D3D12Queue = D3D12RHI->RHIGetCommandQueue();
+	if (!D3D12Device || !D3D12Queue)
+	{
+		return false;
+	}
+
+	FTextureRHIRef TextureRef = SlateTexture->GetRHIRef();
+	if (!TextureRef.IsValid())
+	{
+		return false;
+	}
+	ID3D12Resource* SourceResource = D3D12RHI->RHIGetResource(TextureRef.GetReference());
+	if (!SourceResource)
+	{
+		return false;
+	}
+
+	const D3D12_RESOURCE_DESC SrcDesc = SourceResource->GetDesc();
+	const int32 SrcWidth = static_cast<int32>(SrcDesc.Width);
+	const int32 SrcHeight = static_cast<int32>(SrcDesc.Height);
+	if (SrcWidth <= 0 || SrcHeight <= 0)
+	{
+		return false;
+	}
+
+	const int32 BlockSize = FMath::Clamp(SampleBlockSize, 1, 16);
+	const int32 HalfBlock = BlockSize / 2;
+	const int32 Left = FMath::Clamp(X - HalfBlock, 0, SrcWidth - 1);
+	const int32 Top = FMath::Clamp(Y - HalfBlock, 0, SrcHeight - 1);
+	const int32 Right = FMath::Clamp(Left + BlockSize, Left + 1, SrcWidth);
+	const int32 Bottom = FMath::Clamp(Top + BlockSize, Top + 1, SrcHeight);
+	const int32 RegionWidth = Right - Left;
+	const int32 RegionHeight = Bottom - Top;
+	if (RegionWidth <= 0 || RegionHeight <= 0)
+	{
+		return false;
+	}
+
+	// BGRA8 = 4 bytes/pixel. D3D12 requires buffer row pitch to be 256-byte aligned
+	// (D3D12_TEXTURE_DATA_PITCH_ALIGNMENT). Worst case 16x16 -> 256 * 16 = 4096 bytes.
+	const UINT BytesPerPixel = 4;
+	const UINT RowPitch = static_cast<UINT>(AlignArbitrary(static_cast<uint32>(RegionWidth * BytesPerPixel), D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+	const UINT64 ReadbackBufferSize = static_cast<UINT64>(RowPitch) * static_cast<UINT64>(RegionHeight);
+
+	// Lazily create one fixed-size readback buffer (reused across calls).
+	if (!D3D12ReadbackBuffer.IsValid())
+	{
+		D3D12_HEAP_PROPERTIES HeapProps = {};
+		HeapProps.Type = D3D12_HEAP_TYPE_READBACK;
+		HeapProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+		HeapProps.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+		HeapProps.CreationNodeMask = 1;
+		HeapProps.VisibleNodeMask = 1;
+
+		D3D12_RESOURCE_DESC BufferDesc = {};
+		BufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		BufferDesc.Alignment = 0;
+		BufferDesc.Width = 4096; // enough for 16x16 BGRA with 256-byte row alignment
+		BufferDesc.Height = 1;
+		BufferDesc.DepthOrArraySize = 1;
+		BufferDesc.MipLevels = 1;
+		BufferDesc.Format = DXGI_FORMAT_UNKNOWN;
+		BufferDesc.SampleDesc.Count = 1;
+		BufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		BufferDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+		if (FAILED(D3D12Device->CreateCommittedResource(
+				&HeapProps, D3D12_HEAP_FLAG_NONE, &BufferDesc,
+				D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+				IID_PPV_ARGS(&D3D12ReadbackBuffer))))
+		{
+			return false;
+		}
+	}
+
+	// Ensure independent allocator / fence / event / command list exist.
+	if (!D3D12ReadbackAllocator.IsValid())
+	{
+		D3D12Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&D3D12ReadbackAllocator));
+	}
+	if (!D3D12ReadbackFence.IsValid())
+	{
+		D3D12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&D3D12ReadbackFence));
+	}
+	if (!D3D12ReadbackFenceEvent)
+	{
+		D3D12ReadbackFenceEvent = CreateEvent(nullptr, false, false, nullptr);
+	}
+	if (!D3D12ReadbackCmdList.IsValid())
+	{
+		D3D12Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12ReadbackAllocator.Get(), nullptr, IID_PPV_ARGS(&D3D12ReadbackCmdList));
+		// Command list is created in the open state; close it so Reset works next call.
+		D3D12ReadbackCmdList->Close();
+	}
+	if (!D3D12ReadbackAllocator.IsValid() || !D3D12ReadbackFence.IsValid() || !D3D12ReadbackFenceEvent || !D3D12ReadbackCmdList.IsValid())
+	{
+		return false;
+	}
+
+	// Wait for our *previous* readback command to complete before reusing the allocator.
+	if (D3D12ReadbackFence->GetCompletedValue() < D3D12ReadbackFenceValue)
+	{
+		D3D12ReadbackFence->SetEventOnCompletion(D3D12ReadbackFenceValue, D3D12ReadbackFenceEvent);
+		WaitForSingleObject(D3D12ReadbackFenceEvent, INFINITE);
+	}
+
+	D3D12ReadbackAllocator->Reset();
+	D3D12ReadbackCmdList->Reset(D3D12ReadbackAllocator.Get(), nullptr);
+
+	// COMMON -> COPY_SOURCE (texture decays to COMMON after the copy path).
+	D3D12_RESOURCE_BARRIER Barrier = {};
+	Barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	Barrier.Transition.pResource = SourceResource;
+	Barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+	Barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+	Barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+	D3D12ReadbackCmdList->ResourceBarrier(1, &Barrier);
+
+	// Source: subresource of the UE Slate texture.
+	D3D12_TEXTURE_COPY_LOCATION SrcLoc = {};
+	SrcLoc.pResource = SourceResource;
+	SrcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	SrcLoc.SubresourceIndex = 0;
+
+	// Destination: placed footprint inside the readback buffer (256-byte row pitch).
+	D3D12_TEXTURE_COPY_LOCATION DstLoc = {};
+	DstLoc.pResource = D3D12ReadbackBuffer.Get();
+	DstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+	DstLoc.PlacedFootprint.Offset = 0;
+	DstLoc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+	DstLoc.PlacedFootprint.Footprint.Width = RegionWidth;
+	DstLoc.PlacedFootprint.Footprint.Height = RegionHeight;
+	DstLoc.PlacedFootprint.Footprint.Depth = 1;
+	DstLoc.PlacedFootprint.Footprint.RowPitch = RowPitch;
+
+	D3D12_BOX SrcBox = {};
+	SrcBox.left = Left;
+	SrcBox.top = Top;
+	SrcBox.right = Right;
+	SrcBox.bottom = Bottom;
+	SrcBox.front = 0;
+	SrcBox.back = 1;
+
+	D3D12ReadbackCmdList->CopyTextureRegion(&DstLoc, 0, 0, 0, &SrcLoc, &SrcBox);
+
+	// COPY_SOURCE -> COMMON (will decay; UE promotes on next access).
+	Barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+	Barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+	D3D12ReadbackCmdList->ResourceBarrier(1, &Barrier);
+
+	D3D12ReadbackCmdList->Close();
+
+	// Execute on UE's command queue.
+	ID3D12CommandList* Lists[] = { D3D12ReadbackCmdList.Get() };
+	D3D12Queue->ExecuteCommandLists(1, Lists);
+
+	// Signal and wait for completion before mapping the readback buffer.
+	++D3D12ReadbackFenceValue;
+	D3D12Queue->Signal(D3D12ReadbackFence.Get(), D3D12ReadbackFenceValue);
+	if (D3D12ReadbackFence->GetCompletedValue() < D3D12ReadbackFenceValue)
+	{
+		D3D12ReadbackFence->SetEventOnCompletion(D3D12ReadbackFenceValue, D3D12ReadbackFenceEvent);
+		WaitForSingleObject(D3D12ReadbackFenceEvent, INFINITE);
+	}
+
+	// Map and scan for max alpha (BGRA8 -> alpha is byte index 3).
+	D3D12_RANGE ReadRange = {};
+	ReadRange.Begin = 0;
+	ReadRange.End = ReadbackBufferSize;
+	void* MappedData = nullptr;
+	if (FAILED(D3D12ReadbackBuffer->Map(0, &ReadRange, &MappedData)))
+	{
+		return false;
+	}
+
+	uint8 MaxAlpha = 0;
+	const uint8* MappedBytes = static_cast<const uint8*>(MappedData);
+	for (int32 Row = 0; Row < RegionHeight; ++Row)
+	{
+		const uint8* RowData = MappedBytes + Row * RowPitch;
+		for (int32 Col = 0; Col < RegionWidth; ++Col)
+		{
+			MaxAlpha = FMath::Max(MaxAlpha, RowData[Col * 4 + 3]);
+		}
+	}
+
+	// No CPU writes to write back; pass an empty range.
+	D3D12_RANGE EmptyRange = {0, 0};
+	D3D12ReadbackBuffer->Unmap(0, &EmptyRange);
+
+	OutMaxAlpha = MaxAlpha;
+	return true;
+}
+#endif // PLATFORM_WINDOWS
+
 bool FWebNativeBrowserRHIHelper::ReadTextureAlpha(FSlateTexture2DRHIRef* SlateTexture, int32 X, int32 Y, int32 SampleBlockSize, uint8& OutMaxAlpha, bool bBlocking)
 {
 	OutMaxAlpha = 255;
@@ -2512,11 +2726,17 @@ bool FWebNativeBrowserRHIHelper::ReadTextureAlpha(FSlateTexture2DRHIRef* SlateTe
 	}
 
 #if PLATFORM_WINDOWS
-	// Both D3D11 and D3D12 RHI use the same D3D11 device path for readback.
-	// The D3D12-native readback path (ReadTextureAlphaD3D12Sync) is retained
-	// for reference but is no longer called — it submitted its own command
-	// list to UE's D3D12 queue, causing GPU crashes.
 	const ERHIInterfaceType RHIType = GDynamicRHI ? GDynamicRHI->GetInterfaceType() : ERHIInterfaceType::Hidden;
+
+	// D3D12 RHI: use D3D12-native readback to avoid creating a D3D11 device
+	// (the pure-D3D12 copy path never creates a D3D11 device, so the legacy
+	// path below would fail — and creating one now causes cross-device page
+	// faults on D3D12 textures). Uses an independent command list/fence so it
+	// never races with the copy path submitted from the CEF IPC thread.
+	if (RHIType == ERHIInterfaceType::D3D12)
+	{
+		return ReadTextureAlphaD3D12(SlateTexture, X, Y, SampleBlockSize, OutMaxAlpha);
+	}
 
 	if (!D3D11Device.IsValid() || !D3D11DeviceContext.IsValid() || bD3DDeviceRemoved)
 	{

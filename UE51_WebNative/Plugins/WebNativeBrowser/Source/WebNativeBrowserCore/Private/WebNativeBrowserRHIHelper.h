@@ -344,6 +344,7 @@ public:
 
 private:
 	bool EnsureShareable(FSlateTexture2DRHIRef* SlateTexture);
+	bool ReadTextureAlphaD3D12(FSlateTexture2DRHIRef* SlateTexture, int32 X, int32 Y, int32 SampleBlockSize, uint8& OutMaxAlpha);
 
 #if PLATFORM_LINUX && WN_USE_VULKAN_DMABUF
 	// Import a DMA-BUF frame shared by CEF into a Vulkan image.
@@ -384,6 +385,14 @@ private:
 	uint64 D3D12CopyFenceValue = 0;
 	HANDLE D3D12CopyFenceEvent = nullptr;
 	TComPtr<ID3D12GraphicsCommandList> D3D12CopyCmdList;
+
+	// D3D12 alpha readback (independent from copy path to avoid cross-thread races)
+	TComPtr<ID3D12CommandAllocator> D3D12ReadbackAllocator;
+	TComPtr<ID3D12Fence> D3D12ReadbackFence;
+	uint64 D3D12ReadbackFenceValue = 0;
+	HANDLE D3D12ReadbackFenceEvent = nullptr;
+	TComPtr<ID3D12GraphicsCommandList> D3D12ReadbackCmdList;
+	TComPtr<ID3D12Resource> D3D12ReadbackBuffer;
 
 	TComPtr<ID3D11Texture2D> AlphaReadbackTexture;
 	FIntPoint AlphaReadbackTextureSize = FIntPoint::ZeroValue;

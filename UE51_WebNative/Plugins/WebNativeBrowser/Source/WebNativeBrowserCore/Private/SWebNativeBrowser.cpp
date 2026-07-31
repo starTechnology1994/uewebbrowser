@@ -7172,10 +7172,11 @@ void SWebNativeBrowser::CreateTexture(int32 InWidth, int32 InHeight)
 	Texture->AddToRoot();
 	Texture->UpdateResource();
 
-	// Immediately fill the texture with opaque white so Slate never renders
-	// uninitialized/transparent GPU memory between CreateTexture and the first
-	// async UpdateTextureRegions. Without this, newly created textures show
-	// see-through artifacts for 1-2 frames until the first real upload lands.
+	// Fill with opaque white to prevent screen tearing from uninitialized GPU
+	// memory before the first async UpdateTextureRegions lands. Mouse pass-through
+	// is unaffected: CPU mode uses HitTestAlpha (from CEF FrameData), not texture
+	// pixel alpha. Before the first frame arrives, HitTestAlpha is empty so
+	// ShouldMouseEventPassThrough returns false (no pass-through) regardless.
 	{
 		const int32 DataSize = InWidth * InHeight * 4;
 		uint8* WhiteData = static_cast<uint8*>(FMemory::Malloc(DataSize));
@@ -7839,7 +7840,7 @@ bool SWebNativeBrowser::ReadAcceleratedHitTestAlpha(const FIntPoint& BrowserPoin
 		return false;
 	}
 
-	const int32 BlockSize = FMath::Clamp(FMath::Max(HitTestAlphaBlockSize, 8), 1, 16);
+	const int32 BlockSize = FMath::Clamp(HitTestAlphaBlockSize, 1, 16);
 	const FIntPoint NewAlphaSize(
 		FMath::DivideAndRoundUp(SourceSize.X, BlockSize),
 		FMath::DivideAndRoundUp(SourceSize.Y, BlockSize));
