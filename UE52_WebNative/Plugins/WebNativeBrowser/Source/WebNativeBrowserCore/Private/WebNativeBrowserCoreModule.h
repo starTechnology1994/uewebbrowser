@@ -45,4 +45,5 @@ private:
 	FOutputDevice* CefLogDevice = nullptr;
 	int32 ActualRemoteDebuggingPort = 9223;
 	FString MultiOpenInstanceId;
+	bool bInstanceIdResolved = false;
 };

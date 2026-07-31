@@ -189,7 +189,7 @@ body.fire-flash.empty::after{background:linear-gradient(270deg,rgba(255,40,40,0.
 <div class="toast" id="toast"></div>
 
 <!-- ===== ESC 菜单 ===== -->
-<div class="overlay-panel hidden" id="menuPanel">
+<div class="overlay-panel" id="menuPanel">
   <div class="overlay-bg" id="overlayBg"></div>
   <div class="panel-card">
     <h2>SETTINGS</h2>
@@ -198,8 +198,8 @@ body.fire-flash.empty::after{background:linear-gradient(270deg,rgba(255,40,40,0.
     <div class="slider-group">
       <div class="slider-label">Background Opacity</div>
       <div class="slider-row">
-        <input type="range" id="alphaSlider" min="0" max="255" value="128" oninput="updateAlpha()">
-        <span class="slider-val" id="alphaVal">128</span>
+        <input type="range" id="alphaSlider" min="0" max="255" value="0" oninput="updateAlpha()">
+        <span class="slider-val" id="alphaVal">0</span>
       </div>
     </div>
 

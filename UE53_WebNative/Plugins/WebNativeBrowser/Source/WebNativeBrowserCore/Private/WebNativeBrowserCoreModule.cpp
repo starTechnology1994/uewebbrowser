@@ -1241,19 +1241,86 @@ TSharedRef<IWebNativeBrowserView> FWebNativeBrowserCoreModule::CreateBrowserView
 
 void FWebNativeBrowserCoreModule::EnsureMultiOpenInstanceId()
 {
-	if (!MultiOpenInstanceId.IsEmpty())
+	// This function may be called from multiple code paths (StartupModule,
+	// EnsureCefInitialized).  The first call wins; subsequent calls are
+	// no-ops so a lock-acquired empty string won't be misinterpreted as
+	// "not yet resolved" (which would re-enter and self-conflict).
+	if (bInstanceIdResolved)
 	{
 		return;
 	}
 
-	// Keep the human-readable timestamp while adding the owning UE PID. A
-	// timestamp with one-second precision is not unique when two instances
-	// start together and could otherwise make one instance delete the other's
-	// cache/log directory.
+	// Single-instance mode: try to acquire the exclusive lock on the shared
+	// cache directory.  If another live process already holds it, fall back
+	// to multi-open mode so both instances get independent cache/log dirs
+	// and avoid SQLite file-lock conflicts.
+	//
+	// Lock file is placed under WebNativeBrowser/ (not WebNativeCache/) so
+	// we never touch the cache directory until we know which mode we are in.
+	if (!RuntimeOptions.bMultiOpen)
+	{
+		const FString LockDir = FPaths::ConvertRelativePathToFull(
+			FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("WebNativeBrowser")));
+		const FString LockFile = FPaths::Combine(LockDir, TEXT(".wnb_instance.lock"));
+
+		// Read existing lock to check whether another instance is alive.
+		uint32 ExistingPid = 0;
+		bool bLockedByOther = false;
+		{
+			TUniquePtr<FArchive> Reader(IFileManager::Get().CreateFileReader(*LockFile));
+			if (Reader)
+			{
+				TArray<uint8> Data;
+				Data.SetNum(Reader->TotalSize());
+				Reader->Serialize(Data.GetData(), Data.Num());
+				const FString PidStr = FString(UTF8_TO_TCHAR((const char*)Data.GetData()));
+				ExistingPid = (uint32)FCString::Atoi64(*PidStr);
+				bLockedByOther = ExistingPid != 0
+					&& FPlatformProcess::IsApplicationRunning(ExistingPid);
+			}
+		}
+
+		if (!bLockedByOther)
+		{
+			// Lock acquired — write our PID so the next concurrent instance
+			// will see it and fall back to multi-open.
+			IFileManager::Get().MakeDirectory(*LockDir, true);
+			TUniquePtr<FArchive> Writer(IFileManager::Get().CreateFileWriter(*LockFile));
+			if (Writer)
+			{
+				const FString PidStr = FString::Printf(TEXT("%u"), FPlatformProcess::GetCurrentProcessId());
+				FTCHARToUTF8 Converter(*PidStr);
+				Writer->Serialize((void*)Converter.Get(), Converter.Length());
+			}
+
+			MultiOpenInstanceId = TEXT("");
+			bInstanceIdResolved = true;
+			UE_LOG(LogWebNative, Display,
+				TEXT("WebNativeBrowser: single-instance mode (lock acquired), cache=WebNativeCache, log=cef."));
+			return;
+		}
+
+		// Another live process holds the shared cache — fall back to multi-open
+		// so this instance gets an independent cache/log directory.
+		UE_LOG(LogWebNative, Display,
+			TEXT("WebNativeBrowser: shared cache locked by PID %u, falling back to multi-open mode."),
+			ExistingPid);
+		// Fall through to multi-open code below.
+	}
+
+	// Multi-open mode (either configured or auto-fallback):
+	// each instance gets its own cache/log directory.
+	// The leading '_' makes FString::Printf(TEXT("WebNativeCache%s"), Id)
+	// produce "WebNativeCache_<timestamp>_<pid>".
 	MultiOpenInstanceId = FString::Printf(
-		TEXT("%s_%u"),
+		TEXT("_%s_%u"),
 		*FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S")),
 		FPlatformProcess::GetCurrentProcessId());
+	bInstanceIdResolved = true;
+
+	UE_LOG(LogWebNative, Display,
+		TEXT("WebNativeBrowser: multi-open mode, cache=WebNativeCache%s, log=cef%s."),
+		*MultiOpenInstanceId, *MultiOpenInstanceId);
 }
 
 void FWebNativeBrowserCoreModule::StartupModule()
@@ -1287,7 +1354,7 @@ void FWebNativeBrowserCoreModule::StartupModule()
 	FString PluginLogPath;
 	EnsureMultiOpenInstanceId();
 	PluginLogPath = FPaths::Combine(FPaths::ProjectLogDir(),
-		*FString::Printf(TEXT("cef_%s"), *MultiOpenInstanceId),
+		*FString::Printf(TEXT("cef%s"), *MultiOpenInstanceId),
 		TEXT("WebNativeBrowser.log"));
 	CefLogDevice = new FWebNativeBrowserLogDevice(PluginLogPath);
 	static_cast<FWebNativeBrowserLogDevice*>(CefLogDevice)->Register();
@@ -1301,21 +1368,13 @@ void FWebNativeBrowserCoreModule::StartupModule()
 	PreExitHandle = FCoreDelegates::OnPreExit.AddRaw(this, &FWebNativeBrowserCoreModule::ShutdownCefRuntime);
 
 	// UE窗口激活状态变化时(Alt+Tab等), 向CEF注入清理事件释放残留的按键状态
+	// 不再调用 WasHidden(true) — 让 CEF 保持运行, 由 SWebNativeBrowser::Tick
+	// 负责排水消费帧但不做 GPU 上传, 避免视频解码帧在Chromium内部堆积。
 	// 打包/命令行模式下 Slate 可能未初始化, 仅在有 Slate 时注册
 	if (FSlateApplication::IsInitialized())
 	{
 		AppActivationHandle = FSlateApplication::Get().OnApplicationActivationStateChanged().AddLambda([](const bool bIsActive)
 		{
-			if (!bIsActive)
-			{
-				// 窗口失去焦点时停止CEF渲染以控制内存增长
-				SWebNativeBrowser::SetActiveBrowserHidden(true);
-			}
-			else
-			{
-				// 窗口恢复焦点时重新启用CEF渲染
-				SWebNativeBrowser::SetActiveBrowserHidden(false);
-			}
 			SWebNativeBrowser::InjectInputResetToActiveBrowser();
 		});
 	}
@@ -1462,17 +1521,11 @@ void FWebNativeBrowserCoreModule::ShutdownCefRuntime()
 
 void FWebNativeBrowserCoreModule::CleanupInstanceDirectories()
 {
-	if (MultiOpenInstanceId.IsEmpty())
-	{
-		UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: skipped instance cleanup because the instance id is empty."));
-		return;
-	}
-
 	if (RuntimeOptions.bClearCache)
 	{
 		const FString CefCacheDir = FPaths::ConvertRelativePathToFull(FPaths::Combine(
 			FPaths::ProjectSavedDir(),
-			*FString::Printf(TEXT("WebNativeCache_%s"), *MultiOpenInstanceId)));
+			*FString::Printf(TEXT("WebNativeCache%s"), *MultiOpenInstanceId)));
 		DeleteInstanceDirectoryWithRetry(CefCacheDir, TEXT("cache"));
 	}
 
@@ -1480,24 +1533,19 @@ void FWebNativeBrowserCoreModule::CleanupInstanceDirectories()
 	{
 		const FString CefLogDir = FPaths::ConvertRelativePathToFull(FPaths::Combine(
 			FPaths::ProjectLogDir(),
-			*FString::Printf(TEXT("cef_%s"), *MultiOpenInstanceId)));
+			*FString::Printf(TEXT("cef%s"), *MultiOpenInstanceId)));
 		DeleteInstanceDirectoryWithRetry(CefLogDir, TEXT("log"));
 	}
 }
 
 void FWebNativeBrowserCoreModule::LaunchDeferredInstanceCleanup() const
 {
-	if (MultiOpenInstanceId.IsEmpty())
-	{
-		return;
-	}
-
 	const FString CacheDirectory = FPaths::ConvertRelativePathToFull(FPaths::Combine(
 		FPaths::ProjectSavedDir(),
-		*FString::Printf(TEXT("WebNativeCache_%s"), *MultiOpenInstanceId)));
+		*FString::Printf(TEXT("WebNativeCache%s"), *MultiOpenInstanceId)));
 	const FString LogDirectory = FPaths::ConvertRelativePathToFull(FPaths::Combine(
 		FPaths::ProjectLogDir(),
-		*FString::Printf(TEXT("cef_%s"), *MultiOpenInstanceId)));
+		*FString::Printf(TEXT("cef%s"), *MultiOpenInstanceId)));
 	const bool bCacheStillExists =
 		RuntimeOptions.bClearCache && FPaths::DirectoryExists(CacheDirectory);
 	const bool bLogStillExists =
@@ -1777,6 +1825,7 @@ void FWebNativeBrowserCoreModule::LoadRuntimeOptionsFromConfig()
 		GConfig->GetBool(Section, TEXT("show_cef_performance_monitor"), RuntimeOptions.bShowCefPerformanceMonitor, GGameIni);
 		GConfig->GetBool(Section, TEXT("show_download_notification"), RuntimeOptions.bShowDownloadNotification, GGameIni);
 		GConfig->GetBool(Section, TEXT("gpu_shared_mutex_per_adapter"), RuntimeOptions.bGpuSharedMutexPerAdapter, GGameIni);
+		GConfig->GetBool(Section, TEXT("multi_open"), RuntimeOptions.bMultiOpen, GGameIni);
 		GConfig->GetInt(Section, TEXT("debugging_port_min"), RuntimeOptions.RemoteDebuggingPortMin, GGameIni);
 		GConfig->GetInt(Section, TEXT("debugging_port_max"), RuntimeOptions.RemoteDebuggingPortMax, GGameIni);
 		GConfig->GetString(Section, TEXT("cefcore"), RuntimeOptions.CefCoreArgs, GGameIni);
@@ -1784,9 +1833,10 @@ void FWebNativeBrowserCoreModule::LoadRuntimeOptionsFromConfig()
 	}
 
 	bRuntimeOptionsLoaded = true;
-	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: runtime options loaded: clear_cache=%d, clear_log=%d, offgpu=%d, touch_events=%d, keyboard_f5=%d, ctrl_scale=%d, cefcore='%s', cef_args='%s'."),
+	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: runtime options loaded: clear_cache=%d, clear_log=%d, multi_open=%d, offgpu=%d, touch_events=%d, keyboard_f5=%d, ctrl_scale=%d, cefcore='%s', cef_args='%s'."),
 		RuntimeOptions.bClearCache ? 1 : 0,
 		RuntimeOptions.bClearLog ? 1 : 0,
+		RuntimeOptions.bMultiOpen ? 1 : 0,
 		RuntimeOptions.bOffGpu ? 1 : 0,
 		RuntimeOptions.bTouch ? 1 : 0,
 		RuntimeOptions.bKeyboardF5 ? 1 : 0,
@@ -2077,13 +2127,13 @@ bool FWebNativeBrowserCoreModule::EnsureCefInitialized()
 		EnsureMultiOpenInstanceId();
 		CachePath = FPaths::ConvertRelativePathToFull(FPaths::Combine(
 			FPaths::ProjectSavedDir(),
-			*FString::Printf(TEXT("WebNativeCache_%s"), *MultiOpenInstanceId)));
+			*FString::Printf(TEXT("WebNativeCache%s"), *MultiOpenInstanceId)));
 	}
 	FString LogDir;
 	{
 		LogDir = FPaths::ConvertRelativePathToFull(FPaths::Combine(
 			FPaths::ProjectLogDir(),
-			*FString::Printf(TEXT("cef_%s"), *MultiOpenInstanceId)));
+			*FString::Printf(TEXT("cef%s"), *MultiOpenInstanceId)));
 	}
 	const FString CefLogFilePath = FPaths::Combine(LogDir, TEXT("cef.log"));
 
