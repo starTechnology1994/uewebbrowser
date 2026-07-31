@@ -144,7 +144,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "[System.Environment]::Se
 echo   Toolchain: %TOOLCHAIN%
 echo.
 
-"%UAT%" BuildCookRun ^
+call "%UAT%" BuildCookRun ^
     -project="%PROJ%" ^
     -platform=Linux ^
     -clientconfig=Development ^

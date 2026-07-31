@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
 
 WebNativeBrowser 是面向 Unreal Engine 5 的高性能企业级跨平台 Web UI
 与 Chromium 浏览器解决方案，提供原生浏览器体验，支持 Windows 和
@@ -11,12 +11,12 @@ Linux（x86_64、ARM64）。Linux 最低要求 **GLIBC 2.17**，详见
 
 ### 面向快速开发的四大解决方案
 
-| 方向 | Web 侧能力 | UE 侧能力 | 适用成果 |
-| --- | --- | --- | --- |
-| **数字孪生** | 设备树、告警、工单、报表、GIS 与业务流程 | 园区、产线、建筑、设备与实时状态 | 可视、可查、可控的三维数字世界 |
-| **游戏与运行时工具** | 道具库、商城、活动页、任务面板和编辑工具 | 游戏世界、Actor、玩法和权威逻辑 | 快速迭代的游戏 UI 与场景工具 |
-| **AI 应用界面** | AI 助手、知识库、生成式页面和结果展示 | 三维角色、场景反馈和业务动作 | AI 与实时三维融合体验 |
-| **报表与数据大屏** | 图表、表格、地图、筛选和响应式布局 | 三维态势、对象状态和空间表达 | 数据与三维联动驾驶舱 |
+| 方向                       | Web 侧能力                               | UE 侧能力                        | 适用成果                       |
+| -------------------------- | ---------------------------------------- | -------------------------------- | ------------------------------ |
+| **数字孪生**         | 设备树、告警、工单、报表、GIS 与业务流程 | 园区、产线、建筑、设备与实时状态 | 可视、可查、可控的三维数字世界 |
+| **游戏与运行时工具** | 道具库、商城、活动页、任务面板和编辑工具 | 游戏世界、Actor、玩法和权威逻辑  | 快速迭代的游戏 UI 与场景工具   |
+| **AI 应用界面**      | AI 助手、知识库、生成式页面和结果展示    | 三维角色、场景反馈和业务动作     | AI 与实时三维融合体验          |
+| **报表与数据大屏**   | 图表、表格、地图、筛选和响应式布局       | 三维态势、对象状态和空间表达     | 数据与三维联动驾驶舱           |
 
 WebNativeBrowser 特别适用于数字孪生：让成熟 Web 技术承载数据与业务系统，让 Unreal Engine 专注实时三维场景，再通过 JS ↔ UE 消息实现设备选择、镜头定位、状态更新和场景控制。
 
@@ -123,29 +123,29 @@ WebNativeBrowser 特别适用于数字孪生：让成熟 Web 技术承载数据�
 
 | 步骤 | 操作                                                                                                 |
 | ---- | ---------------------------------------------------------------------------------------------------- |
-| 1    | 启动编辑器运行一次，插件自动在`Saved/Licenses/` 生成 `计算机名_用户名_machine_id.dat` 机器码文件 |
+| 1    | 启动编辑器运行一次，插件自动在`Saved/licenses/` 生成 `计算机名_用户名_machine_id.dat` 机器码文件 |
 | 2    | 将该机器码文件发送给授权方，获取`.license` 授权文件                                                |
-| 3    | 将`.license` 文件放入 `Plugins/WebNativeBrowser/Content/webnative/Licenses/`                     |
+| 3    | 将`.license` 文件放入 `Plugins/WebNativeBrowser/Content/webnative/licenses/`                     |
 | 4    | 重启编辑器，授权生效                                                                                 |
 
-*打包后的程序续期，只需将 `.license` 放入 `<项目>/Saved/Licenses/` 即可续期，无需重新打包。
+*打包后的程序续期，只需将 `.license` 放入 `<项目>/Saved/licenses/` 即可续期，无需重新打包。
 
 ### 收费标准
 
 WebNativeBrowser 定位为面向 Unreal Engine 5 的高性能企业级跨平台 Web UI
 与 Chromium 浏览器解决方案，提供个人版和商业版两种标准授权：
 
-| 授权类型 | 1 年授权 | 10 年授权 | 使用范围 |
-| -------- | -------: | ------------: | -------- |
-| 个人版 | 1,200 RMB | 10,000 RMB | 仅限购买者本人 |
-| 商业版 | 2,000 RMB | 15,000 RMB | 同一法律主体内部不限人数、设备和项目 |
+| 授权类型 |  1 年授权 |  10 年授权 | 使用范围                             |
+| -------- | --------: | ---------: | ------------------------------------ |
+| 个人版   | 1,200 RMB | 10,000 RMB | 仅限购买者本人                       |
+| 商业版   | 2,000 RMB | 15,000 RMB | 同一法律主体内部不限人数、设备和项目 |
 
 **授权说明：**
 
 - **个人版**：仅限购买者本人使用，可用于本人独立开发的商业或非商业项目，不得用于企业、工作室或多人团队共同开发，不得转让、转售或共享授权文件。
 - **商业版**：以单一法律主体名义购买，该主体内部不限项目、不限使用人数、支持多设备和最终应用打包分发。“不限人数”不自动覆盖母公司、子公司、关联公司、外包方或客户团队。可按正式销售政策申请合规发票。
 - **10 年授权**：自激活日起连续 120 个月，在授权期内享有对应版本的使用权、适用更新和标准技术支持。它不是源代码授权，也不代表对未来所有 UE、操作系统或硬件环境作无条件支持。
-- **续费**：年费到期后需重新购买授权。到期未续费的插件将无法在编辑器中使用，已打包发布的项目不受影响。
+- **续费**：年费到期后需重新购买授权。到期未续费的插件在编辑器中会显示水印，功能仍可正常使用；已打包发布的程序也会出现水印提示，不影响核心功能。
 - **退款**：授权文件为数字商品，一经交付不支持退款。
 
 **法律声明：**
@@ -247,12 +247,12 @@ WebNative.send("OnChat", "队伍准备好了");
 
 UE 端发送 `FString` 类型的 `MessageBody`。JS 回调始终收到原始字符串，插件不会替业务代码调用 `JSON.parse()`：
 
-| UE 端发送        | JS 端 `WebNative.on()` 收到 |
+| UE 端发送        | JS 端`WebNative.on()` 收到 |
 | ---------------- | ---------------------------- |
 | 有效 JSON 字符串 | 原始 JSON 字符串             |
 | 纯文本字符串     | 原始字符串                   |
-| `"10"`           | 字符串 `"10"`                |
-| 空字符串         | 空字符串 `""`                |
+| `"10"`         | 字符串`"10"`               |
+| 空字符串         | 空字符串`""`               |
 
 ```cpp
 // UE 端：发送 JSON
@@ -280,10 +280,10 @@ WebNative.on("OnGameData", function(messageBody) {
 
 为保证 Windows、Linux x86_64 和 Linux arm64 行为一致，消息体统一按 **UTF-8 编码后的字节数**计算。插件对外支持的单条 `MessageBody` 上限如下：
 
-| 方向    | 单条 `MessageBody` 上限 | 大小计算位置 |
-| ------- | ----------------------: | ------------ |
-| JS → UE |                   4 MiB | 对象先执行 `JSON.stringify()`，再计算结果字符串的 UTF-8 字节数 |
-| UE → JS |                   2 MiB | 计算 UE 端 `FString` 转成 UTF-8 后的字节数 |
+| 方向     | 单条`MessageBody` 上限 | 大小计算位置                                                    |
+| -------- | -----------------------: | --------------------------------------------------------------- |
+| JS → UE |                    4 MiB | 对象先执行`JSON.stringify()`，再计算结果字符串的 UTF-8 字节数 |
+| UE → JS |                    2 MiB | 计算 UE 端`FString` 转成 UTF-8 后的字节数                     |
 
 > 请勿发送超过上述大小的单条消息。插件不会截断消息，也不会自动拆分一个 `MessageBody`；超过上限的超大内容不属于受支持用法，其跨平台性能和送达结果不作保证。文件、图片、二进制或大型数据集应通过文件、HTTP/本地服务传输，或者由业务层拆成多条带 `sequence`、`total` 和校验值的消息。
 
@@ -414,23 +414,23 @@ WebNative.on('webNativeDownloadFailed', function(body) {
 
 ### 事件数据格式
 
-| 事件                 | 字段         | 类型   | 说明                       |
-| -------------------- | ------------ | ------ | -------------------------- |
+| 事件                          | 字段         | 类型   | 说明                       |
+| ----------------------------- | ------------ | ------ | -------------------------- |
 | `webNativeDownloadProgress` | `filename` | string | 下载文件名                 |
-|                      | `received` | number | 已接收字节数               |
-|                      | `total`    | number | 总字节数（未知时为 0）     |
-|                      | `percent`  | number | 进度百分比（0-100）        |
+|                               | `received` | number | 已接收字节数               |
+|                               | `total`    | number | 总字节数（未知时为 0）     |
+|                               | `percent`  | number | 进度百分比（0-100）        |
 | `webNativeDownloadComplete` | `filename` | string | 下载文件名                 |
-|                      | `path`     | string | 保存绝对路径（正斜杠格式） |
-|                      | `size`     | number | 已下载字节数               |
+|                               | `path`     | string | 保存绝对路径（正斜杠格式） |
+|                               | `size`     | number | 已下载字节数               |
 | `webNativeDownloadFailed`   | `filename` | string | 下载文件名                 |
 
 ### 平台差异
 
-| 平台    | 保存对话框                                | 默认目录                 |
-| ------- | ----------------------------------------- | ------------------------ |
-| Windows | CEF/Win32 原生对话框                      | `<Project>/Downloads/` |
-| Linux   | 插件自带 Runtime Slate 对话框             | `<Project>/Downloads/` |
+| 平台    | 保存对话框                    | 默认目录                 |
+| ------- | ----------------------------- | ------------------------ |
+| Windows | CEF/Win32 原生对话框          | `<Project>/Downloads/` |
+| Linux   | 插件自带 Runtime Slate 对话框 | `<Project>/Downloads/` |
 
 Linux 对话框模块只依赖 Runtime Slate，不依赖 `DesktopPlatform`、`SlateFileDialogs`
 或 `DirectoryWatcher`，因此可以进入 Linux Shipping 包。选择结果会回到 CEF UI
@@ -550,10 +550,10 @@ WebNative.send("Placement.Begin", {
 
 公开蓝图/C++接口：
 
-| 接口 | 用途 |
-| --- | --- |
-| `SetFocusToGameViewport()` | 将输入焦点切换到 UE 游戏视口 |
-| `GetRawPlatformCursorPos(OutScreenPos)` | 获取当前平台光标屏幕坐标 |
+| 接口                                                            | 用途                                 |
+| --------------------------------------------------------------- | ------------------------------------ |
+| `SetFocusToGameViewport()`                                    | 将输入焦点切换到 UE 游戏视口         |
+| `GetRawPlatformCursorPos(OutScreenPos)`                       | 获取当前平台光标屏幕坐标             |
 | `DeprojectCursorToWorld(ScreenPos, OutWorldPos, OutWorldDir)` | 将屏幕坐标反投影为世界空间起点和方向 |
 
 拖拽/点击只负责开始放置流程。资源白名单、UClass/Static Mesh 映射、碰撞、吸附、撤销、联网权限和最终生成规则必须由项目蓝图/C++决定，不要让不可信网页直接指定任意对象路径。
@@ -622,8 +622,8 @@ allow_protected_media=true
 | `touch_events`                 | bool | `false` | 启用触摸输入支持（移动端/触屏设备）                                                                                                                                             |
 | `keyboard_f5`                  | bool | `false` | 允许 F5 键刷新网页                                                                                                                                                              |
 | `ctrl_scale`                   | bool | `false` | 允许 Ctrl + 鼠标滚轮缩放网页                                                                                                                                                    |
-| `gpu_shared_mutex_per_adapter` | bool | `true`  | 按 GPU 适配器限制 shared_texture 并发数（每物理 GPU 仅 1 个实例 GPU 加速，其余自动 CPU 降级）。设为`false` 允许所有实例直接 GPU 加速（NVIDIA 修复 D3D12 共享纹理 Bug 后使用） |
-| `linux_single_process`         | bool | `true`  | 仅 Linux：`true` 使用兼容性优先的单进程模式；`false` 使用 Helper 多进程模式。CEF 初始化后不能动态切换，修改后需要重启程序                                                        |
+| `gpu_shared_mutex_per_adapter` | bool | `false` | 按 GPU 适配器限制 shared_texture 并发数（`true`：每物理 GPU 仅 1 个实例 GPU 加速，其余 CPU 降级；`false`：所有实例均可 GPU 加速，纯 D3D12 拷贝路径下已无跨设备冲突，**推荐 `false`**） |
+| `linux_single_process`         | bool | `true`  | 仅 Linux：`true` 使用兼容性优先的单进程模式；`false` 使用 Helper 多进程模式。CEF 初始化后不能动态切换，修改后需要重启程序                                                   |
 
 ### 调试与性能
 
@@ -687,10 +687,10 @@ Linux 默认使用兼容性优先的单进程模式。客户可以在项目配�
 linux_single_process=true
 ```
 
-| 配置值  | CEF 参数与行为 |
-| ------- | -------------- |
-| `true`  | 添加 `--single-process`，并把 `NetworkService` 合并到唯一一条 `--disable-features` 参数中；适合国产 CPU/GPU 和兼容性优先的环境，退出时使用单进程兼容关闭流程 |
-| `false` | 不添加 `--single-process`，不禁用 `NetworkService`；Renderer、GPU、Network、Utility 等使用 CEF Helper 多进程运行，隔离性和并行能力更好 |
+| 配置值    | CEF 参数与行为                                                                                                                                                    |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `true`  | 添加`--single-process`，并把 `NetworkService` 合并到唯一一条 `--disable-features` 参数中；适合国产 CPU/GPU 和兼容性优先的环境，退出时使用单进程兼容关闭流程 |
+| `false` | 不添加`--single-process`，不禁用 `NetworkService`；Renderer、GPU、Network、Utility 等使用 CEF Helper 多进程运行，隔离性和并行能力更好                         |
 
 配置在 CEF 第一次初始化时读取，运行过程中不能切换。修改项目的
 `DefaultGame.ini` 或打包后的 `Saved/Config/Linux/Game.ini` 后，需要完全退出并重启程序。
@@ -909,9 +909,9 @@ exec "$UE_PROJECT_ROOT/YourProject/Binaries/Linux/YourProject" YourProject \
 
 **Q: Windows 下多实例同时运行时，第二个实例崩溃？**
 
-A: 这是 **NVIDIA 驱动已知 Bug**（驱动 580.88 及以上版本），非插件问题。
+A: **已修复。** 插件已实现纯 D3D12 共享纹理拷贝路径，从根本上解决了 D3D11↔D3D12 跨设备冲突。
 
-**问题原因：**
+**历史问题原因（已通过纯 D3D12 路径解决）：**
 NVIDIA 580.88+ 驱动在 Blackwell（RTX 5080/5090）架构上，D3D12 ↔ D3D11（ANGLE）跨进程共享纹理会触发 TDR（Timeout Detection & Recovery，GPU 重置），导致 `GPU process exited unexpectedly: exit_code=-2147483645`，CEF 触发 FATAL 断言退出。
 
 - NVIDIA 官方论坛已确认：[Driver crash with &#34;re-shared&#34; D3D11on12 textures since driver 580.88](https://forums.developer.nvidia.com/t/driver-crash-with-re-shared-d3d11on12-textures-since-driver-580-88/347923)
@@ -919,28 +919,57 @@ NVIDIA 580.88+ 驱动在 Blackwell（RTX 5080/5090）架构上，D3D12 ↔ D3D11
 - AMD、Intel 显卡不受影响
 - 此问题在联网浏览场景中工作稳定了十年，属于 Blackwell 新引入的回归 Bug
 
+**解决方案（纯 D3D12 拷贝路径）：**
+不再创建私有 D3D11 设备桥接 CEF 共享纹理，而是直接在 UE 的 D3D12 命令队列上执行 `CopyTextureRegion`，配合 `ALLOW_SIMULTANEOUS_ACCESS` 标志和独立 fence 同步。所有实例均可安全 GPU 加速，配置 `gpu_shared_mutex_per_adapter=false` 即可。
+
 **解决方案：**
 
 | 方案                                       | 效果                                                                                             | 推荐度                 |
 | ------------------------------------------ | ------------------------------------------------------------------------------------------------ | ---------------------- |
-| 配置`offgpu=true`                        | CEF 关闭 ANGLE GPU 渲染，所有实例均用 CPU 软渲染                                                 | **推荐**         |
+| 纯 D3D12 拷贝路径 + `gpu_shared_mutex_per_adapter=false` | 所有实例均 GPU 加速，通过 UE 的 D3D12 命令队列直接拷贝共享纹理，无跨设备冲突                | **推荐（已实现）** |
+| 配置`offgpu=true`                        | CEF 关闭 ANGLE GPU 渲染，所有实例均用 CPU 软渲染                                                 | 备选（性能较低） |
 | 回退驱动到 577.00                          | 恢复 GPU 共享纹理，多实例正常                                                                    | 不推荐（对客户不可行） |
-| 默认互斥：每 GPU 仅 1 个 GPU 加速          | 第一个实例 GPU 加速，其余自动 CPU 降级（由`gpu_shared_mutex_per_adapter=true` 控制，默认开启） | 备选                   |
-| 配置`gpu_shared_mutex_per_adapter=false` | 关闭按 GPU 互斥限制，所有实例均可 GPU 加速（NVIDIA 修复驱动 Bug 后使用）                         | NVIDIA 修复驱动后      |
+| `gpu_shared_mutex_per_adapter=true`（默认互斥） | 每物理 GPU 仅 1 个实例 GPU 加速，其余 CPU 降级                                                  | 备选                   |
 
 **配置方法：**
 
 ```ini
 [WebNative]
-offgpu=true
-; gpu_shared_mutex_per_adapter=true   ; 默认值，可不写。每 GPU 仅 1 实例 GPU 加速，其余 CPU 降级
+gpu_shared_mutex_per_adapter=false
 ```
 
-`offgpu=true` 仅关闭 CEF 子进程的 ANGLE GPU 渲染，UE 端仍走 D3D12 Slate 合成。视频播放、网页渲染等场景无感知差异。
+插件已实现纯 D3D12 共享纹理拷贝路径，直接在 UE 的 D3D12 命令队列上执行 GPU→GPU 拷贝，不再创建私有 D3D11 设备，从根本上消除了 D3D11↔D3D12 跨设备冲突。所有实例均可安全启用 GPU 加速。
 
-> **NVIDIA 修复驱动后的迁移**：移除 `offgpu=true`，改为 `gpu_shared_mutex_per_adapter=false` 即可恢复全部实例 GPU 加速，无需修改代码：
->
-> ```ini
-> [WebNative]
-> gpu_shared_mutex_per_adapter=false
-> ```
+如果遇到极端驱动兼容性问题，可临时降级：
+
+```ini
+[WebNative]
+offgpu=true
+; gpu_shared_mutex_per_adapter=true   ; 每 GPU 仅 1 实例 GPU 加速，其余 CPU 降级
+```
+
+`offgpu=true` 仅关闭 CEF 子进程的 ANGLE GPU 渲染，UE 端仍走 D3D12 Slate 合成。
+
+**Q: 部分国产 Linux 系统（如银河麒麟）Dev 开发包无法播放视频或硬件解码失效？**
+
+A: 这是 UE Development 构建的已知限制，Shipping 包不受影响。
+
+**原因：** UE Development 构建会安装信号处理器（用于崩溃报告），这些处理器会被 fork 出的 CEF Helper 子进程继承，导致 GPU 进程启动异常，硬件视频解码失效。
+
+| 构建配置 | linux_single_process | 视频/硬件解码 |
+| --- | --- | --- |
+| **Shipping** | `false`（默认） | ✅ 正常（多进程 + GPU 硬件解码） |
+| **Dev** | `false` | ❌ 可能失效（GPU 进程被信号处理器干扰） |
+| **Dev** | `true` | ⚠️ 单进程软件渲染（可播放但无硬件加速） |
+
+**解决方案（优先级排序）：**
+
+1. **优先使用 Shipping 包** — 硬件解码完全正常，体验最佳
+2. **必须用 Dev 包时**，修改配置为单进程模式：
+
+```ini
+[WebNative]
+linux_single_process=true
+```
+
+> Shipping 包默认多进程（`linux_single_process=false`），所有 GPU 硬件解码功能正常，无需修改。

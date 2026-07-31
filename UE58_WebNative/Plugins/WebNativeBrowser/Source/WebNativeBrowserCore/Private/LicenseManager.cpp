@@ -218,28 +218,28 @@ FString FWebNativeBrowserLicenseManager::GetLicenseFilePath() const
 		}
 	};
 
-	// --- 1. Saved/Licenses/ (续期授权, 最高优先级) ---
-	const FString SavedLicensesDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Licenses"));
+	// --- 1. Saved/licenses/ (续期授权, 最高优先级) ---
+	const FString SavedLicensesDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("licenses"));
 	TArray<FString> FoundFiles;
 	FindLicenseFiles(SavedLicensesDir, FoundFiles);
-	UE_LOG(LogWebNative, Display, TEXT("Saved/Licenses/ found %d .license files"), FoundFiles.Num());
+	UE_LOG(LogWebNative, Display, TEXT("Saved/licenses/ found %d .license files"), FoundFiles.Num());
 	if (FoundFiles.Num() > 0)
 	{
 		FoundFiles.Sort();
 		return FPaths::Combine(SavedLicensesDir, FoundFiles[0]);
 	}
 
-	// --- 2. Plugin Content/webnative/Licenses/ (packaged NonUFS deployment license) ---
+	// --- 2. Plugin Content/webnative/licenses/ (packaged NonUFS deployment license) ---
 	// Packaged builds stage the deployment license as a physical file under the
 	// plugin Content directory.
 	TSharedPtr<IPlugin> PackagedPlugin = IPluginManager::Get().FindPlugin(TEXT("WebNativeBrowser"));
 	if (PackagedPlugin.IsValid())
 	{
 		const FString PluginLicensesDir = FPaths::Combine(
-			PackagedPlugin->GetContentDir(), TEXT("webnative"), TEXT("Licenses"));
+			PackagedPlugin->GetContentDir(), TEXT("webnative"), TEXT("licenses"));
 		FoundFiles.Reset();
 		FindLicenseFiles(PluginLicensesDir, FoundFiles);
-		UE_LOG(LogWebNative, Display, TEXT("Plugin Content/webnative/Licenses/ found %d .license files"), FoundFiles.Num());
+		UE_LOG(LogWebNative, Display, TEXT("Plugin Content/webnative/licenses/ found %d .license files"), FoundFiles.Num());
 		if (FoundFiles.Num() > 0)
 		{
 			FoundFiles.Sort();
@@ -632,9 +632,9 @@ void FWebNativeBrowserLicenseManager::GenerateMachineIdFile()
         *GeneratedTime
     );
 
-    // 生成 机器码文件到 Saved/Licenses/ (不参与打包,每台机器独立)
+    // 生成 机器码文件到 Saved/licenses/ (不参与打包,每台机器独立)
     // 文件名格式: 计算机名_用户名_machine_id.dat (方便授权方识别)
-    const FString LicensesDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Licenses"));
+    const FString LicensesDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("licenses"));
     IFileManager::Get().MakeDirectory(*LicensesDir, true);
     const FString FileName = FString::Printf(TEXT("%s_%s_machine_id.dat"), *ComputerName, *UserName);
     const FString FilePath = FPaths::Combine(LicensesDir, *FileName);

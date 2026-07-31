@@ -45,6 +45,14 @@ struct FWebNativeBrowserRuntimeOptions
 	bool bShowCefPerformanceMonitor = false;
 	bool bShowDownloadNotification = true;
 	bool bGpuSharedMutexPerAdapter = true;
+
+	// true  = multi-open mode:  each instance gets an independent cache dir;
+	//         cookies / localStorage / cache are NOT shared and NOT reused
+	//         across launches.  Safe for concurrent multi-process use.
+	// false = single-instance mode: shared cache dir (WebNativeCache) and
+	//         shared log dir (cef); cache IS persistent across launches.
+	//         MUST NOT run more than one UE process at the same time.
+	bool bMultiOpen = false;
 	int32 RemoteDebuggingPortMin = 9223;
 	int32 RemoteDebuggingPortMax = 9262;
 	FString CefCoreArgs = TEXT("disable-web-security no-proxy-server allow-file-access-from-files allow-universal-access-from-files allow-running-insecure-content allow-insecure-localhost");
