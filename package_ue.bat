@@ -107,7 +107,7 @@ set /a STEP+=1
 echo [%STEP%/%TOTAL%] Packaging Win64 ...
 echo.
 
-"%UAT%" BuildCookRun ^
+call "%UAT%" BuildCookRun ^
     -project="%PROJ%" ^
     -platform=Win64 ^
     -clientconfig=Development ^
