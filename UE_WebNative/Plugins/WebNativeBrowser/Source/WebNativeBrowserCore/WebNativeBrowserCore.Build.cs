@@ -510,14 +510,14 @@ public class WebNativeBrowserCore : ModuleRules
 			}
 
 			// License files are read directly from plugin Content at runtime too.
-			string LicenseSourceDir = Path.Combine(PluginDirectory, "Content", "webnative", "Licenses");
+			string LicenseSourceDir = Path.Combine(PluginDirectory, "Content", "webnative", "licenses");
 			if (Directory.Exists(LicenseSourceDir))
 			{
 				foreach (string LicenseFile in Directory.EnumerateFiles(LicenseSourceDir, "*.license"))
 				{
 					string FileName = Path.GetFileName(LicenseFile);
 					RuntimeDependencies.Add(
-						Path.Combine("$(PluginDir)", "Content", "webnative", "Licenses", FileName),
+						Path.Combine("$(PluginDir)", "Content", "webnative", "licenses", FileName),
 						StagedFileType.NonUFS);
 				}
 			}

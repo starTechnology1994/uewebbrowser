@@ -7883,12 +7883,23 @@ bool SWebNativeBrowser::ReadAcceleratedHitTestAlpha(const FIntPoint& BrowserPoin
 	const int32 SampleX = FMath::Clamp(BlockX * BlockSize + BlockSize / 2, 0, SourceSize.X - 1);
 	const int32 SampleY = FMath::Clamp(BlockY * BlockSize + BlockSize / 2, 0, SourceSize.Y - 1);
 
-	const double CurrentSeconds = FPlatformTime::Seconds();
-	if (CurrentSeconds - LastGpuAlphaReadbackAttemptSeconds < (1.0 / 240.0))
+	// 节流策略：
+	// - 鼠标点击(bBlockingReadback=true)：始终允许，保证穿透100%可靠
+	// - Linux DMA-BUF：readback是纯CPU内存读取(~10纳秒)，无需节流
+	// - Windows D3D12/D3D11：readback有GPU命令开销(~0.2-0.5ms)，节流到240fps
+#if PLATFORM_LINUX
+	// Linux DMA-BUF: 零GPU开销，跳过节流，预取始终即时
+#else
+	if (!bBlockingReadback)
 	{
-		return false;
+		const double CurrentSeconds = FPlatformTime::Seconds();
+		if (CurrentSeconds - LastGpuAlphaReadbackAttemptSeconds < (1.0 / 240.0))
+		{
+			return false;
+		}
+		LastGpuAlphaReadbackAttemptSeconds = CurrentSeconds;
 	}
-	LastGpuAlphaReadbackAttemptSeconds = CurrentSeconds;
+#endif
 
 	uint8 SampleAlpha = 255;
 	if (!RHIHelper->ReadTextureAlpha(TextureForRead, SampleX, SampleY, BlockSize, SampleAlpha, bBlockingReadback))

@@ -1,16 +1,36 @@
 {
-    "host": "172.16.13.124",
-    "port": 22,
-    "username": "haier",
-    "password": "hello222",
-    "ssh_alias": "haier-linux",
-    "ssh_server": "dropbear_2018.76",
-    "ssh_note": "Dropbear only supports RSA keys (no ed25519). Requires PubkeyAcceptedAlgorithms +ssh-rsa in ~/.ssh/config.",
-    "ssh_key": {
-        "local_private_key": "~/.ssh/id_rsa",
-        "local_public_key": "~/.ssh/id_rsa.pub",
-        "remote_authorized_keys": "~/.ssh/authorized_keys",
-        "login_command": "ssh haier-linux",
-        "windows_ssh_path": "C:\\Program Files\\Git\\usr\\bin\\ssh.exe"
-    }
+    "hosts": {
+        "haier-linux": {
+            "host": "172.16.13.124",
+            "port": 22,
+            "username": "haier",
+            "password": "hello222",
+            "ssh_alias": "haier-linux",
+            "ssh_server": "dropbear_2018.76",
+            "os": "Ubuntu Linux (i7-12700H, 16GB)",
+            "ssh_note": "Dropbear only supports RSA keys (no ed25519). Requires PubkeyAcceptedAlgorithms +ssh-rsa in ~/.ssh/config.",
+            "ssh_key": {
+                "local_private_key": "~/.ssh/id_rsa",
+                "local_public_key": "~/.ssh/id_rsa.pub",
+                "remote_authorized_keys": "~/.ssh/authorized_keys",
+                "login_command": "ssh haier-linux"
+            }
+        },
+        "kylin-pc": {
+            "host": "172.16.10.239",
+            "port": 22,
+            "username": "pc",
+            "password": "ced123456",
+            "ssh_alias": "kylin-pc",
+            "os": "Kylin Linux Desktop V10 SP1 (x86_64, kernel 5.4.18-168-generic)",
+            "ssh_note": "National OS (银河麒麟). RSA key auth configured.",
+            "ssh_key": {
+                "local_private_key": "~/.ssh/id_rsa_kylin",
+                "local_public_key": "~/.ssh/id_rsa_kylin.pub",
+                "remote_authorized_keys": "~/.ssh/authorized_keys",
+                "login_command": "ssh kylin-pc"
+            }
+        }
+    },
+    "windows_ssh_path": "C:\\Program Files\\Git\\usr\\bin\\ssh.exe"
 }

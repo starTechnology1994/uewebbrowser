@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
 
 WebNativeBrowser 是面向 Unreal Engine 5 的高性能企业级跨平台 Web UI
 与 Chromium 浏览器解决方案，提供原生浏览器体验，支持 Windows 和
@@ -949,3 +949,27 @@ offgpu=true
 ```
 
 `offgpu=true` 仅关闭 CEF 子进程的 ANGLE GPU 渲染，UE 端仍走 D3D12 Slate 合成。
+
+**Q: 部分国产 Linux 系统（如银河麒麟）Dev 开发包无法播放视频或硬件解码失效？**
+
+A: 这是 UE Development 构建的已知限制，Shipping 包不受影响。
+
+**原因：** UE Development 构建会安装信号处理器（用于崩溃报告），这些处理器会被 fork 出的 CEF Helper 子进程继承，导致 GPU 进程启动异常，硬件视频解码失效。
+
+| 构建配置 | linux_single_process | 视频/硬件解码 |
+| --- | --- | --- |
+| **Shipping** | `false`（默认） | ✅ 正常（多进程 + GPU 硬件解码） |
+| **Dev** | `false` | ❌ 可能失效（GPU 进程被信号处理器干扰） |
+| **Dev** | `true` | ⚠️ 单进程软件渲染（可播放但无硬件加速） |
+
+**解决方案（优先级排序）：**
+
+1. **优先使用 Shipping 包** — 硬件解码完全正常，体验最佳
+2. **必须用 Dev 包时**，修改配置为单进程模式：
+
+```ini
+[WebNative]
+linux_single_process=true
+```
+
+> Shipping 包默认多进程（`linux_single_process=false`），所有 GPU 硬件解码功能正常，无需修改。

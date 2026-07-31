@@ -52,7 +52,7 @@ struct FWebNativeBrowserRuntimeOptions
 	// false = single-instance mode: shared cache dir (WebNativeCache) and
 	//         shared log dir (cef); cache IS persistent across launches.
 	//         MUST NOT run more than one UE process at the same time.
-	bool bMultiOpen = true;
+	bool bMultiOpen = false;
 	int32 RemoteDebuggingPortMin = 9223;
 	int32 RemoteDebuggingPortMax = 9262;
 	FString CefCoreArgs = TEXT("disable-web-security no-proxy-server allow-file-access-from-files allow-universal-access-from-files allow-running-insecure-content allow-insecure-localhost");
