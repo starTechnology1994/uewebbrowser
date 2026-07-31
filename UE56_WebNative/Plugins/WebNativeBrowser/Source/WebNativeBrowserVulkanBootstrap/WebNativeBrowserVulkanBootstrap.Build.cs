@@ -14,12 +14,11 @@ public class WebNativeBrowserVulkanBootstrap : ModuleRules
 			PrivateDependencyModuleNames.Add("RHI");
 			PrivateDependencyModuleNames.Add("VulkanRHI");
 
-			if (Target.Version.MajorVersion == 5 && Target.Version.MinorVersion <= 4)
-			{
-				string VulkanIncludeBase = Path.Combine(EngineDirectory, "Source", "ThirdParty", "Vulkan", "Include");
-				PublicSystemIncludePaths.Add(VulkanIncludeBase);
-				PublicSystemIncludePaths.Add(Path.Combine(VulkanIncludeBase, "vulkan"));
-			}
+			// VulkanRHI does not propagate Vulkan ThirdParty include paths to
+			// dependent modules when cross-compiling for Linux (all UE5 versions).
+			string VulkanIncludeBase = Path.Combine(EngineDirectory, "Source", "ThirdParty", "Vulkan", "Include");
+			PublicSystemIncludePaths.Add(VulkanIncludeBase);
+			PublicSystemIncludePaths.Add(Path.Combine(VulkanIncludeBase, "vulkan"));
 		}
 	}
 }
