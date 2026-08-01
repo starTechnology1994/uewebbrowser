@@ -4,7 +4,7 @@ param(
 	[string]$DepotToolsDir = "",
 	[string]$PythonExe = "",
 	[string]$OutConfigs = "Release_GN_x64",
-	[string]$BuildTarget = "libcef",
+	[string]$BuildTarget = "libcef_wn",
 	[int]$NinjaJobs = 8,
 	[int]$RetryCount = 3,
 	[switch]$ForceBuild,
@@ -213,12 +213,29 @@ if ($InstallToPlugin) {
 	New-Item -ItemType Directory -Force $PluginCefRuntime | Out-Null
 
 	Copy-Item -Path (Join-Path $Distrib.FullName "include") -Destination $PluginCefSource -Recurse -Force
-	Copy-Item -Path (Join-Path $Distrib.FullName "Release\libcef.lib") -Destination $SourceLibDir -Force
+
+	# GN outputs libcef_wn.dll.lib (MSVC naming: {dll}.lib). Copy and rename to libcef_wn.lib
+	# so the Build.cs PublicAdditionalLibraries path stays clean.
+	$DistribLibcefWnDllLib = Join-Path $Distrib.FullName "Release\libcef_wn.dll.lib"
+	$SourceLibcefWnLib = Join-Path $SourceLibDir "libcef_wn.lib"
+	if (Test-Path $DistribLibcefWnDllLib) {
+		Copy-Item -Path $DistribLibcefWnDllLib -Destination $SourceLibcefWnLib -Force
+		Write-Host "Copied libcef_wn.dll.lib -> libcef_wn.lib ($( (Get-Item $SourceLibcefWnLib).Length ) bytes)"
+	} else {
+		Write-Warning "libcef_wn.dll.lib not found at $DistribLibcefWnDllLib"
+	}
+
 	Copy-Item -Path $WrapperLib.FullName -Destination $SourceLibDir -Force
 	Copy-Item -Path (Join-Path $Distrib.FullName "Release\*") -Destination $PluginCefRuntime -Recurse -Force
 	Copy-Item -Path (Join-Path $Distrib.FullName "Resources\*") -Destination $PluginCefRuntime -Recurse -Force
 
-	Write-Host "Installed codec-enabled CEF into WebNativeBrowser."
+	# Copy renamed DLL to Source so that UE build staging picks it up.
+	$RuntimeLibcefWn = Join-Path $PluginCefRuntime "libcef_wn.dll"
+	if (Test-Path $RuntimeLibcefWn) {
+		Copy-Item -Path $RuntimeLibcefWn -Destination $PluginCefSource -Force
+	}
+
+	Write-Host "Installed codec-enabled CEF into WebNativeBrowser (as libcef_wn)."
 	Write-Host "Run build_helper_win64.ps1 afterwards so the helper links against the new CEF import libraries."
 }
 

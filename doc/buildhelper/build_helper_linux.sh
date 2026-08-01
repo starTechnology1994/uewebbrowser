@@ -34,7 +34,7 @@ $LLVM_BIN/clang++ --sysroot=$X64_SYSROOT --gcc-toolchain=$X64_SYSROOT/usr -std=c
   -o WebNativeBrowserHelper \
   WebNativeBrowserHelper.cpp \
   $OUTDIR_X64/obj/cef/libcef_dll_wrapper.a \
-  -L$OUTDIR_X64 -lcef \
+  -L$OUTDIR_X64 -l:libcef_wn.so \
   $OUTDIR_X64/obj/buildtools/third_party/libc++/libc++.a \
   $OUTDIR_X64/obj/buildtools/third_party/libc++abi/libc++abi.a \
   -lpthread -ldl \
@@ -68,7 +68,7 @@ $LLVM_BIN/clang++ --target=aarch64-linux-gnu --sysroot=$ARM64_SYSROOT --gcc-tool
   -o WebNativeBrowserHelper_arm64 \
   WebNativeBrowserHelper.cpp \
   $OUTDIR_ARM64/obj/cef/libcef_dll_wrapper.a \
-  -L$OUTDIR_ARM64 -lcef \
+  -L$OUTDIR_ARM64 -l:libcef_wn.so \
   $OUTDIR_ARM64/obj/buildtools/third_party/libc++/libc++.a \
   $OUTDIR_ARM64/obj/buildtools/third_party/libc++abi/libc++abi.a \
   -lpthread -ldl \

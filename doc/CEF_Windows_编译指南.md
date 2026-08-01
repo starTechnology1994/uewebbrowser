@@ -92,7 +92,7 @@ Plugins/WebNativeBrowser/Source/ThirdParty/CEF/Win64/
 │   ├── views/                     # Views 框架头文件
 │   └── wrapper/                   # CEF 工具类头文件
 ├── lib/
-│   ├── libcef.lib                 # libcef.dll 的导入库
+│   ├── libcef_wn.lib              # libcef_wn.dll 的导入库
 │   └── libcef_dll_wrapper.lib     # CEF C++ 包装层静态库
 ```
 
@@ -100,7 +100,7 @@ Plugins/WebNativeBrowser/Source/ThirdParty/CEF/Win64/
 
 ```
 Plugins/WebNativeBrowser/Binaries/ThirdParty/CEF/Win64/
-├── libcef.dll                     # CEF 核心动态库 (~200 MB)
+├── libcef_wn.dll                  # CEF 核心动态库 (~200 MB)
 ├── chrome_elf.dll                 # Chromium ELF 初始化
 ├── libEGL.dll                     # ANGLE EGL 后端
 ├── libGLESv2.dll                  # ANGLE GLES 后端
@@ -115,11 +115,10 @@ Plugins/WebNativeBrowser/Binaries/ThirdParty/CEF/Win64/
 ├── chrome_100_percent.pak         # 资源包 (1x DPI)
 ├── chrome_200_percent.pak         # 资源包 (2x DPI)
 ├── resources.pak                  # 资源包 (通用)
-├── libcef.lib                     # 导入库（编译用，运行时不必要）
 ├── bootstrap.exe                  # CEF 启动辅助程序
 ├── bootstrapc.exe                 # CEF 启动辅助程序(控制台)
 ├── debug.log                      # 调试日志（空文件占位）
-├── WebNativeBrowserHelper.exe        # 本项目 CEF 子进程
+├── WebNativeBrowserHelper.exe     # 本项目 CEF 子进程
 └── locales/                       # 语言包（每种语言 4 个 .pak 文件）
     ├── en-US.pak
     ├── zh-CN.pak
@@ -134,7 +133,7 @@ Plugins/WebNativeBrowser/Binaries/ThirdParty/CEF/Win64/
 #    https://cef-builds.spotifycdn.com/cef_binary_144.0.28%2Bga64d412%2Bchromium-144.0.7559.255_windows64.tar.bz2
 
 # 2. 解压后复制文件到项目:
-#    Release/libcef.dll          → Binaries/ThirdParty/CEF/Win64/
+#    Release/libcef_wn.dll       → Binaries/ThirdParty/CEF/Win64/
 #    Release/chrome_elf.dll      → Binaries/ThirdParty/CEF/Win64/
 #    Release/libEGL.dll          → Binaries/ThirdParty/CEF/Win64/
 #    Release/libGLESv2.dll       → Binaries/ThirdParty/CEF/Win64/
@@ -143,8 +142,7 @@ Plugins/WebNativeBrowser/Binaries/ThirdParty/CEF/Win64/
 #    Resources/*.pak             → Binaries/ThirdParty/CEF/Win64/
 #    Resources/locales/          → Binaries/ThirdParty/CEF/Win64/locales/
 #
-#    libcef.lib (导入库)         → Binaries/ThirdParty/CEF/Win64/libcef.lib
-#                                 → Source/ThirdParty/CEF/Win64/lib/libcef.lib
+#    导入库 libcef_wn.lib (GN 编译自动生成) → Source/ThirdParty/CEF/Win64/lib/libcef_wn.lib
 #
 #    头文件 include/              → Source/ThirdParty/CEF/Win64/include/
 ```
@@ -208,9 +206,9 @@ cl /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /DNDEBUG ^
   "{SourceFile}" ^
   /link /SUBSYSTEM:WINDOWS ^
   /LIBPATH:"{CEF_ROOT}\lib" ^
-  libcef.lib libcef_dll_wrapper.lib ^
+  libcef_wn.lib libcef_dll_wrapper.lib ^
   delayimp.lib user32.lib shell32.lib ole32.lib gdi32.lib advapi32.lib ^
-  /DELAYLOAD:libcef.dll
+  /DELAYLOAD:libcef_wn.dll
 ```
 
 > 脚本通过 `vswhere.exe` 自动查找 VS2022（Community / Professional / Enterprise 均支持），通过脚本自身位置推算插件根目录。两台电脑之间无需修改任何路径。
@@ -226,13 +224,13 @@ cl /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /DNDEBUG ^
 | `/utf-8`                | 源文件和执行字符集均为 UTF-8                                         |
 | `/DNOMINMAX`            | 禁止`windows.h` 定义 `min`/`max` 宏（与 `<algorithm>` 冲突） |
 | `/SUBSYSTEM:WINDOWS`    | **关键!** 无控制台窗口（CEF 子进程不需要终端）                 |
-| `/DELAYLOAD:libcef.dll` | 延迟加载 libcef.dll，加快子进程启动速度                              |
+| `/DELAYLOAD:libcef_wn.dll` | 延迟加载 libcef_wn.dll，加快子进程启动速度                              |
 
 ### 4.6 链接库说明
 
 | 库                          | 说明                                         |
 | --------------------------- | -------------------------------------------- |
-| `libcef.lib`              | libcef.dll 导入库                            |
+| `libcef_wn.lib`           | libcef_wn.dll 导入库                         |
 | `libcef_dll_wrapper.lib`  | CEF C++ 包装层静态库（CMake 编译版）         |
 | `delayimp.lib`            | 延迟导入库（配合 `/DELAYLOAD` 使用）       |
 | `user32.lib` / `shell32.lib` / `ole32.lib` / `gdi32.lib` / `advapi32.lib` | Windows 系统 API 库 |
@@ -252,7 +250,7 @@ Source/ThirdParty/CEF/Win64/WebNativeBrowserHelper.exe     ← 源码引用（�
 
 1. **每次修改 `WebNativeBrowserHelper.cpp` 后必须重新编译**，否则线上打包版本不会包含最新的 JS Bridge 逻辑。
 2. **输出文件始终覆盖上一个版本**，不要改文件名或添加版本后缀。
-3. 如果从 CEF 7559 升级到新版本，`libcef.lib` 和 `libcef_dll_wrapper.lib` 都需要同步更新，并重新编译 Helper。
+3. 如果从 CEF 7559 升级到新版本，`libcef_wn.lib` 和 `libcef_dll_wrapper.lib` 都需要同步更新，并重新编译 Helper。
 4. `/MD` (动态运行时) 要求目标机器上安装有 **Visual C++ Redistributable (VC_redist.x64.exe)**。UE5 通常会将运行时 DLL 打包进去，但通过 Steam/EPIC 等平台分发的游戏需要自行处理。
 
 ---
@@ -270,6 +268,8 @@ Source/ThirdParty/CEF/Win64/WebNativeBrowserHelper.exe     ← 源码引用（�
 - 宿主 OS 为 Windows（而非 Docker/Ubuntu）
 - 使用 `depot_tools` 的 Windows 版本
 - GN 参数不同（Windows 不需要 libva、EGL 等 Linux 特有的依赖）
+
+> **注意**: 本项目的 CEF 编译产物已改名为 `libcef_wn.dll`（而非默认的 `libcef.dll`）。这是为了在 UE5 编辑器环境中避免与引擎自带的 CEF 库（v128）发生同名 DLL 冲突。如果重新编译 CEF 源码，需要将 `cef/BUILD.gn` 中的 `shared_library("libcef")` 改为 `shared_library("libcef_wn")`，使 GN 自动输出 `libcef_wn.dll` 和 `libcef_wn.lib`。
 
 ### 5.2 libcef_dll_wrapper.lib 编译 (CMake 方式)
 
@@ -301,7 +301,7 @@ CEF 子进程启动时需要以下 DLL 在同一目录（或系统 PATH 中）:
 
 | 文件               | 说明                    | 大小    |
 | ------------------ | ----------------------- | ------- |
-| `libcef.dll`     | CEF 核心库              | ~200 MB |
+| `libcef_wn.dll`  | CEF 核心库              | ~200 MB |
 | `chrome_elf.dll` | Chromium 进程初始化     | ~1 MB   |
 | `libEGL.dll`     | OpenGL ES → D3D 翻译层 | ~1 MB   |
 | `libGLESv2.dll`  | GLES 2.0 实现           | ~10 MB  |
@@ -332,10 +332,10 @@ CEF 子进程启动时需要以下 DLL 在同一目录（或系统 PATH 中）:
 | ------------------------------------------ | ---------------------------------------- | ----------------------------------------------------------------------------- |
 | `cl` 不是内部或外部命令                  | 未初始化 VS 编译环境                     | 先运行`vcvars64.bat` 或通过 "Developer Command Prompt for VS 2022" 打开终端 |
 | `无法打开 include 文件: "cef_app.h"`     | CEF 头文件路径不正确                     | 检查`/I` 参数中的 CEF 路径                                                  |
-| `LNK1104: cannot open file 'libcef.lib'` | 导入库路径不正确                         | 确认`Source/ThirdParty/CEF/Win64/lib/libcef.lib` 存在                       |
+| `LNK1104: cannot open file 'libcef_wn.lib'` | 导入库路径不正确                         | 确认`Source/ThirdParty/CEF/Win64/lib/libcef_wn.lib` 存在                       |
 | `应用程序无法正常启动(0xc000007b)`       | 32/64 位不匹配或缺少 DLL                 | 确认编译时`/MACHINE:x64`，检查运行时 DLL 是否齐备                           |
 | `LNK2019: unresolved external symbol`    | 缺少系统库链接                           | 检查是否遗漏 kernel32.lib 等 Windows 系统库                                   |
-| `libcef.dll not found` 或加载失败        | 运行时 DLL 未在 exe 目录或 PATH 中       | 确认`libcef.dll` 和 `WebNativeBrowserHelper.exe` 在同一目录               |
+| `libcef_wn.dll not found` 或加载失败    | 运行时 DLL 未在 exe 目录或 PATH 中       | 确认`libcef_wn.dll` 和 `WebNative
 | 打包后 CEF 子进程不启动                    | Helper.exe 未被 RuntimeDependencies 包含 | 检查 Build.cs 中的`RuntimeDependencies.Add()` 逻辑和文件路径                |
 
 ---

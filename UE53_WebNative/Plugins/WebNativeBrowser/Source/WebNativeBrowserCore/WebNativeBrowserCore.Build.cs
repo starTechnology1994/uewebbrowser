@@ -220,10 +220,10 @@ public class WebNativeBrowserCore : ModuleRules
 		PublicDefinitions.Add("CEF_USE_BOOTSTRAP=1");
 			PublicSystemIncludePaths.Add(CefRoot);
 			PublicSystemIncludePaths.Add(Path.Combine(CefRoot, "include"));
-			PublicAdditionalLibraries.Add(Path.Combine(CefRoot, "lib", "libcef.lib"));
+			PublicAdditionalLibraries.Add(Path.Combine(CefRoot, "lib", "libcef_wn.lib"));
 			PublicAdditionalLibraries.Add(Path.Combine(CefRoot, "lib", "libcef_dll_wrapper.lib"));
 			PublicSystemLibraries.AddRange(new[] { "d3d11.lib", "dxgi.lib" });
-			PublicDelayLoadDLLs.Add("libcef.dll");
+			PublicDelayLoadDLLs.Add("libcef_wn.dll");
 
 		// Stage CEF runtime files from Source/ThirdParty/CEF/Win64/
 			// to Binaries/ThirdParty/CEF/Win64/ (same pattern as Linux).
@@ -238,7 +238,7 @@ public class WebNativeBrowserCore : ModuleRules
 				string[] StageTopFiles = new[]
 				{
 					"WebNativeBrowserHelper.exe",
-					"libcef.dll",
+					"libcef_wn.dll",
 					"chrome_elf.dll",
 					"d3dcompiler_47.dll",
 					"dxcompiler.dll",
@@ -341,7 +341,7 @@ public class WebNativeBrowserCore : ModuleRules
 			});
 
 			// libcef_dll_wrapper static library (compiled separately for Linux).
-			// Link this BEFORE libcef.so because it references symbols from libcef.so.
+			// Link this BEFORE libcef_wn.so because it references symbols from libcef_wn.so.
 			string LibCefDllWrapperIndexed = Path.Combine(CefRoot, "lib", "libcef_dll_wrapper_indexed.a");
 			string LibCefDllWrapper = Path.Combine(CefRoot, "lib", "libcef_dll_wrapper.a");
 			if (File.Exists(LibCefDllWrapper))
@@ -353,31 +353,31 @@ public class WebNativeBrowserCore : ModuleRules
 				PublicAdditionalLibraries.Add(LibCefDllWrapperIndexed);
 			}
 
-			// Link against libcef.so for C API symbols (must come AFTER
+			// Link against libcef_wn.so for C API symbols (must come AFTER
 			// libcef_dll_wrapper). We must link from the Binaries directory so
 			// the linker embeds a Binaries/... RUNPATH into the ELF — the
 			// Source directory does not exist in a packaged build and would
-			// cause "cannot open shared object file: libcef.so" at startup.
+			// cause "cannot open shared object file: libcef_wn.so" at startup.
 			// On a clean build the Binaries copy may not exist yet, so we copy
 			// it from Source first (same as the staging step does later).
-			string LibCefSo = Path.Combine(CefRuntime, "libcef.so");
+			string LibCefSo = Path.Combine(CefRuntime, "libcef_wn.so");
 			if (!File.Exists(LibCefSo))
 			{
-				string SourceCefSo = Path.Combine(CefRoot, "libcef.so");
+				string SourceCefSo = Path.Combine(CefRoot, "libcef_wn.so");
 				if (File.Exists(SourceCefSo))
 				{
 					Directory.CreateDirectory(CefRuntime);
 					File.Copy(SourceCefSo, LibCefSo, true);
-					System.Console.WriteLine("WebNativeBrowser: staged libcef.so from Source to Binaries for linking.");
+					System.Console.WriteLine("WebNativeBrowser: staged libcef_wn.so from Source to Binaries for linking.");
 				}
 			}
 			if (!File.Exists(LibCefSo))
 			{
-				LibCefSo = Path.Combine(CefRuntimeFallback, "libcef.so");
+				LibCefSo = Path.Combine(CefRuntimeFallback, "libcef_wn.so");
 			}
 			if (!File.Exists(LibCefSo))
 			{
-				LibCefSo = Path.Combine(CefRoot, "libcef.so");
+				LibCefSo = Path.Combine(CefRoot, "libcef_wn.so");
 			}
 			if (File.Exists(LibCefSo))
 			{
@@ -385,10 +385,10 @@ public class WebNativeBrowserCore : ModuleRules
 			}
 			else
 			{
-				System.Console.WriteLine("ERROR: libcef.so not found at {0}, {1}, or {2}. CEF C API symbols will be undefined.",
-					Path.Combine(CefRuntime, "libcef.so"),
-					Path.Combine(CefRuntimeFallback, "libcef.so"),
-					Path.Combine(CefRoot, "libcef.so"));
+				System.Console.WriteLine("ERROR: libcef_wn.so not found at {0}, {1}, or {2}. CEF C API symbols will be undefined.",
+					Path.Combine(CefRuntime, "libcef_wn.so"),
+					Path.Combine(CefRuntimeFallback, "libcef_wn.so"),
+					Path.Combine(CefRoot, "libcef_wn.so"));
 			}
 
 			// Stage CEF runtime files from Source/ThirdParty/CEF/Linux/{arch}/
@@ -401,7 +401,7 @@ public class WebNativeBrowserCore : ModuleRules
 				string[] StageTopFiles = new[]
 			{
 				"WebNativeBrowserHelper",
-				"libcef.so",
+				"libcef_wn.so",
 				"libEGL.so",
 				"libGLESv2.so",
 				"libvk_swiftshader.so",

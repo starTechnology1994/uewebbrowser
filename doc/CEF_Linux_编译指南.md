@@ -223,6 +223,8 @@ cd cef
 git checkout 7559
 ```
 
+> **注意**: 本项目的 CEF 编译产物已改名为 `libcef_wn.so`（而非默认的 `libcef.so`）。这是为了在 UE5 编辑器 Windows 环境下避免与引擎自带的 CEF 库（v128）发生同名 DLL 冲突。Linux 虽无此冲突，但为保持跨平台产物命名一致，同样使用改名方案。如果重新编译 CEF 源码，需要将 `cef/BUILD.gn` 中的 `shared_library("libcef")` 改为 `shared_library("libcef_wn")`，使 GN 自动输出 `libcef_wn.so`（SONAME 自动为 `libcef_wn.so`）。
+
 ---
 
 ## 四、编译参数 (GN_DEFINES)
@@ -328,7 +330,7 @@ GN gen 生成 Ninja 构建文件
 autoninja / ninja 编译
     │
     ▼
-产出: libcef.so + cefsimple + chrome_sandbox
+产出: libcef_wn.so + cefsimple + chrome_sandbox
 ```
 
 ### 5.2 编译命令
@@ -343,7 +345,7 @@ gn gen out/Release_GN_x64
 
 # Ninja 编译 (内存充足时用 -j10，不足时用 -j1)
 export NINJA_CORE_ADDITION=-16
-ninja -C out/Release_GN_x64 -j10 cefsimple chrome_sandbox
+ninja -C out/Release_GN_x64 -j10 libcef_wn
 ```
 
 ### 5.3 编译统计
@@ -375,7 +377,7 @@ ninja -C out/Release_GN_x64 -j10 cefsimple chrome_sandbox
 
 | 文件                     | 路径                                  | 说明               | 用途             |
 | ------------------------ | ------------------------------------- | ------------------ | ---------------- |
-| **libcef.so**      | `out/Release_GN_x64/libcef.so`      | CEF 核心共享库     | UE5 插件动态加载 |
+| **libcef_wn.so**   | `out/Release_GN_x64/libcef_wn.so`   | CEF 核心共享库     | UE5 插件动态加载 |
 | **cefsimple**      | `out/Release_GN_x64/cefsimple`      | 最简浏览器示例     | 验证 CEF 功能    |
 | **chrome_sandbox** | `out/Release_GN_x64/chrome_sandbox` | Chromium SUID 沙箱 | 安全隔离（可选） |
 
@@ -385,7 +387,7 @@ ninja -C out/Release_GN_x64 -j10 cefsimple chrome_sandbox
 
 ```
 <项目>/Binaries/ThirdParty/CEF/Linux/
-├── libcef.so
+├── libcef_wn.so
 ├── chrome_sandbox       (可选)
 ├── icudtl.dat
 ├── snapshot_blob.bin
@@ -433,7 +435,7 @@ export PATH="/work/depot_tools:$PATH"
 gn gen out/Release_GN_x64
 
 # 增量编译
-ninja -C out/Release_GN_x64 -j10 cefsimple chrome_sandbox
+ninja -C out/Release_GN_x64 -j10 libcef_wn
 ```
 
 ### 7.4 注意事项
@@ -474,9 +476,9 @@ ninja -C out/Release_GN_x64 -j10 cefsimple chrome_sandbox
 
 > **这是最容易出错的地方！错一步整个 Linux 打包版本直接崩溃。**
 
-CEF 的 `libcef.so` 是 Chromium 源码树的产物，使用 **Chromium 自带的 `clang++` 编译器**和 **Chromium 的 `libc++` 标准库**编译。其中 `libc++` 使用了 `__Cr` 命名空间（ABI 隔离），与系统默认的 `libstdc++` 完全不兼容。
+CEF 的 `libcef_wn.so` 是 Chromium 源码树的产物，使用 **Chromium 自带的 `clang++` 编译器**和 **Chromium 的 `libc++` 标准库**编译。其中 `libc++` 使用了 `__Cr` 命名空间（ABI 隔离），与系统默认的 `libstdc++` 完全不兼容。
 
-| 编译器              | 标准库                                 | 与 libcef.so 兼容?                    |
+| 编译器              | 标准库                                 | 与 libcef_wn.so 兼容?                  |
 | ------------------- | -------------------------------------- | ------------------------------------- |
 | 系统`g++`         | `libstdc++.so.6`                     | **不兼容** → GPU 进程 segfault |
 | 系统`clang++`     | `libstdc++.so.6`                     | **不兼容** → GPU 进程 segfault |
@@ -494,7 +496,7 @@ CEF 的 `libcef.so` 是 Chromium 源码树的产物，使用 **Chromium 自带�
 ```bash
 # 正确的产物（使用 Chromium clang++ + libc++）:
 $ readelf -d WebNativeBrowserHelper | grep NEEDED
- 0x0000000000000001 (NEEDED)  共享库: [libcef.so]
+ 0x0000000000000001 (NEEDED)  共享库: [libcef_wn.so]
  0x0000000000000001 (NEEDED)  共享库: [libdl.so.2]
  0x0000000000000001 (NEEDED)  共享库: [libpthread.so.0]
  0x0000000000000001 (NEEDED)  共享库: [libc.so.6]
@@ -523,7 +525,7 @@ Helper 编译**不需要独立的 CEF SDK**，而是直接利用 Chromium 编译
 - **头文件**: CEF 头文件（`cef/include/`）+ Chromium 生成的头文件（`out/Release_GN_x64/gen/`）
 - **链接库**:
   - `libcef_dll_wrapper.a` — CEF C++ 包装层（**必须是 Chromium 编译产物**，不能用 CEF SDK 中的 CMake 版本）
-  - `libcef.so` — CEF 核心库（动态链接）
+  - `libcef_wn.so` — CEF 核心库（动态链接）
   - `libc++.a` + `libc++abi.a` — Chromium 的 libc++（静态链接，保证 ABI 兼容）
 
 ### 9.5 编译命令
@@ -557,7 +559,7 @@ $LLVM_BIN/clang++ --sysroot=$X64_SYSROOT --gcc-toolchain=$X64_SYSROOT/usr -std=c
   -o WebNativeBrowserHelper \
   WebNativeBrowserHelper.cpp \
   $OUTDIR/obj/cef/libcef_dll_wrapper.a \
-  -L$OUTDIR -lcef \
+  -L$OUTDIR -l:libcef_wn.so \
   $OUTDIR/obj/buildtools/third_party/libc++/libc++.a \
   $OUTDIR/obj/buildtools/third_party/libc++abi/libc++abi.a \
   -lpthread -ldl \
@@ -590,7 +592,7 @@ $LLVM_BIN/clang++ --target=aarch64-linux-gnu -std=c++17 -O2 -g0 \
   -o WebNativeBrowserHelper_arm64 \
   WebNativeBrowserHelper.cpp \
   $OUTDIR_ARM64/obj/cef/libcef_dll_wrapper.a \
-  -L$OUTDIR_ARM64 -lcef \
+  -L$OUTDIR_ARM64 -l:libcef_wn.so \
   $OUTDIR_ARM64/obj/buildtools/third_party/libc++/libc++.a \
   $OUTDIR_ARM64/obj/buildtools/third_party/libc++abi/libc++abi.a \
   -lpthread -ldl \
@@ -663,7 +665,7 @@ docker cp fa-cef-build-v3:/work/cefbuild/fa_sdk/WebNativeBrowserHelper_arm64 Bin
 
 1. **每次编译覆盖上一次即可**，输出文件名固定为 `WebNativeBrowserHelper`（x86_64）和 `WebNativeBrowserHelper_arm64`（arm64），不要添加版本后缀。
 2. **`libcef_dll_wrapper.a` 必须使用 Chromium 编译产物**（`out/Release_GN_x64/obj/cef/libcef_dll_wrapper.a`），不能使用 CEF 官方 SDK 中 CMake 编译的版本——两者内部符号不同，CMake 版本大小为 ~4.5MB，Chromium 产物为 ~22KB。
-3. 如果更新了 CEF 版本（如从 7559 升级到更高版本），必须重新编译 Helper，因为 `libcef_dll_wrapper.a` 和 `libcef.so` 接口可能不兼容。
+3. 如果更新了 CEF 版本（如从 7559 升级到更高版本），必须重新编译 Helper，因为 `libcef_dll_wrapper.a` 和 `libcef_wn.so` 接口可能不兼容。
 4. arm64 编译需要 Docker 容器中有对应架构的 `libcef_dll_wrapper.a` 和 `libc++.a`/`libc++abi.a`——即需要先完成 arm64 的 Chromium/CEF 交叉编译。
 
 ---
@@ -720,12 +722,12 @@ void CefVideoConsumerOSR::SizeChanged(const gfx::Size& size_in_pixels) {
 
 ### 10.4 增量编译
 
-修改仅涉及 1 个 `.cc` 文件，增量编译只需重编该文件 + 重新链接 `libcef.so`：
+修改仅涉及 1 个 `.cc` 文件，增量编译只需重编该文件 + 重新链接 `libcef_wn.so`：
 
 ```bash
 cd /work/cefbuild/chromium/src
 export PATH="/work/depot_tools:$PATH"
-ninja -C out/Release_GN_x64 -j8 cefsimple chrome_sandbox
+ninja -C out/Release_GN_x64 -j8 libcef_wn
 ```
 
 增量编译耗时约 **1-2 分钟**（全量编译为 4-6 小时）。
@@ -858,7 +860,7 @@ LogTemp: Display: WebNativeBrowser: system libvulkan.so.1 found with WSI support
 
 ### 12.1 背景
 
-最早编译时 `use_sysroot=false`，`libcef.so` 直接链接宿主 Ubuntu 22.04 的 GLIBC 2.35 符号。在麒麟 V10 (GLIBC 2.31) 上运行时报错：
+最早编译时 `use_sysroot=false`，`libcef_wn.so` 直接链接宿主 Ubuntu 22.04 的 GLIBC 2.35 符号。在麒麟 V10 (GLIBC 2.31) 上运行时报错：
 
 ```
 /lib/x86_64-linux-gnu/libm.so.6: version `GLIBC_2.35' not found
@@ -871,26 +873,26 @@ LogTemp: Display: WebNativeBrowser: system libvulkan.so.1 found with WSI support
 
 ### 12.2 解决方案：`use_sysroot=true`
 
-将 GN 参数 `use_sysroot` 从 `false` 改为 `true`，Chromium 会自动使用源码自带的 `debian_bullseye_amd64-sysroot`（GLIBC **2.31**）进行编译，编译出的 `libcef.so` 不依赖宿主 Ubuntu 22.04 的 GLIBC 2.35。
+将 GN 参数 `use_sysroot` 从 `false` 改为 `true`，Chromium 会自动使用源码自带的 `debian_bullseye_amd64-sysroot`（GLIBC **2.31**）进行编译，编译出的 `libcef_wn.so` 不依赖宿主 Ubuntu 22.04 的 GLIBC 2.35。
 
 | 参数                     | 改前                | 改后                           |
 | ------------------------ | ------------------- | ------------------------------ |
 | `use_sysroot`          | `false`           | `true`                       |
 | 编译用 GLIBC             | Ubuntu 22.04 (2.35) | Debian Bullseye sysroot (2.31) |
-| `libcef.so` 最高 GLIBC 需求 | 2.35 | **2.25** |
+| `libcef_wn.so` 最高 GLIBC 需求 | 2.35 | **2.25** |
 | 麒麟 V10 (2.31)          | ❌                  | ✅                             |
 | UOS Server 20 A版 (2.31) | ❌                  | ✅                             |
 
 > **注意**：修改 `use_sysroot` 后 **必须全量重编**（`rm -rf out/Release_GN_x64 && gn gen && ninja`），无法增量编译。
 >
-> 实际验证结果：x86\_64 和 arm64 的 `libcef.so` **最高仅需 GLIBC 2.25**，低于 sysroot 的 GLIBC 2.31，原因是 CEF/Chromium 实际调用的 GLIBC 符号函数版本上限即 2.25（`GLIBC_2.18` 的 `getrandom` 和 `GLIBC_2.25` 的 `getentropy`）。
+> 实际验证结果：x86\_64 和 arm64 的 `libcef_wn.so` **最高仅需 GLIBC 2.25**，低于 sysroot 的 GLIBC 2.31，原因是 CEF/Chromium 实际调用的 GLIBC 符号函数版本上限即 2.25（`GLIBC_2.18` 的 `getrandom` 和 `GLIBC_2.25` 的 `getentropy`）。
 
 ### 12.3 验证 GLIBC 版本
 
-编译完成后，检查 `libcef.so` 依赖的最高 GLIBC 版本：
+编译完成后，检查 `libcef_wn.so` 依赖的最高 GLIBC 版本：
 
 ```bash
-readelf -V out/Release_GN_x64/libcef.so | grep GLIBC_ | sort -Vu
+readelf -V out/Release_GN_x64/libcef_wn.so | grep GLIBC_ | sort -Vu
 ```
 
 预期输出**最高只到 `GLIBC_2.25`**，不应出现 `GLIBC_2.28` 及以上版本。

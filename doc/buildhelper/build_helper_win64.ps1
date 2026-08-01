@@ -31,7 +31,7 @@ if (!(Test-Path $SourceFile)) {
 	throw "Missing helper source: $SourceFile"
 }
 
-if (!(Test-Path (Join-Path $CefLib "libcef.lib"))) {
+if (!(Test-Path (Join-Path $CefLib "libcef_wn.lib"))) {
 	throw "Missing CEF libraries: $CefLib"
 }
 
@@ -68,7 +68,7 @@ Write-Host "Config:  $Configuration"
 Write-Host ""
 
 $Command = @"
-call "$VcVars" && cl /nologo /std:c++20 /EHsc /utf-8 /wd4819 $RuntimeFlag $OptimizeFlags /DWIN32 /D_WINDOWS /DNOMINMAX /I"$CefRoot" /I"$CefInclude" /Fo"$IntermediateDir\\" /Fe:"$OutputFile" "$SourceFile" /link /LIBPATH:"$CefLib" libcef.lib libcef_dll_wrapper.lib delayimp.lib user32.lib shell32.lib ole32.lib gdi32.lib advapi32.lib /DELAYLOAD:libcef.dll /SUBSYSTEM:WINDOWS
+call "$VcVars" && cl /nologo /std:c++20 /EHsc /utf-8 /wd4819 $RuntimeFlag $OptimizeFlags /DWIN32 /D_WINDOWS /DNOMINMAX /I"$CefRoot" /I"$CefInclude" /Fo"$IntermediateDir\\" /Fe:"$OutputFile" "$SourceFile" /link /LIBPATH:"$CefLib" libcef_wn.lib libcef_dll_wrapper.lib delayimp.lib user32.lib shell32.lib ole32.lib gdi32.lib advapi32.lib /DELAYLOAD:libcef_wn.dll /SUBSYSTEM:WINDOWS
 "@
 
 cmd /c $Command
