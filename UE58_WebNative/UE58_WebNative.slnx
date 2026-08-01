@@ -1,0 +1,56 @@
+<Solution>
+  <Configurations>
+    <BuildType Name="DebugGame" />
+    <BuildType Name="DebugGame Editor" />
+    <BuildType Name="Development" />
+    <BuildType Name="Development Editor" />
+    <BuildType Name="Shipping" />
+    <Platform Name="Linux" />
+    <Platform Name="LinuxArm64" />
+    <Platform Name="Win64" />
+    <Platform Name="Win64-arm64" />
+    <Platform Name="Win64-arm64ec" />
+  </Configurations>
+  <Folder Name="/Engine/">
+    <Project Path="Intermediate/ProjectFiles/UE5.vcxproj" Id="90b803b9-a55f-3cff-a256-730a6e414e2e">
+      <BuildType Project="BuiltWithUnrealBuildTool" />
+      <Platform Project="Win64" />
+      <Build Project="false" />
+    </Project>
+  </Folder>
+  <Folder Name="/Games/">
+    <Project Path="Intermediate/ProjectFiles/UE58_WebNative.vcxproj" Id="70201a83-5a31-35fc-a231-8f4d5e2a3a03">
+      <BuildType Solution="DebugGame Editor|Linux" Project="Linux_DebugGame_Editor" />
+      <BuildType Solution="DebugGame Editor|LinuxArm64" Project="Invalid" />
+      <BuildType Solution="DebugGame Editor|Win64" Project="DebugGame_Editor" />
+      <BuildType Solution="DebugGame Editor|Win64-arm64" Project="DebugGame_Editor" />
+      <BuildType Solution="DebugGame Editor|Win64-arm64ec" Project="DebugGame_Editor" />
+      <BuildType Solution="DebugGame|Linux" Project="Linux_DebugGame" />
+      <BuildType Solution="DebugGame|LinuxArm64" Project="LinuxArm64_DebugGame" />
+      <BuildType Solution="Development Editor|Linux" Project="Linux_Development_Editor" />
+      <BuildType Solution="Development Editor|LinuxArm64" Project="Invalid" />
+      <BuildType Solution="Development Editor|Win64" Project="Development_Editor" />
+      <BuildType Solution="Development Editor|Win64-arm64" Project="Development_Editor" />
+      <BuildType Solution="Development Editor|Win64-arm64ec" Project="Development_Editor" />
+      <BuildType Solution="Development|Linux" Project="Linux_Development" />
+      <BuildType Solution="Development|LinuxArm64" Project="LinuxArm64_Development" />
+      <BuildType Solution="Shipping|Linux" Project="Linux_Shipping" />
+      <BuildType Solution="Shipping|LinuxArm64" Project="LinuxArm64_Shipping" />
+      <Platform Solution="*|Linux" Project="x64" />
+      <Platform Solution="*|LinuxArm64" Project="x64" />
+      <Platform Solution="*|Win64" Project="x64" />
+      <Platform Solution="*|Win64-arm64" Project="arm64" />
+      <Platform Solution="*|Win64-arm64ec" Project="arm64ec" />
+      <Build Solution="DebugGame Editor|LinuxArm64" Project="false" />
+      <Build Solution="Development Editor|LinuxArm64" Project="false" />
+    </Project>
+  </Folder>
+  <Folder Name="/Visualizers/">
+    <File Path="C:/Program Files/Epic Games/UE_5.8/Engine/Extras/VisualStudioDebugging/Unreal.natjmc" />
+    <File Path="C:/Program Files/Epic Games/UE_5.8/Engine/Extras/VisualStudioDebugging/Unreal.natstepfilter" />
+    <File Path="C:/Program Files/Epic Games/UE_5.8/Engine/Extras/VisualStudioDebugging/Unreal.natvis" />
+  </Folder>
+  <Properties Name="ddbf523f-7eb6-4887-bd51-85a714ff87eb">
+    <Property Name="AvailablePlatforms" Value="Win64;Linux;LinuxArm64" />
+  </Properties>
+</Solution>
