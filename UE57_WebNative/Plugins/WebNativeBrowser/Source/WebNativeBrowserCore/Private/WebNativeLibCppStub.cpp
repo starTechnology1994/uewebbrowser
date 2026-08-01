@@ -30,7 +30,7 @@
 namespace std {
 inline namespace __1 {
 
-[[noreturn]] void __libcpp_verbose_abort(const char* /*format*/, ...)
+[[noreturn]] void __libcpp_verbose_abort(const char* /*format*/, ...) noexcept
 {
 	std::abort();
 }
