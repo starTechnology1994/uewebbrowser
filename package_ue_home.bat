@@ -99,7 +99,7 @@ set /a STEP+=1
 echo [%STEP%/%TOTAL%] Packaging Win64 ...
 echo.
 
-"%UAT%" BuildCookRun ^
+call "%UAT%" BuildCookRun ^
     -project="%PROJ%" ^
     -platform=Win64 ^
     -clientconfig=Development ^
@@ -136,7 +136,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "[System.Environment]::Se
 echo   Toolchain: %TOOLCHAIN%
 echo.
 
-"%UAT%" BuildCookRun ^
+call "%UAT%" BuildCookRun ^
     -project="%PROJ%" ^
     -platform=Linux ^
     -clientconfig=Development ^
