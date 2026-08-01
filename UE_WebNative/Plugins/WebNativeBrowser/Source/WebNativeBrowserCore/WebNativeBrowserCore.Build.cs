@@ -234,9 +234,10 @@ public class WebNativeBrowserCore : ModuleRules
 			string CefStageSource = CefRoot;
 			if (Directory.Exists(CefStageSource))
 			{
-				// Top-level runtime files (DLLs, dat, bin, pak, json)
+				// Top-level runtime files (DLLs, dat, bin, pak, json, exe)
 				string[] StageTopFiles = new[]
 				{
+					"WebNativeBrowserHelper.exe",
 					"libcef.dll",
 					"chrome_elf.dll",
 					"d3dcompiler_47.dll",
@@ -401,6 +402,7 @@ public class WebNativeBrowserCore : ModuleRules
 			{
 				string[] StageTopFiles = new[]
 			{
+				"WebNativeBrowserHelper",
 				"libcef.so",
 				"libEGL.so",
 				"libGLESv2.so",
