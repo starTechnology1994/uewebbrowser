@@ -30,7 +30,11 @@
 namespace std {
 inline namespace __1 {
 
+#if __clang_major__ >= 20
 [[noreturn]] void __libcpp_verbose_abort(const char* /*format*/, ...) noexcept
+#else
+[[noreturn]] void __libcpp_verbose_abort(const char* /*format*/, ...)
+#endif
 {
 	std::abort();
 }
