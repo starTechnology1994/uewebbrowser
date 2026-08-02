@@ -6558,7 +6558,7 @@ void SWebNativeBrowser::Tick(const FGeometry& AllottedGeometry, const double InC
 	}
 
 	// Release old textures that were deferred from previous CreateAcceleratedTexture
-	// calls.  By now at least 2 frames have elapsed, so the GPU is guaranteed to
+	// calls.  By now at least 6 frames have elapsed, so the GPU is guaranteed to
 	// have finished all commands referencing the old D3D12 resources.
 	ProcessPendingTextureDestructions();
 
@@ -7483,7 +7483,7 @@ bool SWebNativeBrowser::CreateAcceleratedTexture(int32 InWidth, int32 InHeight)
 		// and Slate has regenerated its DrawElements from the new texture.
 		FPendingTextureDestruction Pending;
 		Pending.Texture = OldTexture;
-		Pending.EarliestReleaseFrame = GFrameCounter + 2;
+		Pending.EarliestReleaseFrame = GFrameCounter + 6;
 		PendingTextureDestructions.Add(Pending);
 	}
 

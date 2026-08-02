@@ -7483,7 +7483,7 @@ bool SWebNativeBrowser::CreateAcceleratedTexture(int32 InWidth, int32 InHeight)
 		// and Slate has regenerated its DrawElements from the new texture.
 		FPendingTextureDestruction Pending;
 		Pending.Texture = OldTexture;
-		Pending.EarliestReleaseFrame = GFrameCounter + 2;
+		Pending.EarliestReleaseFrame = GFrameCounter + 6;
 		PendingTextureDestructions.Add(Pending);
 	}
 
