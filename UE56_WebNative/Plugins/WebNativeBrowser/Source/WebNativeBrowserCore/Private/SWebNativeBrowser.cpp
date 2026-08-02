@@ -5134,25 +5134,44 @@ if(f)f.style.width=d.percent+'%%';
 			FScopeLock Lock(&FrameLock);
 			bEverPainted = true;
 			bAccelPaintEverSucceeded = true;
+			// 成功 → 把之前的连续失败计数清零，防止"前几次失败 + 之后成功"累计误降级
+			AcceleratedPaintConsecutiveFailCount = 0;
 			return;
 		}
 
 		if (bRetryLater)
 		{
+			// bRetryLater=true 表示 RHIHelper 希望稍后重试（例如纹理还没 ready、
+			// 跨线程同步点没到），不是真正的失败 → 不计入连续失败计数
 			return;
 		}
 
 		if (!bLoggedAcceleratedPaintFailure)
 		{
+			// 全版本健壮性：累计连续真正失败次数，只有达到阈值才触发 CPU fallback
+			// 防止 transient driver 波动（换频、重置、短暂 D3D device query fail）误降级
+			++AcceleratedPaintConsecutiveFailCount;
+			const bool bOverThreshold = AcceleratedPaintConsecutiveFailCount >= kAcceleratedPaintFailFallbackThreshold;
+			if (!bOverThreshold)
+			{
+				UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: CEF accelerated frame copy failed (consecutive=%d/%d). Transient driver/resource issue; retrying next frame (no fallback yet)."),
+					AcceleratedPaintConsecutiveFailCount,
+					static_cast<int32>(kAcceleratedPaintFailFallbackThreshold));
+				return;
+			}
 			bLoggedAcceleratedPaintFailure = true;
 			if (bAllowCpuRenderFallback)
 			{
-				UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: CEF accelerated frame copy failed. Recreating this WebView with CPU rendering."));
+				UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: CEF accelerated frame copy failed %d consecutive times (>= threshold=%d). Recreating this WebView with CPU rendering (fallback)."),
+					AcceleratedPaintConsecutiveFailCount,
+					static_cast<int32>(kAcceleratedPaintFailFallbackThreshold));
 				Owner->RequestCpuRenderingFallback();
 			}
 			else
 			{
-				UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: CEF accelerated frame copy failed and CPU fallback is disabled."));
+				UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: CEF accelerated frame copy failed %d consecutive times (>= threshold=%d) and CPU fallback is disabled."),
+					AcceleratedPaintConsecutiveFailCount,
+					static_cast<int32>(kAcceleratedPaintFailFallbackThreshold));
 			}
 		}
 #elif PLATFORM_LINUX
@@ -5260,6 +5279,8 @@ if(f)f.style.width=d.percent+'%%';
 			FScopeLock Lock(&FrameLock);
 			bEverPainted = true;
 			bAccelPaintEverSucceeded = true;
+			// 成功 → 把之前的连续失败计数清零，防止"前几次失败 + 之后成功"累计误降级
+			AcceleratedPaintConsecutiveFailCount = 0;
 			// CopyDmaBufToTexture writes the persistent texture through an
 			// external vkQueueSubmit that RHI is unaware of.  Schedule a
 			// layout re-sync so RHI knows the texture is SRVGraphics again.
@@ -5269,20 +5290,36 @@ if(f)f.style.width=d.percent+'%%';
 
 		if (bRetryLater)
 		{
+			// bRetryLater=true 表示 RHIHelper 希望稍后重试（例如缓冲同步点未到），
+			// 不是真正的失败 → 不计入连续失败计数
 			return;
 		}
 
 		if (!bLoggedAcceleratedPaintFailure)
 		{
+			// 全版本健壮性：累计连续真正失败次数，达到阈值才触发 CPU fallback
+			++AcceleratedPaintConsecutiveFailCount;
+			const bool bOverThreshold = AcceleratedPaintConsecutiveFailCount >= kAcceleratedPaintFailFallbackThreshold;
+			if (!bOverThreshold)
+			{
+				UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: DMA-BUF accelerated frame copy failed (consecutive=%d/%d). Transient driver/resource issue; retrying next frame (no fallback yet)."),
+					AcceleratedPaintConsecutiveFailCount,
+					static_cast<int32>(kAcceleratedPaintFailFallbackThreshold));
+				return;
+			}
 			bLoggedAcceleratedPaintFailure = true;
 			if (bAllowCpuRenderFallback)
 			{
-				UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: DMA-BUF accelerated frame copy failed. Recreating this WebView with CPU rendering."));
+				UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: DMA-BUF accelerated frame copy failed %d consecutive times (>= threshold=%d). Recreating this WebView with CPU rendering (fallback)."),
+					AcceleratedPaintConsecutiveFailCount,
+					static_cast<int32>(kAcceleratedPaintFailFallbackThreshold));
 				Owner->RequestCpuRenderingFallback();
 			}
 			else
 			{
-				UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: DMA-BUF accelerated frame copy failed and CPU fallback is disabled."));
+				UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: DMA-BUF accelerated frame copy failed %d consecutive times (>= threshold=%d) and CPU fallback is disabled."),
+					AcceleratedPaintConsecutiveFailCount,
+					static_cast<int32>(kAcceleratedPaintFailFallbackThreshold));
 			}
 		}
 #endif
@@ -5464,6 +5501,12 @@ if(f)f.style.width=d.percent+'%%';
 #if PLATFORM_WINDOWS
 	HANDLE GpuSharedTextureMutex = NULL;
 #endif
+	// 全版本健壮性：GPU accelerated paint 连续失败计数，防止 transient driver 波动
+	// （显卡换频、驱动短暂重置）导致单次 CopyAcceleratedFrame 失败就误降级到 CPU。
+	// 连续 kAcceleratedPaintFailFallbackThreshold 次真正失败（bRetryLater=false）才
+	// 触发 RequestCpuRenderingFallback；任何一次 bCopied=true 都会把计数清零。
+	static constexpr int32 kAcceleratedPaintFailFallbackThreshold = 5;
+	int32 AcceleratedPaintConsecutiveFailCount = 0;
 	bool bLoggedAcceleratedPaintFailure = false;
 	bool bAccelPaintEverSucceeded = false;
 	int32 AcceleratedPaintFrameCount = 0;
