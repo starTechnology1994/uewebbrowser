@@ -5505,7 +5505,14 @@ if(f)f.style.width=d.percent+'%%';
 	// （显卡换频、驱动短暂重置）导致单次 CopyAcceleratedFrame 失败就误降级到 CPU。
 	// 连续 kAcceleratedPaintFailFallbackThreshold 次真正失败（bRetryLater=false）才
 	// 触发 RequestCpuRenderingFallback；任何一次 bCopied=true 都会把计数清零。
-	static constexpr int32 kAcceleratedPaintFailFallbackThreshold = 5;
+	//
+	// 阈值设为 1（首次真正失败即触发 fallback）：
+	// - RTX 5080 / Blackwell GPU PageFault 后 D3D12 RHI 已被驱动移除，
+	//   后续 OpenSharedHandle 调用都会失败 → 把阈值留在 5 帧会让 fallback 延迟到
+	//   GPU 设备彻底被移除后，那时 CEF 重建再用同一 GPU 设备就会二次崩溃。
+	// - 真正的 transient 故障（1 帧 shader 编译阻塞）由 retry 计数之外的
+	//   bRetryLater 路径处理，不会触发 fallback。
+	static constexpr int32 kAcceleratedPaintFailFallbackThreshold = 1;
 	int32 AcceleratedPaintConsecutiveFailCount = 0;
 	bool bLoggedAcceleratedPaintFailure = false;
 	bool bAccelPaintEverSucceeded = false;
