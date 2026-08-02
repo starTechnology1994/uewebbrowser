@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "IWebNativeBrowserCore.h"
+#include "RHIResources.h"
 #include "Rendering/RenderingCommon.h"
 #include "Widgets/SLeafWidget.h"
 #include "Engine/Texture2D.h"
@@ -162,8 +163,11 @@ private:
 	TSharedPtr<FThreadSafeCounter, ESPMode::ThreadSafe> AcquireCpuUploadBuffer(int32 Size, uint8*& OutData);
 	void UpdateDragTexture(TArray<uint8>&& PixelData, const FIntPoint& PixelSize);
 	void ReleaseDragTexture();
+	void CloseBrowserInstance();
 	void CreateBrowserInstance(bool bInUseGpuAcceleratedRendering);
 	void RecreateBrowserInstance(bool bInUseGpuAcceleratedRendering);
+	void UpdatePaintLifecycleState();
+	bool ShouldDropPaintCallbacks() const;
 	bool CreateAcceleratedTexture(int32 InWidth, int32 InHeight);
 	void ReleaseAcceleratedTexture();
 	void ProcessPendingTextureDestructions();
@@ -218,16 +222,16 @@ private:
 	mutable bool bHitTestAlphaUsesGpu = false;
 	mutable double LastGpuAlphaReadbackAttemptSeconds = 0.0;
 	bool bAcceptsInput = true;
-	bool bSuspendPaint = false;
 
-	// Tracks the GFrameCounter value of the most recent OnPaint call.
-	// When the window is minimized or fully occluded, Slate stops calling
-	// OnPaint but Tick continues to consume CPU frames from CEF.  If no
-	// OnPaint has occurred for 3 seconds (~180 frames), Tick skips frame
-	// consumption to prevent CEF's media pipeline from continuously
-	// allocating decoded video frames that the GPU will never display.
-	// Declared mutable because OnPaint is a const method.
-	mutable uint64 LastOnPaintFrameCounter = 0;
+	// These flags are read by CEF paint callbacks and written by the game
+	// thread (or by SetSuspendPaint), so they must never be plain bools.
+	// A missing Slate window deliberately means "active" for headless Linux
+	// and Pixel Streaming; only a real SWindow reporting minimized is automatic
+	// suspension.
+	TAtomic<bool> bSuspendPaint{ false };
+	TAtomic<bool> bWindowMinimized{ false };
+	TAtomic<bool> bBrowserClosing{ false };
+	bool bAppliedPaintSuspended = false; // Game-thread transition cache.
 
 	bool bAutoFocusOnMouseDown = true;
 	bool bEnableMouseTransparency = true;
@@ -251,16 +255,26 @@ private:
 	TAtomic<bool> bAcceleratedFrameDirty{ false };
 	TAtomic<bool> bCpuRenderingFallbackRequested{ false };
 
-	// Deferred texture destruction queue.  When CreateAcceleratedTexture queues
-	// the old texture here instead of immediately releasing it, the D3D12
-	// resource stays alive until at least 2 frames have elapsed (UE render
-	// pipeline latency).  This prevents GPU PageFaults on RTX 5080 / Blackwell.
+	// Deferred texture destruction queue. Slate may still have cached draw
+	// elements for several frames after a resize, so retirement has two stages:
+	// wait for the Slate hand-off window, then insert and poll a real GPU fence.
+	// A frame count alone is not proof that the GPU has stopped using a texture.
 	struct FPendingTextureDestruction
 	{
+		struct FFenceSubmissionState
+		{
+			TAtomic<bool> bWriteIssued{ false };
+		};
+
 		FSlateTexture2DRHIRef* Texture = nullptr;
-		uint64 EarliestReleaseFrame = 0;
+		uint64 EstimatedBytes = 0;
+		uint64 EarliestFenceFrame = 0;
+		FGPUFenceRHIRef RetirementFence;
+		TSharedPtr<FFenceSubmissionState, ESPMode::ThreadSafe> FenceSubmissionState;
+		double FenceQueuedSeconds = 0.0;
 	};
 	TArray<FPendingTextureDestruction> PendingTextureDestructions;
+	bool bLoggedTextureRetirementFailure = false;
 
 	// CPU rendering upload buffer pool (avoids per-frame Malloc/Free)
 	static constexpr int32 CpuUploadPoolSize = 4;

@@ -3,6 +3,7 @@
 #include "LicenseManager.h"
 
 #include "RHI.h"
+#include "RHICommandList.h"
 #include "DynamicRHI.h"
 #include "RenderingThread.h"
 
@@ -429,6 +430,31 @@ static bool WNBBuildLinuxBatchScriptChunks(
 		bool bContinue = false;
 
 		IMPLEMENT_REFCOUNTING(FWebNativeFileDialogCompletionTask);
+	};
+
+	// Small ref-counted closure used for state changes that CEF requires on its
+	// UI thread. The closure owns every captured CefRefPtr until execution (or
+	// task cancellation during shutdown), avoiding raw-pointer UI tasks.
+	class FWebNativeCefClosureTask final : public CefTask
+	{
+	public:
+		explicit FWebNativeCefClosureTask(TFunction<void()>&& InCallback)
+			: Callback(MoveTemp(InCallback))
+		{
+		}
+
+		void Execute() override
+		{
+			if (Callback)
+			{
+				TFunction<void()> LocalCallback = MoveTemp(Callback);
+				LocalCallback();
+			}
+		}
+
+	private:
+		TFunction<void()> Callback;
+		IMPLEMENT_REFCOUNTING(FWebNativeCefClosureTask);
 	};
 
 	static FString GetRemoteDebuggingBaseURL()
@@ -2452,6 +2478,7 @@ struct SWebNativeBrowser::FImpl final
 		, OnBeforePopupDelegate(MoveTemp(InOnBeforePopup))
 		, OnLoadEndDelegate(MoveTemp(InOnLoadEnd))
 	{
+		DesiredWindowlessFrameRate.Store(FrameRate);
 		FScopeLock Lock(&URLLock);
 		CurrentPageURL = InitialURL;
 	}
@@ -2476,7 +2503,13 @@ struct SWebNativeBrowser::FImpl final
 		// Stop every producer before releasing the widget-owned render
 		// resources. Producers check this flag again while holding their queue
 		// lock, so no message/frame can be appended after the reset below.
-		bClosing.Store(true);
+		{
+			FScopeLock RenderingStateGuard(&RenderingStateLock);
+			bClosing.Store(true);
+			// Invalidate any queued CEF-UI rendering-state task before detaching the
+			// widget. A late "restore" task must never revive painting during close.
+			++RenderingStateSerial;
+		}
 		{
 			FScopeLock Lock(&OwnerLock);
 			Owner = nullptr;
@@ -2633,7 +2666,14 @@ struct SWebNativeBrowser::FImpl final
 
 	void Close()
 	{
-		if (Browser)
+		CefRefPtr<CefBrowser> BrowserSnapshot;
+		{
+			FScopeLock RenderingStateGuard(&RenderingStateLock);
+			bClosing.Store(true);
+			++RenderingStateSerial;
+			BrowserSnapshot = Browser;
+		}
+		if (BrowserSnapshot)
 		{
 #if PLATFORM_LINUX
 			// Unregister from the bridge BEFORE CloseBrowser to guarantee
@@ -2641,10 +2681,11 @@ struct SWebNativeBrowser::FImpl final
 			// OnBeforeClose may fire asynchronously on the CEF UI thread, which
 			// is too late — the renderer thread could still call EnqueueMessage
 			// in the gap between CloseBrowser() and OnBeforeClose().
-			WNBUnregisterBrowserImpl(Browser->GetIdentifier());
+			WNBUnregisterBrowserImpl(BrowserSnapshot->GetIdentifier());
 #endif
-			Browser->GetHost()->CloseBrowser(true);
-			Browser = nullptr;
+			BrowserSnapshot->GetHost()->CloseBrowser(true);
+			// Browser is assigned and cleared on CEF UI. Keeping ownership on one
+			// thread prevents a queued UI state task from racing a game-thread write.
 		}
 	}
 
@@ -4062,6 +4103,67 @@ struct SWebNativeBrowser::FImpl final
 		}
 	}
 
+	void SetWindowlessRenderingSuspended(bool bSuspended)
+	{
+		if (bClosing.Load())
+		{
+			return;
+		}
+
+		bDesiredPaintSuspended.Store(bSuspended);
+		DesiredWindowlessFrameRate.Store(bSuspended ? 1 : FrameRate);
+		const uint64 RequestSerial = ++RenderingStateSerial;
+
+		// Browser is owned by the CEF UI thread. Keep this FImpl alive until the
+		// task runs and validate the serial again there, so an older restore task
+		// cannot overtake a newer minimize/close transition.
+		CefRefPtr<FImpl> Self(this);
+		CefRefPtr<CefTask> Task = new FWebNativeCefClosureTask(
+			[Self, RequestSerial]()
+			{
+				Self->ApplyWindowlessRenderingStateOnCefUI(RequestSerial);
+			});
+
+		if (CefCurrentlyOn(TID_UI))
+		{
+			Task->Execute();
+		}
+		else if (!CefPostTask(TID_UI, Task))
+		{
+			UE_LOG(LogWebNative, Verbose, TEXT("WebNativeBrowser: unable to post windowless rendering state to the CEF UI thread during shutdown."));
+		}
+	}
+
+	void ApplyWindowlessRenderingStateOnCefUI(uint64 RequestSerial)
+	{
+		FScopeLock RenderingStateGuard(&RenderingStateLock);
+		if (bClosing.Load() || RenderingStateSerial.Load() != RequestSerial)
+		{
+			return;
+		}
+
+		CefRefPtr<CefBrowser> BrowserSnapshot = Browser;
+		if (!BrowserSnapshot || !BrowserSnapshot->IsValid())
+		{
+			return;
+		}
+
+		CefRefPtr<CefBrowserHost> Host = BrowserSnapshot->GetHost();
+		if (!Host)
+		{
+			return;
+		}
+
+		const bool bSuspended = bDesiredPaintSuspended.Load();
+		Host->WasHidden(false);
+		Host->SetWindowlessFrameRate(DesiredWindowlessFrameRate.Load());
+		if (!bSuspended)
+		{
+			// Request a fresh view frame after all minimized frames were dropped.
+			Host->Invalidate(PET_VIEW);
+		}
+	}
+
 	void SendKey(const FKeyEvent& KeyEvent, bool bKeyUp)
 	{
 		if (!Browser)
@@ -4684,8 +4786,21 @@ if(f)f.style.width=d.percent+'%%';
 	virtual void OnAfterCreated(CefRefPtr<CefBrowser> InBrowser) override
 	{
 		TrackCefBrowser(InBrowser);
-		Browser = InBrowser;
-		if (bClosing.Load())
+		bool bCloseImmediately = false;
+		{
+			FScopeLock RenderingStateGuard(&RenderingStateLock);
+			Browser = InBrowser;
+			bCloseImmediately = bClosing.Load();
+#if PLATFORM_LINUX
+			if (!bCloseImmediately)
+			{
+				// Serialize registration with Close(), which unregisters under the
+				// same lifecycle boundary before releasing the FImpl owner.
+				WNBRegisterBrowserImpl(InBrowser->GetIdentifier(), static_cast<WNBImplHandle>(this));
+			}
+#endif
+		}
+		if (bCloseImmediately)
 		{
 			// CefBrowserHost::CreateBrowser is asynchronous. The Slate widget
 			// may already have been released before this callback arrives.
@@ -4693,11 +4808,6 @@ if(f)f.style.width=d.percent+'%%';
 			InBrowser->GetHost()->CloseBrowser(true);
 			return;
 		}
-#if PLATFORM_LINUX
-		// Register in the global bridge so the V8 handler can find this FImpl
-		// and directly enqueue JS->UE messages (bypassing broken SendProcessMessage).
-		WNBRegisterBrowserImpl(InBrowser->GetIdentifier(), static_cast<WNBImplHandle>(this));
-#endif
 		UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: OnAfterCreated browser=%p mainframe=%p url='%s'"),
 			InBrowser.get(),
 			(Browser && Browser->GetMainFrame()) ? Browser->GetMainFrame().get() : nullptr,
@@ -4725,22 +4835,34 @@ if(f)f.style.width=d.percent+'%%';
 		// start producing frames. Without this call, CEF assumes the browser
 		// is hidden and stops producing OnAcceleratedPaint after the initial
 		// page load — only 1 frame is received and interaction stops working.
-		Browser->GetHost()->WasHidden(false);
+		// The browser may have been minimized before asynchronous creation
+		// completed. Apply the newest state and keep WasHidden(false), allowing
+		// media/decode to continue while display callbacks are dropped.
+		ApplyWindowlessRenderingStateOnCefUI(RenderingStateSerial.Load());
 	}
 
 
 	virtual void OnBeforeClose(CefRefPtr<CefBrowser> InBrowser) override
 	{
-		bClosing.Store(true);
+		bool bOwnedBrowser = false;
+		{
+			FScopeLock RenderingStateGuard(&RenderingStateLock);
+			bClosing.Store(true);
+			++RenderingStateSerial;
+			bOwnedBrowser = Browser && Browser->IsSame(InBrowser);
+			if (bOwnedBrowser)
+			{
+				Browser = nullptr;
+			}
+		}
 		UntrackCefBrowser(InBrowser);
-		if (Browser && Browser->IsSame(InBrowser))
+		if (bOwnedBrowser)
 		{
 #if PLATFORM_LINUX
 			WNBUnregisterBrowserImpl(InBrowser->GetIdentifier());
 #endif
-			Browser->GetHost()->WasHidden(true);
+			InBrowser->GetHost()->WasHidden(true);
 			CancelDragging();
-			Browser = nullptr;
 		}
 	}
 
@@ -4995,7 +5117,13 @@ if(f)f.style.width=d.percent+'%%';
 
 	virtual void OnPaint(CefRefPtr<CefBrowser> InBrowser, PaintElementType Type, const RectList& DirtyRects, const void* Buffer, int Width, int Height) override
 	{
-		if (bClosing.Load() || !Buffer || Width <= 0 || Height <= 0)
+		// DetachOwner waits for this scope before releasing widget-owned state.
+		// Check suspension before copying the CEF buffer so minimized video does
+		// not allocate or upload display frames; Chromium can immediately recycle
+		// the callback buffer when we return.
+		FScopeLock OwnerGuard(&OwnerLock);
+		if (bClosing.Load() || !Owner || Owner->ShouldDropPaintCallbacks()
+			|| !Buffer || Width <= 0 || Height <= 0)
 		{
 			return;
 		}
@@ -5069,7 +5197,7 @@ if(f)f.style.width=d.percent+'%%';
 			return;
 		}
 
-		if (Owner->bSuspendPaint)
+		if (Owner->ShouldDropPaintCallbacks())
 		{
 			return;
 		}
@@ -5185,7 +5313,7 @@ if(f)f.style.width=d.percent+'%%';
 			return;
 		}
 
-		if (Owner->bSuspendPaint)
+		if (Owner->ShouldDropPaintCallbacks())
 		{
 			return;
 		}
@@ -5487,11 +5615,15 @@ if(f)f.style.width=d.percent+'%%';
 
 	SWebNativeBrowser* Owner = nullptr;
 	FCriticalSection OwnerLock;
+	FCriticalSection RenderingStateLock;
 	TAtomic<bool> bClosing{false};
 	FString InitialURL;
 	FString CurrentPageURL;
 	FIntPoint ViewSize;
 	int32 FrameRate;
+	TAtomic<int32> DesiredWindowlessFrameRate{ 30 };
+	TAtomic<bool> bDesiredPaintSuspended{ false };
+	TAtomic<uint64> RenderingStateSerial{ 1 };
 	CefRefPtr<CefBrowser> Browser;
 	bool bWantsAcceleratedPaint = true;
 	bool bAllowCpuRenderFallback = true;
@@ -5822,6 +5954,16 @@ void SWebNativeBrowser::ToggleDevTools()
 
 void SWebNativeBrowser::CloseBrowser()
 {
+	// Flip the callback-visible state before waiting on DetachOwner. A paint
+	// callback that starts concurrently will return before touching a shared
+	// handle, CPU frame buffer, or widget-owned RHI resource.
+	bBrowserClosing.Store(true);
+	bSuspendPaint.Store(true);
+	CloseBrowserInstance();
+}
+
+void SWebNativeBrowser::CloseBrowserInstance()
+{
 #if WITH_WN
 	if (Impl)
 	{
@@ -5835,7 +5977,10 @@ void SWebNativeBrowser::CloseBrowser()
 
 void SWebNativeBrowser::RequestCpuRenderingFallback()
 {
-	bCpuRenderingFallbackRequested = true;
+	if (!bBrowserClosing.Load())
+	{
+		bCpuRenderingFallbackRequested = true;
+	}
 }
 
 void SWebNativeBrowser::InjectInputResetToActiveBrowser()
@@ -5861,7 +6006,7 @@ void SWebNativeBrowser::SetActiveBrowserHidden(bool bHidden)
 		for (const TWeakPtr<SWebNativeBrowser>& WeakPtr : GAllWebViews)
 		{
 			TSharedPtr<SWebNativeBrowser> Pinned = WeakPtr.Pin();
-			if (Pinned.IsValid() && Pinned->Impl)
+			if (Pinned.IsValid())
 			{
 				Snapshots.Add(MoveTemp(Pinned));
 			}
@@ -5871,7 +6016,11 @@ void SWebNativeBrowser::SetActiveBrowserHidden(bool bHidden)
 	}
 	for (const TSharedPtr<SWebNativeBrowser>& WebView : Snapshots)
 	{
-		WebView->Impl->SetHidden(bHidden);
+		// Route legacy application-level visibility changes through the same
+		// per-widget state machine used by minimize/restore. This keeps media
+		// active, drops display frames at the callback boundary and avoids an
+		// Impl lifetime race between snapshot collection and dispatch.
+		WebView->SetSuspendPaint(bHidden);
 	}
 #endif
 }
@@ -5953,6 +6102,12 @@ void SWebNativeBrowser::ClearTrackedBrowsersForShutdown()
 void SWebNativeBrowser::CreateBrowserInstance(bool bInUseGpuAcceleratedRendering)
 {
 #if WITH_WN
+	if (bBrowserClosing.Load())
+	{
+		UE_LOG(LogWebNative, Verbose, TEXT("WebNativeBrowser: CreateBrowserInstance skipped during permanent close."));
+		return;
+	}
+
 	if (Impl)
 	{
 		UE_LOG(LogWebNative, Verbose, TEXT("WebNativeBrowser: CreateBrowserInstance skipped, browser already exists."));
@@ -5964,13 +6119,26 @@ void SWebNativeBrowser::CreateBrowserInstance(bool bInUseGpuAcceleratedRendering
 	Impl->AddRef();
 	Impl->BindTextInputWidget(AsShared());
 	Impl->CreateBrowser();
+	Impl->SetWindowlessRenderingSuspended(ShouldDropPaintCallbacks());
 #endif
 }
 
 void SWebNativeBrowser::RecreateBrowserInstance(bool bInUseGpuAcceleratedRendering)
 {
 	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: RecreateBrowserInstance GPU=%d."), bInUseGpuAcceleratedRendering ? 1 : 0);
-	CloseBrowser();
+	if (bBrowserClosing.Load())
+	{
+		return;
+	}
+
+	// This is a browser replacement, not permanent widget shutdown. Detach the
+	// old FImpl without setting bBrowserClosing so the new instance can attach.
+	CloseBrowserInstance();
+	// An in-flight callback from the detached GPU browser may have requested the
+	// same fallback once more before DetachOwner acquired OwnerLock. Consume that
+	// stale request before the CPU browser is created so it cannot be recreated
+	// again on the following Tick.
+	bCpuRenderingFallbackRequested.Store(false);
 
 	bUseGpuAcceleratedRendering = bInUseGpuAcceleratedRendering;
 	if (!bUseGpuAcceleratedRendering)
@@ -6028,7 +6196,7 @@ void SWebNativeBrowser::SetAcceptsInput(bool bInAcceptsInput)
 
 void SWebNativeBrowser::SetSuspendPaint(bool bInSuspendPaint)
 {
-	bSuspendPaint = bInSuspendPaint;
+	bSuspendPaint.Store(bInSuspendPaint);
 }
 
 void SWebNativeBrowser::SetAutoFocusOnMouseDown(bool bInAutoFocusOnMouseDown)
@@ -6390,13 +6558,6 @@ void SWebNativeBrowser::DrawLicenseWatermark(const FGeometry& AllottedGeometry, 
 
 int32 SWebNativeBrowser::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements, int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const
 {
-	// Record the engine frame counter on every OnPaint invocation so that Tick
-	// can later detect when the window has been invisible (minimized / fully
-	// occluded) for an extended period.  While the window is invisible Slate
-	// skips painting, but CEF's media pipeline may still decode video frames;
-	// stopping frame consumption in Tick prevents unbound memory growth.
-	LastOnPaintFrameCounter = GFrameCounter;
-
 	int32 NextLayerId = LayerId;
 
 	// 首帧未到达时，绘制加载占位界面
@@ -6515,9 +6676,70 @@ FVector2D SWebNativeBrowser::ComputeDesiredSize(float LayoutScaleMultiplier) con
 	return FVector2D(GetSize());
 }
 
+bool SWebNativeBrowser::ShouldDropPaintCallbacks() const
+{
+	return bBrowserClosing.Load() || bSuspendPaint.Load() || bWindowMinimized.Load();
+}
+
+void SWebNativeBrowser::UpdatePaintLifecycleState()
+{
+	if (bBrowserClosing.Load())
+	{
+		return;
+	}
+
+	// Do not infer visibility from OnPaint frequency or GFrameCounter. Slate may
+	// legitimately skip painting an occluded/headless/Pixel Streaming widget.
+	// Automatic suspension is allowed only when this widget belongs to a real
+	// SWindow and that exact window reports a minimized state.
+	bool bConfirmedMinimized = false;
+	if (FSlateApplication::IsInitialized())
+	{
+		const TSharedPtr<SWindow> HostWindow = FSlateApplication::Get().FindWidgetWindow(AsShared());
+		bConfirmedMinimized = HostWindow.IsValid() && HostWindow->IsWindowMinimized();
+	}
+	bWindowMinimized.Store(bConfirmedMinimized);
+
+	const bool bShouldSuspend = bSuspendPaint.Load() || bConfirmedMinimized;
+	if (bAppliedPaintSuspended == bShouldSuspend)
+	{
+		return;
+	}
+
+	bAppliedPaintSuspended = bShouldSuspend;
+#if WITH_WN
+	if (Impl)
+	{
+		Impl->SetWindowlessRenderingSuspended(bShouldSuspend);
+	}
+#endif
+
+	UE_LOG(LogWebNative, Display,
+		TEXT("WebNativeBrowser: display-frame processing %s (window_minimized=%d, explicit_suspend=%d, CEF_fps=%d, WasHidden=false)."),
+		bShouldSuspend ? TEXT("suspended") : TEXT("resumed"),
+		bConfirmedMinimized ? 1 : 0,
+		bSuspendPaint.Load() ? 1 : 0,
+		bShouldSuspend ? 1 : BrowserFrameRate);
+
+	if (!bShouldSuspend)
+	{
+		// CEF also receives PET_VIEW invalidation on its UI thread. Invalidate
+		// Slate here so the fresh frame is painted as soon as it arrives.
+		Invalidate(EInvalidateWidgetReason::Paint);
+	}
+}
+
 void SWebNativeBrowser::Tick(const FGeometry& AllottedGeometry, const double InCurrentTime, const float InDeltaTime)
 {
 	SLeafWidget::Tick(AllottedGeometry, InCurrentTime, InDeltaTime);
+	if (bBrowserClosing.Load())
+	{
+		return;
+	}
+
+	// Detect minimization before resize handling, texture allocation, frame
+	// consumption, or alpha readback. CEF callbacks observe the atomic state.
+	UpdatePaintLifecycleState();
 
 	// Use GetAbsoluteSize() instead of GetLocalSize() so that auto-resize
 	// always uses the widget's physical pixel footprint on screen.  This
@@ -6564,9 +6786,9 @@ void SWebNativeBrowser::Tick(const FGeometry& AllottedGeometry, const double InC
 		CreateAcceleratedTexture(RequestedAcceleratedTextureSize.X, RequestedAcceleratedTextureSize.Y);
 	}
 
-	// Release old textures that were deferred from previous CreateAcceleratedTexture
-	// calls.  By now at least 2 frames have elapsed, so the GPU is guaranteed to
-	// have finished all commands referencing the old D3D12 resources.
+	// Advance two-stage retirement of textures replaced by resize: first allow
+	// Slate's cached draw elements to move to the new texture, then wait for an
+	// actual GPU fence. A frame number by itself is never treated as completion.
 	ProcessPendingTextureDestructions();
 
 #if PLATFORM_LINUX && WN_USE_VULKAN_DMABUF
@@ -6674,33 +6896,17 @@ void SWebNativeBrowser::Tick(const FGeometry& AllottedGeometry, const double InC
 		}
 	}
 
-	// When the window is minimized or fully occluded, Slate stops calling
-	// OnPaint but CEF's media pipeline (especially <video> decoders) keeps
-	// producing frames.  If we call WasHidden(true) the compositor pauses,
-	// decoded frames pile up in Chromium's internal pool, and the CEF
-	// process can leak ~100 MB/s for 60 fps video.
-	//
-	// The better strategy: let CEF keep running so the compositor drains the
-	// decoder pool normally.  We still ConsumeFrame every Tick to release
-	// CEF's shared-frame buffer back to its ring, but we skip UpdateTexture
-	// and Invalidate so no GPU upload or UI redraw happens while invisible.
-	// Tick may drop to 1 fps when minimized, which is still sufficient since
-	// CEF overwrites a single-slot PendingFrame and ConsumeFrame reads the
-	// latest one.
-	const bool bWindowVisible = (GFrameCounter - LastOnPaintFrameCounter) <= 180;
-
 	if (Impl && Impl->ConsumeFrame(FrameData, FrameWidth, FrameHeight, DirtyRects))
 	{
-		if (bWindowVisible)
+		if (!ShouldDropPaintCallbacks())
 		{
 			UpdateTexture(MoveTemp(FrameData), FrameWidth, FrameHeight, MoveTemp(DirtyRects));
 			Invalidate(EInvalidateWidgetReason::Paint);
 		}
 		else
 		{
-			// Frame consumed from CEF's ring buffer to prevent memory growth,
-			// but no GPU upload or Slate redraw while the window is hidden.
-			// FrameData is discarded here; CEF will reuse the underlying buffer.
+			// Discard a frame that was queued just before the minimize transition.
+			// New CPU/GPU callbacks return before allocation/copy while suspended.
 		}
 	}
 
@@ -6713,7 +6919,7 @@ void SWebNativeBrowser::Tick(const FGeometry& AllottedGeometry, const double InC
 #endif
 #endif
 
-	if (bEnableMouseTransparency && bHasAcceleratedFrame && FSlateApplication::IsInitialized())
+	if (!ShouldDropPaintCallbacks() && bEnableMouseTransparency && bHasAcceleratedFrame && FSlateApplication::IsInitialized())
 	{
 		const FVector2D CursorPosition = FSlateApplication::Get().GetCursorPos();
 		if (AllottedGeometry.IsUnderLocation(CursorPosition))
@@ -6733,7 +6939,7 @@ void SWebNativeBrowser::Tick(const FGeometry& AllottedGeometry, const double InC
 		}
 	}
 
-	if (bAcceleratedFrameDirty || bHasAcceleratedFrame)
+	if (!ShouldDropPaintCallbacks() && (bAcceleratedFrameDirty || bHasAcceleratedFrame))
 	{
 		bAcceleratedFrameDirty = false;
 		Invalidate(EInvalidateWidgetReason::Paint);
@@ -7480,17 +7686,49 @@ bool SWebNativeBrowser::CreateAcceleratedTexture(int32 InWidth, int32 InHeight)
 		InWidth, InHeight,
 		AcceleratedTextureSize.X, AcceleratedTextureSize.Y);
 
+	// A stalled render/GPU queue must not turn repeated browser resizes into an
+	// unbounded list of full-resolution textures. Normal debounced resizing stays
+	// well below this limit; reaching it is treated as retirement back-pressure.
+	static constexpr int32 MaxPendingRetiredTextures = 8;
+	static constexpr uint64 MaxPendingRetiredTextureBytes = 512ull * 1024ull * 1024ull;
+	uint64 PendingRetiredBytes = 0;
+	for (const FPendingTextureDestruction& Pending : PendingTextureDestructions)
+	{
+		PendingRetiredBytes += Pending.EstimatedBytes;
+	}
+	const uint64 OldTextureBytes = AcceleratedTexture
+		? static_cast<uint64>(FMath::Max(0, AcceleratedTextureSize.X))
+			* static_cast<uint64>(FMath::Max(0, AcceleratedTextureSize.Y)) * 4ull
+		: 0ull;
+	const bool bWouldExceedRetirementBytes = OldTextureBytes > MaxPendingRetiredTextureBytes
+		|| PendingRetiredBytes > MaxPendingRetiredTextureBytes - OldTextureBytes;
+	if (AcceleratedTexture
+		&& (PendingTextureDestructions.Num() >= MaxPendingRetiredTextures || bWouldExceedRetirementBytes))
+	{
+		if (!bLoggedTextureRetirementFailure)
+		{
+			bLoggedTextureRetirementFailure = true;
+			UE_LOG(LogWebNative, Error,
+				TEXT("WebNativeBrowser: accelerated texture retirement back-pressure (entries=%d/%d, pending=%.1f MiB, next=%.1f MiB); refusing another resize to prevent unbounded GPU memory growth."),
+				PendingTextureDestructions.Num(),
+				MaxPendingRetiredTextures,
+				static_cast<double>(PendingRetiredBytes) / (1024.0 * 1024.0),
+				static_cast<double>(OldTextureBytes) / (1024.0 * 1024.0));
+		}
+		return false;
+	}
+
 	FSlateTexture2DRHIRef* OldTexture = AcceleratedTexture;
 	if (OldTexture)
 	{
-		// Defer destruction: instead of releasing the old D3D12 resource immediately
-		// (which races with Slate's DrawElement cache on RTX 5080 / Blackwell),
-		// queue it for release after 2 frames.  By frame N+2, the GPU has
-		// definitely finished all commands that could reference the old texture,
-		// and Slate has regenerated its DrawElements from the new texture.
+		// Slate can submit a cached draw element after the replacement itself.
+		// Preserve the existing six-frame hand-off window, but do not release at
+		// that point: insert a GPU fence only after the hand-off, and retire the
+		// resource when that fence has actually signaled.
 		FPendingTextureDestruction Pending;
 		Pending.Texture = OldTexture;
-		Pending.EarliestReleaseFrame = GFrameCounter + 6;
+		Pending.EstimatedBytes = OldTextureBytes;
+		Pending.EarliestFenceFrame = GFrameCounter + 6;
 		PendingTextureDestructions.Add(Pending);
 	}
 
@@ -7527,14 +7765,72 @@ void SWebNativeBrowser::ProcessPendingTextureDestructions()
 
 	FScopeLock Lock(&AcceleratedTextureLock);
 	const uint64 CurrentFrame = GFrameCounter;
+	const double CurrentSeconds = FPlatformTime::Seconds();
+	static constexpr double RetirementFenceTimeoutSeconds = 5.0;
 	for (int32 i = PendingTextureDestructions.Num() - 1; i >= 0; --i)
 	{
-		if (CurrentFrame >= PendingTextureDestructions[i].EarliestReleaseFrame)
+		FPendingTextureDestruction& Pending = PendingTextureDestructions[i];
+		if (!Pending.RetirementFence.IsValid())
 		{
-			FSlateTexture2DRHIRef* TexPtr = PendingTextureDestructions[i].Texture;
+			if (CurrentFrame < Pending.EarliestFenceFrame)
+			{
+				continue;
+			}
+
+			Pending.RetirementFence = RHICreateGPUFence(TEXT("WebNativeBrowserTextureRetirement"));
+			if (!Pending.RetirementFence.IsValid())
+			{
+				if (!bLoggedTextureRetirementFailure)
+				{
+					bLoggedTextureRetirementFailure = true;
+					UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: unable to create a GPU fence; keeping the old accelerated texture alive."));
+				}
+				continue;
+			}
+
+			const FGPUFenceRHIRef FenceToWrite = Pending.RetirementFence;
+			Pending.FenceSubmissionState = MakeShared<FPendingTextureDestruction::FFenceSubmissionState, ESPMode::ThreadSafe>();
+			Pending.FenceQueuedSeconds = CurrentSeconds;
+			const TSharedPtr<FPendingTextureDestruction::FFenceSubmissionState, ESPMode::ThreadSafe> SubmissionState = Pending.FenceSubmissionState;
+			ENQUEUE_RENDER_COMMAND(FWebNativeBrowserWriteTextureRetirementFence)(
+				[FenceToWrite, SubmissionState](FRHICommandListImmediate& RHICmdList)
+				{
+					RHICmdList.WriteGPUFence(FenceToWrite);
+					SubmissionState->bWriteIssued.Store(true);
+				});
+			continue;
+		}
+
+		const bool bFenceWriteIssued = Pending.FenceSubmissionState.IsValid()
+			&& Pending.FenceSubmissionState->bWriteIssued.Load();
+		if (bFenceWriteIssued && Pending.RetirementFence->Poll())
+		{
+			FSlateTexture2DRHIRef* TexPtr = Pending.Texture;
 			RHIHelper->ReleaseTexture(TexPtr);
 			PendingTextureDestructions.RemoveAtSwap(i);
+			continue;
 		}
+
+		if (Pending.FenceQueuedSeconds > 0.0
+			&& CurrentSeconds - Pending.FenceQueuedSeconds >= RetirementFenceTimeoutSeconds)
+		{
+			if (!bLoggedTextureRetirementFailure)
+			{
+				bLoggedTextureRetirementFailure = true;
+				UE_LOG(LogWebNative, Error,
+					TEXT("WebNativeBrowser: accelerated texture retirement fence has not completed for %.1f seconds; preserving the texture and applying back-pressure."),
+					CurrentSeconds - Pending.FenceQueuedSeconds);
+			}
+			// Do not switch to CPU from this condition: CPU fallback releases the
+			// accelerated texture set, while this fence explicitly proves that at
+			// least one old texture may still be in GPU use. Keep it alive and let
+			// the queue cap reject further resizes instead.
+		}
+	}
+
+	if (PendingTextureDestructions.Num() == 0)
+	{
+		bLoggedTextureRetirementFailure = false;
 	}
 }
 
@@ -7542,7 +7838,11 @@ void SWebNativeBrowser::ReleaseAcceleratedTexture()
 {
 	FScopeLock Lock(&AcceleratedTextureLock);
 
-	// Flush any deferred texture destructions so no old textures leak.
+	// Teardown is the synchronous completion path: CloseBrowserInstance has
+	// already detached the owner and waited out any in-flight CEF paint callback;
+	// ReleaseTexture then drains UE render commands before releasing each RHI
+	// resource. We never interpret an unsignaled retirement fence as completed
+	// during normal operation.
 	for (FPendingTextureDestruction& Pending : PendingTextureDestructions)
 	{
 		if (RHIHelper)
@@ -7636,10 +7936,9 @@ bool SWebNativeBrowser::CopyAcceleratedFrame(void* SharedHandle, int32 InWidth, 
 		return false;
 	}
 
-	// Both D3D11 and D3D12 RHI copy synchronously on the CEF IPC thread using the
-	// private D3D11 device. For D3D12 RHI the destination is opened via the NT
-	// shared handle created from the UE D3D12 texture; this avoids submitting work
-	// into UE's D3D12 command queue and corrupting its state tracking.
+	// D3D11 uses the private-device bridge. D3D12 opens the duplicated CEF
+	// resource and submits the copy through UE's RHI, preserving UE's resource
+	// tracking and graphics-queue ordering.
 	const bool bCopied = RHIHelper->CopySharedTextureSync(AcceleratedTexture, DuplicatedHandle, FullFrameRect);
 	RHIHelper->CloseSharedHandle(DuplicatedHandle);
 

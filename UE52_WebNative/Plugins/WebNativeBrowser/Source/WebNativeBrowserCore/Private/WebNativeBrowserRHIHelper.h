@@ -5,14 +5,15 @@
 #include "WebNativeVersionCompatibility.h"
 
 // These public RHI APIs landed in different engine releases. Keep the gates
-// separate: folding them into one "5.5+" switch breaks UE 5.5 Vulkan and
-// UE 5.5-5.7 D3D12 builds.
-#define WN_D3D12_HAS_RUN_ON_QUEUE WN_UE5_4_PLUS
+// separate: folding them into one "5.5+" switch breaks UE 5.5 Vulkan.
 #define WN_VULKAN_HAS_EXTERNAL_IMAGE_CALLBACK WN_UE5_5_PLUS
 #define WN_VULKAN_HAS_RUN_ON_QUEUE WN_UE5_6_PLUS
 #define WN_D3D12_HAS_NO_MGPU_DEVICE WN_UE5_8_PLUS
 
 class FSlateTexture2DRHIRef;
+#if PLATFORM_WINDOWS
+struct FWebNativeD3D12AlphaSubmission;
+#endif
 
 #if PLATFORM_WINDOWS
 #include "Windows/WindowsHWrapper.h"
@@ -20,64 +21,10 @@ class FSlateTexture2DRHIRef;
 
 #include "ID3D12DynamicRHI.h"
 
-// d3d11on12.h pulls in the system d3d12.h which is incompatible with UE5's
-// AgilitySDK (missing D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT and friends).
-// Forward-declare d3d11on12 entry point and resource-flags struct. We avoid
-// #include <d3d11on12.h> because the SDK header pulls in a fresh copy of
-// <d3d12.h> which collides with UE5's AgilitySDK d3d12.h (different
-// D3D12_TEXTURE_COPY_LOCATION layout, different IIDs, etc.). Instead we
-// reconstruct the ID3D11On12Device vtable by hand — it has exactly three
-// methods and inherits directly from IUnknown, so the layout is stable
-// across Windows 10 1809+ and Windows 11.
 #include "Windows/AllowWindowsPlatformTypes.h"
 #include "d3d11.h"
 #include "d3d11_1.h"
 #include "d3d12.h"
-
-// D3D11_RESOURCE_FLAGS is normally only declared inside d3d11on12.h, but
-// the struct is stable since Win10 1809 (only UINT fields), so we declare
-// it here.
-typedef struct D3D11_RESOURCE_FLAGS
-{
-	UINT BindFlags;
-	UINT MiscFlags;
-	UINT CPUAccessFlags;
-	UINT StructureByteStride;
-} D3D11_RESOURCE_FLAGS;
-
-// Mirrors Windows SDK d3d11on12.h's ID3D11On12Device. MUST inherit from
-// IUnknown (not ID3D11Device) — that's what the SDK header does and the
-// vtable layout is keyed off the IUnknown base. The interface IID
-// {85611e73-70a9-490e-9614-a9e302777904} matches IID_ID3D11On12Device.
-MIDL_INTERFACE("85611e73-70a9-490e-9614-a9e302777904")
-ID3D11On12DeviceShim : public IUnknown
-{
-public:
-	virtual HRESULT STDMETHODCALLTYPE CreateWrappedResource(
-		_In_ IUnknown *pResource12,
-		_In_ const D3D11_RESOURCE_FLAGS *pFlags11,
-		_In_ D3D12_RESOURCE_STATES InState,
-		_In_ D3D12_RESOURCE_STATES OutState,
-		_In_ REFIID riid,
-		_COM_Outptr_opt_ void **ppResource11) = 0;
-	virtual void STDMETHODCALLTYPE ReleaseWrappedResources(
-		_In_reads_( NumResources ) ID3D11Resource *const *ppResources,
-		UINT NumResources) = 0;
-	virtual void STDMETHODCALLTYPE AcquireWrappedResources(
-		_In_reads_( NumResources ) ID3D11Resource *const *ppResources,
-		UINT NumResources) = 0;
-};
-typedef HRESULT (WINAPI *PFN_D3D11On12CreateDevice)(
-	IUnknown *pDevice,
-	UINT Flags,
-	const D3D_FEATURE_LEVEL *pFeatureLevels,
-	UINT FeatureLevels,
-	IUnknown *const *ppCommandQueues,
-	UINT NumQueues,
-	UINT NodeMask,
-	ID3D11Device **ppDevice,
-	ID3D11DeviceContext **ppImmediateContext,
-	D3D_FEATURE_LEVEL *pChosenFeatureLevel);
 
 #include "Windows/HideWindowsPlatformTypes.h"
 #endif
@@ -91,7 +38,6 @@ typedef HRESULT (WINAPI *PFN_D3D11On12CreateDevice)(
 // The following APIs are unavailable on older engine versions:
 //   - IVulkanDynamicRHI::RHIGetLoadedDeviceExtensions (UE 5.5)
 //   - IVulkanDynamicRHI::RHIRunOnQueue (UE 5.6)
-//   - ID3D12DynamicRHI::RHIRunOnQueue (UE 5.4)
 //   - ID3D12DynamicRHI::RHIGetDevice_NoMGPU (UE 5.8)
 //   - FAnsiString (added in UE 5.4)
 //   - FVulkanRHIExternalImageDeleteCallbackInfo (added in UE 5.5)
@@ -100,7 +46,6 @@ typedef HRESULT (WINAPI *PFN_D3D11On12CreateDevice)(
 //   - Vulkan copy submits are inserted into UE's RHI command stream on 5.1-5.5.
 //   - Vulkan RHIGetLoadedDeviceExtensions: fall back to RHIGetAllDeviceExtensions
 //     and check by extension name (less efficient but always available).
-//   - D3D12 RHIRunOnQueue: call ExecuteCommandLists on RHIGetCommandQueue() directly.
 //   - D3D12 RHIGetDevice_NoMGPU: call RHIGetDevice(0) (single-GPU only).
 //   - FAnsiString: fall back to FString (extension names are ASCII-only).
 //   - FVulkanRHIExternalImageDeleteCallbackInfo: minimal stub struct.
@@ -201,24 +146,6 @@ namespace WebNativeRHICompat
 #endif // PLATFORM_LINUX
 
 #if PLATFORM_WINDOWS
-	// Submit work on the D3D12 graphics queue (UE 5.5+ uses ID3D12DynamicRHI::RHIRunOnQueue).
-	// On older engines we use the publicly-exposed RHIGetCommandQueue() directly.
-	inline void RunOnD3D12GraphicsQueue(
-		ID3D12DynamicRHI* D3D12RHI,
-		TFunction<void(ID3D12CommandQueue*)>&& CodeToRun,
-		bool /*bWaitForSubmission*/)
-	{
-#if WN_D3D12_HAS_RUN_ON_QUEUE
-		D3D12RHI->RHIRunOnQueue(ED3D12RHIRunOnQueueType::Graphics, MoveTemp(CodeToRun), true);
-#else
-		ID3D12CommandQueue* Queue = D3D12RHI->RHIGetCommandQueue();
-		if (Queue)
-		{
-			CodeToRun(Queue);
-		}
-#endif
-	}
-
 	// Get the primary D3D12 device (UE 5.5+ uses RHIGetDevice_NoMGPU).
 	inline ID3D12Device* GetD3D12PrimaryDevice(ID3D12DynamicRHI* D3D12RHI)
 	{
@@ -267,10 +194,9 @@ public:
 	static uint64 GetRHIAdapterLuid();
 
 	// Duplicate / close a CEF shared-texture NT handle. CEF recycles shared
-	// textures when OnAcceleratedPaint returns; the handle must be duplicated
-	// before the callback returns so that OpenSharedHandle on the RHI thread
-	// still sees a valid kernel object. CloseSharedHandle releases the
-	// duplicated handle after the async copy has consumed it.
+	// textures when OnAcceleratedPaint returns; duplication keeps the kernel
+	// object alive for the complete bounded copy operation. CloseSharedHandle
+	// releases the duplicate after CopySharedTextureSync returns.
 	static void* DuplicateSharedHandle(void* SourceHandle);
 	static void CloseSharedHandle(void* Handle);
 
@@ -353,7 +279,7 @@ public:
 
 private:
 	bool EnsureShareable(FSlateTexture2DRHIRef* SlateTexture);
-	bool ReadTextureAlphaD3D12(FSlateTexture2DRHIRef* SlateTexture, int32 X, int32 Y, int32 SampleBlockSize, uint8& OutMaxAlpha);
+	bool ReadTextureAlphaD3D12(FSlateTexture2DRHIRef* SlateTexture, int32 X, int32 Y, int32 SampleBlockSize, uint8& OutMaxAlpha, bool bBlocking);
 
 #if PLATFORM_LINUX && WN_USE_VULKAN_DMABUF
 	// Import a DMA-BUF frame shared by CEF into a Vulkan image.
@@ -387,28 +313,14 @@ private:
 	FSlateTexture2DRHIRef* CachedDestSlateTexture = nullptr;
 	TComPtr<ID3D11Texture2D> CachedDestD3D11Texture;
 
-	// D3D12 pure path: cached command allocator and fence for efficient
-	// per-frame texture copies without creating a D3D11 device.
-	TComPtr<ID3D12CommandAllocator> D3D12CopyAllocator;
-	TComPtr<ID3D12Fence> D3D12CopyFence;
-	uint64 D3D12CopyFenceValue = 0;
-	HANDLE D3D12CopyFenceEvent = nullptr;
-	TComPtr<ID3D12GraphicsCommandList> D3D12CopyCmdList;
-
-	// D3D12 alpha readback (independent from copy path to avoid cross-thread races)
-	TComPtr<ID3D12CommandAllocator> D3D12ReadbackAllocator;
-	TComPtr<ID3D12Fence> D3D12ReadbackFence;
-	uint64 D3D12ReadbackFenceValue = 0;
-	HANDLE D3D12ReadbackFenceEvent = nullptr;
-	TComPtr<ID3D12GraphicsCommandList> D3D12ReadbackCmdList;
-	TComPtr<ID3D12Resource> D3D12ReadbackBuffer;
-
 	TComPtr<ID3D11Texture2D> AlphaReadbackTexture;
 	FIntPoint AlphaReadbackTextureSize = FIntPoint::ZeroValue;
 	FIntPoint AlphaReadbackPendingOrigin = FIntPoint::ZeroValue;
 	FIntPoint AlphaReadbackPendingSize = FIntPoint::ZeroValue;
 	bool bAlphaReadbackPending = false;
-	bool bD3DDeviceRemoved = false;
+	TSharedPtr<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe> D3D12AlphaSubmission;
+	FTextureRHIRef D3D12AlphaReusableTexture;
+	TAtomic<bool> bD3DDeviceRemoved{ false };
 	bool bLoggedCefSharedTextureOpenFailure = false;
 #elif PLATFORM_LINUX && WN_USE_VULKAN_DMABUF
 	// Vulkan device acquired from UE5's RHI (not owned by this class)

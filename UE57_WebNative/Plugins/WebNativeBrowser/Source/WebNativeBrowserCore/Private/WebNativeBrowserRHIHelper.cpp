@@ -5,6 +5,7 @@
 #include "Misc/CommandLine.h"
 #include "RenderingThread.h"
 #include "RHI.h"
+#include "RHICommandList.h"
 #include "Slate/SlateTextures.h"
 
 
@@ -183,8 +184,168 @@ static void LoadVulkanInstanceFunctions(IVulkanDynamicRHI* VulkanRHI)
 #endif
 
 #if PLATFORM_WINDOWS
+enum class EWebNativeD3D12SubmissionPhase : uint8
+{
+	Pending,
+	Recording,
+	Submitted,
+	Complete,
+	Cancelled,
+	Failed
+};
+
+// Declared in the private header only as an incomplete type so each helper can
+// own exactly one asynchronous alpha readback without exposing implementation
+// details or letting render commands capture the helper itself.
+struct FWebNativeD3D12AlphaSubmission
+{
+	FCriticalSection Lock;
+	EWebNativeD3D12SubmissionPhase Phase = EWebNativeD3D12SubmissionPhase::Pending;
+	FTextureRHIRef SourceTexture;
+	FTextureRHIRef ReadbackTexture;
+	FGPUFenceRHIRef Fence;
+	FIntPoint Origin = FIntPoint::ZeroValue;
+	int32 RegionWidth = 0;
+	int32 RegionHeight = 0;
+	uint8 MaxAlpha = 255;
+	bool bMapQueued = false;
+	double StageStartSeconds = 0.0;
+};
+
 namespace
 {
+// CEF may recycle the accelerated-paint resource as soon as
+// OnAcceleratedPaint returns.  The copy therefore has to be submitted through
+// UE's RHI and reach a GPU fence before CopySharedTextureSync returns.
+//
+// A single process-wide slot is intentional.  It prevents several WebViews
+// from piling more work onto a graphics queue which has stopped retiring
+// commands.  Normal copies are short; contention only lasts for the bounded
+// wait below.
+constexpr double GWebNativeD3D12CopyTimeoutSeconds = 1.0;
+constexpr double GWebNativeD3D12AlphaTimeoutSeconds = 0.25;
+constexpr float GWebNativeD3D12WaitSleepSeconds = 0.0005f;
+
+struct FWebNativeD3D12CopySubmission
+{
+	FCriticalSection Lock;
+	EWebNativeD3D12SubmissionPhase Phase = EWebNativeD3D12SubmissionPhase::Pending;
+	TComPtr<ID3D12Resource> SourceResource;
+	FTextureRHIRef SourceTexture;
+	FTextureRHIRef DestTexture;
+	FGPUFenceRHIRef Fence;
+};
+
+class FWebNativeAcquiredCriticalSection final
+{
+public:
+	explicit FWebNativeAcquiredCriticalSection(FCriticalSection& InCriticalSection)
+		: CriticalSection(InCriticalSection)
+	{
+	}
+
+	~FWebNativeAcquiredCriticalSection()
+	{
+		CriticalSection.Unlock();
+	}
+
+	FWebNativeAcquiredCriticalSection(const FWebNativeAcquiredCriticalSection&) = delete;
+	FWebNativeAcquiredCriticalSection& operator=(const FWebNativeAcquiredCriticalSection&) = delete;
+
+private:
+	FCriticalSection& CriticalSection;
+};
+
+TAtomic<bool> GWebNativeD3D12SubmissionPoisoned{ false };
+TAtomic<bool> GWebNativeD3D12AlphaReadbackDisabled{ false };
+FCriticalSection GWebNativeD3D12CopySerial;
+FCriticalSection GWebNativeD3D12QuarantineLock;
+
+// Intentionally allocated once and never destructed.  If the GPU stops, the
+// single in-flight CEF resource must remain alive until process teardown.  A
+// normal static TSharedPtr would release RHI resources after RHI shutdown;
+// leaking this one failure-only slot is both bounded and safer.
+TSharedPtr<FWebNativeD3D12CopySubmission, ESPMode::ThreadSafe>& GetD3D12CopyQuarantine()
+{
+	static TSharedPtr<FWebNativeD3D12CopySubmission, ESPMode::ThreadSafe>* Quarantine =
+		new TSharedPtr<FWebNativeD3D12CopySubmission, ESPMode::ThreadSafe>();
+	return *Quarantine;
+}
+
+TSharedPtr<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe>& GetD3D12AlphaQuarantine()
+{
+	static TSharedPtr<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe>* Quarantine =
+		new TSharedPtr<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe>();
+	return *Quarantine;
+}
+
+bool TryAcquireD3D12CopySlot(double DeadlineSeconds)
+{
+	do
+	{
+		if (GWebNativeD3D12SubmissionPoisoned.Load())
+		{
+			return false;
+		}
+		if (GWebNativeD3D12CopySerial.TryLock())
+		{
+			return true;
+		}
+		FPlatformProcess::SleepNoStats(GWebNativeD3D12WaitSleepSeconds);
+	}
+	while (FPlatformTime::Seconds() < DeadlineSeconds);
+
+	return false;
+}
+
+bool IsD3D12FenceComplete(const FGPUFenceRHIRef& Fence)
+{
+	return Fence.IsValid()
+		&& Fence->NumPendingWriteCommands.GetValue() == 0
+		&& Fence->Poll();
+}
+
+void PoisonD3D12Submissions(
+	const TCHAR* Reason,
+	const TSharedPtr<FWebNativeD3D12CopySubmission, ESPMode::ThreadSafe>& Submission = nullptr)
+{
+	const bool bAlreadyPoisoned = GWebNativeD3D12SubmissionPoisoned.Load();
+	GWebNativeD3D12SubmissionPoisoned.Store(true);
+
+	if (Submission.IsValid())
+	{
+		FScopeLock QuarantineGuard(&GWebNativeD3D12QuarantineLock);
+		TSharedPtr<FWebNativeD3D12CopySubmission, ESPMode::ThreadSafe>& Quarantine = GetD3D12CopyQuarantine();
+		if (!Quarantine.IsValid())
+		{
+			Quarantine = Submission;
+		}
+	}
+
+	if (!bAlreadyPoisoned)
+	{
+		UE_LOG(LogWebNative, Error,
+			TEXT("WebNativeBrowser: D3D12 accelerated-paint submissions disabled for this process: %s. Further GPU frames will be rejected to prevent queue and memory growth."),
+			Reason);
+	}
+}
+
+void QuarantineD3D12AlphaSubmission(
+	const TSharedPtr<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe>& Submission)
+{
+	if (!Submission.IsValid())
+	{
+		return;
+	}
+
+	FScopeLock QuarantineGuard(&GWebNativeD3D12QuarantineLock);
+	TSharedPtr<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe>& Quarantine = GetD3D12AlphaQuarantine();
+	if (!Quarantine.IsValid())
+	{
+		Quarantine = Submission;
+	}
+}
+
 TComPtr<IDXGIAdapter> GetDXGIAdapterFromRHI()
 {
 	TComPtr<IDXGIAdapter> DXGIAdapter;
@@ -259,19 +420,6 @@ FWebNativeBrowserRHIHelper::~FWebNativeBrowserRHIHelper()
 	}
 	SlateTextureHandles.Reset();
 
-#if PLATFORM_WINDOWS
-	if (D3D12CopyFenceEvent)
-	{
-		CloseHandle(D3D12CopyFenceEvent);
-		D3D12CopyFenceEvent = nullptr;
-	}
-	if (D3D12ReadbackFenceEvent)
-	{
-		CloseHandle(D3D12ReadbackFenceEvent);
-		D3D12ReadbackFenceEvent = nullptr;
-	}
-#endif
-
 #if PLATFORM_LINUX
 	// Old-engine queue submissions are deferred through the render/RHI command
 	// lists. Drain those lambdas before destroying the private command pool.
@@ -311,7 +459,8 @@ bool FWebNativeBrowserRHIHelper::IsSupported()
 	}
 
 	const ERHIInterfaceType RHIType = GDynamicRHI->GetInterfaceType();
-	return RHIType == ERHIInterfaceType::D3D11 || RHIType == ERHIInterfaceType::D3D12;
+	return RHIType == ERHIInterfaceType::D3D11
+		|| (RHIType == ERHIInterfaceType::D3D12 && !GWebNativeD3D12SubmissionPoisoned.Load());
 #elif PLATFORM_LINUX
 	if (!GDynamicRHI || GIsAutomationTesting || GIsBuildMachine)
 	{
@@ -765,7 +914,7 @@ uint64 FWebNativeBrowserRHIHelper::GetRHIAdapterLuid()
 bool FWebNativeBrowserRHIHelper::IsReady() const
 {
 #if PLATFORM_WINDOWS
-	if (bD3DDeviceRemoved)
+	if (bD3DDeviceRemoved.Load())
 	{
 		return false;
 	}
@@ -773,7 +922,8 @@ bool FWebNativeBrowserRHIHelper::IsReady() const
 	const ERHIInterfaceType RHIType = GDynamicRHI ? GDynamicRHI->GetInterfaceType() : ERHIInterfaceType::Hidden;
 	// D3D11 device is created lazily in CopySharedTextureSync; IsReady just
 	// validates the RHI type so the constructor enables GPU mode immediately.
-	return RHIType == ERHIInterfaceType::D3D11 || RHIType == ERHIInterfaceType::D3D12;
+	return RHIType == ERHIInterfaceType::D3D11
+		|| (RHIType == ERHIInterfaceType::D3D12 && !GWebNativeD3D12SubmissionPoisoned.Load());
 #elif PLATFORM_LINUX
 	return bVulkanInitialized;
 #else
@@ -790,13 +940,12 @@ FSlateTexture2DRHIRef* FWebNativeBrowserRHIHelper::CreateTexture(const FIntPoint
 	}
 
 #if PLATFORM_WINDOWS
-	// Both D3D11 and D3D12 need the Shared flag, but for different reasons:
-	// - D3D11: IDXGIResource::GetSharedHandle requires D3D11_RESOURCE_MISC_SHARED.
-	// - D3D12: UE's D3D12 RHI maps TexCreate_Shared to D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
-	//          and D3D12_HEAP_FLAG_SHARED, which is required for ID3D12Device::CreateSharedHandle.
+	// The D3D11 bridge opens the destination through a shared handle. D3D12 now
+	// copies entirely through UE's RHI, so its destination remains an ordinary UE
+	// texture and does not need a shared heap or simultaneous-access flag.
 	const ERHIInterfaceType RHIType = GDynamicRHI ? GDynamicRHI->GetInterfaceType() : ERHIInterfaceType::Hidden;
 	ETextureCreateFlags Flags = ETextureCreateFlags::RenderTargetable | ETextureCreateFlags::SRGB;
-	if (RHIType == ERHIInterfaceType::D3D11 || RHIType == ERHIInterfaceType::D3D12)
+	if (RHIType == ERHIInterfaceType::D3D11)
 	{
 		Flags |= ETextureCreateFlags::Shared;
 	}
@@ -1004,8 +1153,8 @@ bool FWebNativeBrowserRHIHelper::EnsureShareable(FSlateTexture2DRHIRef* SlateTex
 
 // ---------- CEF shared handle duplication ----------
 // CEF recycles shared-texture NT handles when OnAcceleratedPaint returns.
-// DuplicateHandle keeps the kernel object alive after the callback returns,
-// so OpenSharedHandle on the RHI thread still sees a valid resource.
+// DuplicateHandle keeps the kernel object alive for the complete bounded copy
+// operation, including any UE render/RHI work submitted before returning.
 
 void* FWebNativeBrowserRHIHelper::DuplicateSharedHandle(void* SourceHandle)
 {
@@ -1043,57 +1192,84 @@ void FWebNativeBrowserRHIHelper::CloseSharedHandle(void* Handle)
 
 bool FWebNativeBrowserRHIHelper::CopySharedTextureSync(FSlateTexture2DRHIRef* SlateTexture, void* SharedHandle, const FIntRect& DirtyRect)
 {
-	if (!SharedHandle || !EnsureShareable(SlateTexture))
+	if (!SharedHandle || !SlateTexture)
 	{
 		return false;
 	}
 
 	const ERHIInterfaceType RHIType = GDynamicRHI ? GDynamicRHI->GetInterfaceType() : ERHIInterfaceType::Hidden;
-
-	if (bD3DDeviceRemoved)
+	if (RHIType != ERHIInterfaceType::D3D12 && !EnsureShareable(SlateTexture))
 	{
 		return false;
 	}
 
-	// ── D3D12 RHI: pure D3D12 path (no D3D11 device) ──────────────────────
-	// Opens CEF's D3D11 shared handle directly on UE's D3D12 device via
-	// OpenSharedHandle, copies with a private command list on UE's queue,
-	// and fence-waits for completion. This avoids creating a private D3D11
-	// device which destabilises GPU memory on RTX 5080 / Blackwell.
+	if (bD3DDeviceRemoved.Load())
+	{
+		return false;
+	}
+
+	// D3D12 RHI: wrap CEF's resource with the public UE RHI and let UE own
+	// command-list submission, resource-state tracking and queue ordering.
 	if (RHIType == ERHIInterfaceType::D3D12)
 	{
+		if (GWebNativeD3D12SubmissionPoisoned.Load())
+		{
+			bD3DDeviceRemoved.Store(true);
+			return false;
+		}
+
 		ID3D12DynamicRHI* D3D12RHI = GetID3D12DynamicRHI();
 		if (!D3D12RHI)
 		{
 			return false;
 		}
 		ID3D12Device* D3D12Device = WebNativeRHICompat::GetD3D12PrimaryDevice(D3D12RHI);
-		ID3D12CommandQueue* D3D12Queue = D3D12RHI->RHIGetCommandQueue();
-		if (!D3D12Device || !D3D12Queue)
+		if (!D3D12Device)
 		{
 			return false;
 		}
 
-		FTextureRHIRef DestTextureRef = SlateTexture->GetRHIRef();
+		auto DestTextureRef = SlateTexture->GetRHIRef();
 		if (!DestTextureRef.IsValid())
 		{
 			return false;
 		}
-		ID3D12Resource* DestResource = D3D12RHI->RHIGetResource(DestTextureRef.GetReference());
-		if (!DestResource)
+
+		const double DeadlineSeconds = FPlatformTime::Seconds() + GWebNativeD3D12CopyTimeoutSeconds;
+		if (!TryAcquireD3D12CopySlot(DeadlineSeconds))
 		{
+			PoisonD3D12Submissions(TEXT("timed out waiting for the bounded D3D12 copy slot"));
+			bD3DDeviceRemoved.Store(true);
+			return false;
+		}
+		FWebNativeAcquiredCriticalSection CopySlotGuard(GWebNativeD3D12CopySerial);
+
+		// Another WebView may have poisoned the queue immediately before this
+		// thread acquired the serial slot.
+		if (GWebNativeD3D12SubmissionPoisoned.Load())
+		{
+			bD3DDeviceRemoved.Store(true);
 			return false;
 		}
 
-		// Open CEF's D3D11 shared handle as a D3D12 resource.
+		// Opening the NT handle is safe on the CEF callback thread.  Creating
+		// the FRHI wrapper is deliberately deferred to the render command.
 		TComPtr<ID3D12Resource> CefResource;
 		HRESULT OpenHr = D3D12Device->OpenSharedHandle(static_cast<HANDLE>(SharedHandle), IID_PPV_ARGS(&CefResource));
 		if (FAILED(OpenHr))
 		{
+			const HRESULT RemovedReason = D3D12Device->GetDeviceRemovedReason();
+			if (FAILED(RemovedReason))
+			{
+				PoisonD3D12Submissions(TEXT("D3D12 device was removed while opening a CEF shared texture"));
+				bD3DDeviceRemoved.Store(true);
+			}
 			if (!bLoggedCefSharedTextureOpenFailure)
 			{
 				bLoggedCefSharedTextureOpenFailure = true;
-				UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: D3D12 OpenSharedHandle failed: 0x%08x"), OpenHr);
+				UE_LOG(LogWebNative, Warning,
+					TEXT("WebNativeBrowser: D3D12 OpenSharedHandle failed: 0x%08x (removed reason 0x%08x)"),
+					OpenHr, RemovedReason);
 			}
 			return false;
 		}
@@ -1101,106 +1277,127 @@ bool FWebNativeBrowserRHIHelper::CopySharedTextureSync(FSlateTexture2DRHIRef* Sl
 		const D3D12_RESOURCE_DESC SrcDesc = CefResource->GetDesc();
 		const int32 SrcWidth = static_cast<int32>(SrcDesc.Width);
 		const int32 SrcHeight = static_cast<int32>(SrcDesc.Height);
+		const FIntVector DestSize = DestTextureRef->GetSizeXYZ();
 
 		const int32 CopyLeft = FMath::Max(0, DirtyRect.Min.X);
 		const int32 CopyTop = FMath::Max(0, DirtyRect.Min.Y);
-		const int32 CopyRight = FMath::Min(SrcWidth, DirtyRect.Max.X);
-		const int32 CopyBottom = FMath::Min(SrcHeight, DirtyRect.Max.Y);
+		const int32 CopyRight = FMath::Min3(SrcWidth, DestSize.X, FMath::Max(0, DirtyRect.Max.X));
+		const int32 CopyBottom = FMath::Min3(SrcHeight, DestSize.Y, FMath::Max(0, DirtyRect.Max.Y));
 		if (CopyRight <= CopyLeft || CopyBottom <= CopyTop)
 		{
 			return false;
 		}
 
-		// Ensure cached allocator / fence / command list exist.
-		if (!D3D12CopyAllocator.IsValid())
+		TSharedRef<FWebNativeD3D12CopySubmission, ESPMode::ThreadSafe> Submission =
+			MakeShared<FWebNativeD3D12CopySubmission, ESPMode::ThreadSafe>();
+		Submission->SourceResource = CefResource;
+		Submission->DestTexture = DestTextureRef;
+
+		const FRHICopyTextureInfo CopyInfo = [&]()
 		{
-			D3D12Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&D3D12CopyAllocator));
-		}
-		if (!D3D12CopyFence.IsValid())
+			FRHICopyTextureInfo Info;
+			Info.SourcePosition = FIntVector(CopyLeft, CopyTop, 0);
+			Info.DestPosition = FIntVector(CopyLeft, CopyTop, 0);
+			Info.Size = FIntVector(CopyRight - CopyLeft, CopyBottom - CopyTop, 1);
+			return Info;
+		}();
+
+		ENQUEUE_RENDER_COMMAND(WebNativeBrowserD3D12RHICopy)(
+			[Submission, D3D12RHI, CopyInfo](FRHICommandListImmediate& RHICmdList)
+			{
+				{
+					FScopeLock StateGuard(&Submission->Lock);
+					if (Submission->Phase == EWebNativeD3D12SubmissionPhase::Cancelled)
+					{
+						return;
+					}
+					Submission->Phase = EWebNativeD3D12SubmissionPhase::Recording;
+				}
+
+				// `auto` is required here: UE5.1 returns FTexture2DRHIRef while
+				// UE5.8 returns FTextureRHIRef from this public interface.
+				auto SourceTextureRef = D3D12RHI->RHICreateTexture2DFromResource(
+					PF_B8G8R8A8,
+					ETextureCreateFlags::Shared,
+					FClearValueBinding::None,
+					Submission->SourceResource.Get());
+				FGPUFenceRHIRef CopyFence = RHICreateGPUFence(TEXT("WebNativeBrowserD3D12CopyFence"));
+				if (!SourceTextureRef.IsValid() || !CopyFence.IsValid() || !Submission->DestTexture.IsValid())
+				{
+					FScopeLock StateGuard(&Submission->Lock);
+					Submission->Phase = EWebNativeD3D12SubmissionPhase::Failed;
+					return;
+				}
+
+				{
+					FScopeLock StateGuard(&Submission->Lock);
+					Submission->SourceTexture = SourceTextureRef;
+					Submission->Fence = CopyFence;
+				}
+
+				// D3D12RHI::RHICopyTexture uses scoped RHI resource barriers and
+				// restores the external source and Slate destination states.
+				RHICmdList.CopyTexture(
+					SourceTextureRef.GetReference(),
+					Submission->DestTexture.GetReference(),
+					CopyInfo);
+				RHICmdList.WriteGPUFence(CopyFence);
+				RHICmdList.ImmediateFlush(EImmediateFlushType::DispatchToRHIThread);
+
+				FScopeLock StateGuard(&Submission->Lock);
+				Submission->Phase = EWebNativeD3D12SubmissionPhase::Submitted;
+			});
+
+		for (;;)
 		{
-			D3D12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&D3D12CopyFence));
+			EWebNativeD3D12SubmissionPhase Phase;
+			FGPUFenceRHIRef Fence;
+			{
+				FScopeLock StateGuard(&Submission->Lock);
+				Phase = Submission->Phase;
+				Fence = Submission->Fence;
+			}
+
+			if (Phase == EWebNativeD3D12SubmissionPhase::Failed
+				|| Phase == EWebNativeD3D12SubmissionPhase::Cancelled)
+			{
+				return false;
+			}
+			if (Phase == EWebNativeD3D12SubmissionPhase::Submitted && IsD3D12FenceComplete(Fence))
+			{
+				FScopeLock StateGuard(&Submission->Lock);
+				Submission->Phase = EWebNativeD3D12SubmissionPhase::Complete;
+				return true;
+			}
+
+			if (FPlatformTime::Seconds() >= DeadlineSeconds)
+			{
+				bool bCancelledBeforeRecording = false;
+				{
+					FScopeLock StateGuard(&Submission->Lock);
+					if (Submission->Phase == EWebNativeD3D12SubmissionPhase::Pending)
+					{
+						Submission->Phase = EWebNativeD3D12SubmissionPhase::Cancelled;
+						bCancelledBeforeRecording = true;
+					}
+				}
+
+				if (bCancelledBeforeRecording)
+				{
+					PoisonD3D12Submissions(TEXT("render thread did not accept the CEF texture copy within the bounded wait"));
+				}
+				else
+				{
+					PoisonD3D12Submissions(
+						TEXT("CEF texture copy GPU fence timed out"),
+						Submission);
+				}
+				bD3DDeviceRemoved.Store(true);
+				return false;
+			}
+
+			FPlatformProcess::SleepNoStats(GWebNativeD3D12WaitSleepSeconds);
 		}
-		if (!D3D12CopyFenceEvent)
-		{
-			D3D12CopyFenceEvent = CreateEvent(nullptr, false, false, nullptr);
-		}
-		if (!D3D12CopyCmdList.IsValid())
-		{
-			D3D12Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12CopyAllocator.Get(), nullptr, IID_PPV_ARGS(&D3D12CopyCmdList));
-			// Command list is created in open state; close it so Reset works next frame.
-			D3D12CopyCmdList->Close();
-		}
-		if (!D3D12CopyAllocator.IsValid() || !D3D12CopyFence.IsValid() || !D3D12CopyFenceEvent || !D3D12CopyCmdList.IsValid())
-		{
-			return false;
-		}
-
-		// Wait for our *previous* copy command to complete before reusing the allocator.
-		// We do NOT wait for the entire UE queue — the dest texture has
-		// ALLOW_SIMULTANEOUS_ACCESS and decays to COMMON, so our barrier is safe.
-		if (D3D12CopyFence->GetCompletedValue() < D3D12CopyFenceValue)
-		{
-			D3D12CopyFence->SetEventOnCompletion(D3D12CopyFenceValue, D3D12CopyFenceEvent);
-			WaitForSingleObject(D3D12CopyFenceEvent, INFINITE);
-		}
-
-		// Reset allocator + command list for this frame's copy.
-		D3D12CopyAllocator->Reset();
-		D3D12CopyCmdList->Reset(D3D12CopyAllocator.Get(), nullptr);
-
-		// COMMON → COPY_DEST (dest has ALLOW_SIMULTANEOUS_ACCESS, decays to COMMON)
-		D3D12_RESOURCE_BARRIER Barrier = {};
-		Barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-		Barrier.Transition.pResource = DestResource;
-		Barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-		Barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
-		Barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-		D3D12CopyCmdList->ResourceBarrier(1, &Barrier);
-
-		// Copy (CEF resource is in COMMON state, implicitly promoted to COPY_SOURCE)
-		D3D12_TEXTURE_COPY_LOCATION SrcLoc = {};
-		SrcLoc.pResource = CefResource.Get();
-		SrcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-		SrcLoc.SubresourceIndex = 0;
-
-		D3D12_TEXTURE_COPY_LOCATION DstLoc = {};
-		DstLoc.pResource = DestResource;
-		DstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-		DstLoc.SubresourceIndex = 0;
-
-		D3D12_BOX SrcBox = {};
-		SrcBox.left = CopyLeft;
-		SrcBox.top = CopyTop;
-		SrcBox.right = CopyRight;
-		SrcBox.bottom = CopyBottom;
-		SrcBox.front = 0;
-		SrcBox.back = 1;
-
-		D3D12CopyCmdList->CopyTextureRegion(&DstLoc, CopyLeft, CopyTop, 0, &SrcLoc, &SrcBox);
-
-		// COPY_DEST → COMMON (will decay; UE promotes on next access)
-		Barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-		Barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-		D3D12CopyCmdList->ResourceBarrier(1, &Barrier);
-
-		D3D12CopyCmdList->Close();
-
-		// Execute on UE's command queue.
-		ID3D12CommandList* Lists[] = { D3D12CopyCmdList.Get() };
-		D3D12Queue->ExecuteCommandLists(1, Lists);
-
-		// Signal and wait for *our* copy to complete (needed before CefResource
-		// is released by TComPtr when this function returns).
-		++D3D12CopyFenceValue;
-		D3D12Queue->Signal(D3D12CopyFence.Get(), D3D12CopyFenceValue);
-		// Non-blocking check first; only wait if needed
-		if (D3D12CopyFence->GetCompletedValue() < D3D12CopyFenceValue)
-		{
-			D3D12CopyFence->SetEventOnCompletion(D3D12CopyFenceValue, D3D12CopyFenceEvent);
-			WaitForSingleObject(D3D12CopyFenceEvent, INFINITE);
-		}
-
-		return true;
 	}
 
 	// ── D3D11 RHI: private D3D11 device bridge path ───────────────────────
@@ -1278,25 +1475,60 @@ bool FWebNativeBrowserRHIHelper::CopySharedTextureSync(FSlateTexture2DRHIRef* Sl
 		return false;
 	}
 
-	D3D11DeviceContext->CopySubresourceRegion(
-		DestinationTexture.Get(), 0, SourceBox.left, SourceBox.top, 0,
-		SourceTexture.Get(), 0, &SourceBox);
-
-	D3D11DeviceContext->Flush();
-
+	// The completion query must exist before the copy is submitted. If query
+	// creation fails we cannot prove that CEF's source resource is no longer in
+	// use before the callback returns, so reject the frame without submitting.
 	if (!D3D11CopySyncQuery.IsValid())
 	{
 		D3D11_QUERY_DESC QueryDesc = {};
 		QueryDesc.Query = D3D11_QUERY_EVENT;
 		QueryDesc.MiscFlags = 0;
-		D3D11Device->CreateQuery(&QueryDesc, &D3D11CopySyncQuery);
-	}
-	if (D3D11CopySyncQuery.IsValid())
-	{
-		D3D11DeviceContext->End(D3D11CopySyncQuery.Get());
-		BOOL bQueryDone = false;
-		while (D3D11DeviceContext->GetData(D3D11CopySyncQuery.Get(), &bQueryDone, sizeof(BOOL), 0) == S_FALSE)
+		const HRESULT QueryCreateHr = D3D11Device->CreateQuery(&QueryDesc, &D3D11CopySyncQuery);
+		if (FAILED(QueryCreateHr) || !D3D11CopySyncQuery.IsValid())
 		{
+			UE_LOG(LogWebNative, Error,
+				TEXT("WebNativeBrowser: failed to create D3D11 accelerated-paint completion query: 0x%08x."),
+				QueryCreateHr);
+			return false;
+		}
+	}
+
+	D3D11DeviceContext->CopySubresourceRegion(
+		DestinationTexture.Get(), 0, SourceBox.left, SourceBox.top, 0,
+		SourceTexture.Get(), 0, &SourceBox);
+	D3D11DeviceContext->End(D3D11CopySyncQuery.Get());
+	D3D11DeviceContext->Flush();
+
+	{
+		BOOL bQueryDone = false;
+		HRESULT QueryHr = S_FALSE;
+		const double QueryDeadlineSeconds = FPlatformTime::Seconds() + GWebNativeD3D12CopyTimeoutSeconds;
+		do
+		{
+			QueryHr = D3D11DeviceContext->GetData(D3D11CopySyncQuery.Get(), &bQueryDone, sizeof(BOOL), 0);
+			if (QueryHr == S_OK && bQueryDone)
+			{
+				break;
+			}
+			if (FAILED(QueryHr))
+			{
+				break;
+			}
+			FPlatformProcess::SleepNoStats(GWebNativeD3D12WaitSleepSeconds);
+		}
+		while (FPlatformTime::Seconds() < QueryDeadlineSeconds);
+
+		if (QueryHr != S_OK || !bQueryDone)
+		{
+			const HRESULT RemovedReason = D3D11Device->GetDeviceRemovedReason();
+			// Fail-stop even if GetDeviceRemovedReason still reports S_OK. Once the
+			// bounded wait expires, returning CEF's resource while another private
+			// copy is submitted would be unsafe and could grow driver work queues.
+			bD3DDeviceRemoved.Store(true);
+			UE_LOG(LogWebNative, Error,
+				TEXT("WebNativeBrowser: D3D11 accelerated-paint copy did not complete within the bounded wait (query=0x%08x, removed=0x%08x)."),
+				QueryHr, RemovedReason);
+			return false;
 		}
 	}
 
@@ -2509,39 +2741,37 @@ void FWebNativeBrowserRHIHelper::ProcessAsyncDmaBufCleanup()
 #endif // PLATFORM_LINUX && WN_USE_VULKAN_DMABUF
 
 #if PLATFORM_WINDOWS
-// D3D12-native alpha readback: copies a small BGRA region from the UE Slate
-// texture into a READBACK buffer via a private command list on UE's D3D12 queue.
-// This avoids creating a D3D11 device (which causes cross-device page faults on
-// pure-D3D12 textures) and uses an independent allocator/fence/command list so
-// it never races with the copy path submitted from the CEF IPC thread.
-bool FWebNativeBrowserRHIHelper::ReadTextureAlphaD3D12(FSlateTexture2DRHIRef* SlateTexture, int32 X, int32 Y, int32 SampleBlockSize, uint8& OutMaxAlpha)
+// D3D12 alpha readback through UE's RHI.  The readback texture is only as large
+// as the requested hit-test block (at most 16x16), and both GPU and render-thread
+// waits are bounded.
+#if 0 // Replaced below by the non-blocking single-slot state machine.
+bool FWebNativeBrowserRHIHelper::ReadTextureAlphaD3D12LegacyDisabled(FSlateTexture2DRHIRef* SlateTexture, int32 X, int32 Y, int32 SampleBlockSize, uint8& OutMaxAlpha, bool bBlocking)
 {
-	ID3D12DynamicRHI* D3D12RHI = GetID3D12DynamicRHI();
-	if (!D3D12RHI)
-	{
-		return false;
-	}
-	ID3D12Device* D3D12Device = WebNativeRHICompat::GetD3D12PrimaryDevice(D3D12RHI);
-	ID3D12CommandQueue* D3D12Queue = D3D12RHI->RHIGetCommandQueue();
-	if (!D3D12Device || !D3D12Queue)
+	// The per-frame hover prefetch is explicitly non-blocking. Until this path
+	// has a persistent asynchronous readback slot, do not enqueue a synchronous
+	// GPU/RenderThread round-trip for it. Mouse-down/touch-down callers request
+	// an accurate bounded readback by passing bBlocking=true.
+	if (!bBlocking)
 	{
 		return false;
 	}
 
-	FTextureRHIRef TextureRef = SlateTexture->GetRHIRef();
+	if (bD3DDeviceRemoved.Load()
+		|| GWebNativeD3D12AlphaReadbackDisabled.Load()
+		|| GWebNativeD3D12SubmissionPoisoned.Load())
+	{
+		return false;
+	}
+
+	auto TextureRef = SlateTexture->GetRHIRef();
 	if (!TextureRef.IsValid())
 	{
 		return false;
 	}
-	ID3D12Resource* SourceResource = D3D12RHI->RHIGetResource(TextureRef.GetReference());
-	if (!SourceResource)
-	{
-		return false;
-	}
 
-	const D3D12_RESOURCE_DESC SrcDesc = SourceResource->GetDesc();
-	const int32 SrcWidth = static_cast<int32>(SrcDesc.Width);
-	const int32 SrcHeight = static_cast<int32>(SrcDesc.Height);
+	const FIntVector SourceSize = TextureRef->GetSizeXYZ();
+	const int32 SrcWidth = SourceSize.X;
+	const int32 SrcHeight = SourceSize.Y;
 	if (SrcWidth <= 0 || SrcHeight <= 0)
 	{
 		return false;
@@ -2560,167 +2790,503 @@ bool FWebNativeBrowserRHIHelper::ReadTextureAlphaD3D12(FSlateTexture2DRHIRef* Sl
 		return false;
 	}
 
-	// BGRA8 = 4 bytes/pixel. D3D12 requires buffer row pitch to be 256-byte aligned
-	// (D3D12_TEXTURE_DATA_PITCH_ALIGNMENT). Worst case 16x16 -> 256 * 16 = 4096 bytes.
-	const UINT BytesPerPixel = 4;
-	const UINT RowPitch = static_cast<UINT>(AlignArbitrary(static_cast<uint32>(RegionWidth * BytesPerPixel), D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-	const UINT64 ReadbackBufferSize = static_cast<UINT64>(RowPitch) * static_cast<UINT64>(RegionHeight);
-
-	// Lazily create one fixed-size readback buffer (reused across calls).
-	if (!D3D12ReadbackBuffer.IsValid())
+	const double CopyDeadlineSeconds = FPlatformTime::Seconds() + GWebNativeD3D12AlphaTimeoutSeconds;
+	if (!TryAcquireD3D12AlphaSlot(CopyDeadlineSeconds))
 	{
-		D3D12_HEAP_PROPERTIES HeapProps = {};
-		HeapProps.Type = D3D12_HEAP_TYPE_READBACK;
-		HeapProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-		HeapProps.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-		HeapProps.CreationNodeMask = 1;
-		HeapProps.VisibleNodeMask = 1;
+		GWebNativeD3D12AlphaReadbackDisabled.Store(true);
+		return false;
+	}
+	FWebNativeAcquiredCriticalSection AlphaSlotGuard(GWebNativeD3D12AlphaSerial);
 
-		D3D12_RESOURCE_DESC BufferDesc = {};
-		BufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-		BufferDesc.Alignment = 0;
-		BufferDesc.Width = 4096; // enough for 16x16 BGRA with 256-byte row alignment
-		BufferDesc.Height = 1;
-		BufferDesc.DepthOrArraySize = 1;
-		BufferDesc.MipLevels = 1;
-		BufferDesc.Format = DXGI_FORMAT_UNKNOWN;
-		BufferDesc.SampleDesc.Count = 1;
-		BufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-		BufferDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+	if (GWebNativeD3D12SubmissionPoisoned.Load()
+		|| GWebNativeD3D12AlphaReadbackDisabled.Load())
+	{
+		return false;
+	}
 
-		if (FAILED(D3D12Device->CreateCommittedResource(
-				&HeapProps, D3D12_HEAP_FLAG_NONE, &BufferDesc,
-				D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-				IID_PPV_ARGS(&D3D12ReadbackBuffer))))
+	TSharedRef<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe> Submission =
+		MakeShared<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe>();
+	Submission->SourceTexture = TextureRef;
+	Submission->RegionWidth = RegionWidth;
+	Submission->RegionHeight = RegionHeight;
+
+	ENQUEUE_RENDER_COMMAND(WebNativeBrowserD3D12AlphaCopy)(
+		[Submission, Left, Top](FRHICommandListImmediate& RHICmdList)
+		{
+			{
+				FScopeLock StateGuard(&Submission->Lock);
+				if (Submission->Phase == EWebNativeD3D12SubmissionPhase::Cancelled)
+				{
+					return;
+				}
+				Submission->Phase = EWebNativeD3D12SubmissionPhase::Recording;
+			}
+
+			const FRHITextureCreateDesc ReadbackDesc = FRHITextureCreateDesc::Create2D(
+				TEXT("WebNativeBrowserAlphaReadback"),
+				Submission->RegionWidth,
+				Submission->RegionHeight,
+				Submission->SourceTexture->GetFormat())
+				.SetFlags(ETextureCreateFlags::CPUReadback | ETextureCreateFlags::HideInVisualizeTexture)
+				.SetInitialState(ERHIAccess::CopyDest);
+			FTextureRHIRef ReadbackTexture = RHICreateTexture(ReadbackDesc);
+			FGPUFenceRHIRef ReadbackFence = RHICreateGPUFence(TEXT("WebNativeBrowserD3D12AlphaFence"));
+			if (!ReadbackTexture.IsValid() || !ReadbackFence.IsValid())
+			{
+				FScopeLock StateGuard(&Submission->Lock);
+				Submission->Phase = EWebNativeD3D12SubmissionPhase::Failed;
+				return;
+			}
+
+			{
+				FScopeLock StateGuard(&Submission->Lock);
+				Submission->ReadbackTexture = ReadbackTexture;
+				Submission->Fence = ReadbackFence;
+			}
+
+			FRHICopyTextureInfo CopyInfo;
+			CopyInfo.SourcePosition = FIntVector(Left, Top, 0);
+			CopyInfo.DestPosition = FIntVector::ZeroValue;
+			CopyInfo.Size = FIntVector(Submission->RegionWidth, Submission->RegionHeight, 1);
+			RHICmdList.CopyTexture(
+				Submission->SourceTexture.GetReference(),
+				ReadbackTexture.GetReference(),
+				CopyInfo);
+			RHICmdList.WriteGPUFence(ReadbackFence);
+			RHICmdList.ImmediateFlush(EImmediateFlushType::DispatchToRHIThread);
+
+			FScopeLock StateGuard(&Submission->Lock);
+			Submission->Phase = EWebNativeD3D12SubmissionPhase::Submitted;
+		});
+
+	bool bCopyReady = false;
+	while (FPlatformTime::Seconds() < CopyDeadlineSeconds)
+	{
+		EWebNativeD3D12SubmissionPhase Phase;
+		FGPUFenceRHIRef Fence;
+		{
+			FScopeLock StateGuard(&Submission->Lock);
+			Phase = Submission->Phase;
+			Fence = Submission->Fence;
+		}
+
+		if (Phase == EWebNativeD3D12SubmissionPhase::Failed
+			|| Phase == EWebNativeD3D12SubmissionPhase::Cancelled)
+		{
+			GWebNativeD3D12AlphaReadbackDisabled.Store(true);
+			return false;
+		}
+		if (Phase == EWebNativeD3D12SubmissionPhase::Submitted && IsD3D12FenceComplete(Fence))
+		{
+			bCopyReady = true;
+			break;
+		}
+
+		FPlatformProcess::SleepNoStats(GWebNativeD3D12WaitSleepSeconds);
+	}
+
+	if (!bCopyReady)
+	{
+		bool bCancelledBeforeRecording = false;
+		{
+			FScopeLock StateGuard(&Submission->Lock);
+			if (Submission->Phase == EWebNativeD3D12SubmissionPhase::Pending)
+			{
+				Submission->Phase = EWebNativeD3D12SubmissionPhase::Cancelled;
+				bCancelledBeforeRecording = true;
+			}
+		}
+
+		if (!bCancelledBeforeRecording)
+		{
+			QuarantineD3D12AlphaSubmission(Submission);
+			PoisonD3D12Submissions(TEXT("D3D12 alpha readback GPU fence timed out"));
+			bD3DDeviceRemoved.Store(true);
+		}
+		GWebNativeD3D12AlphaReadbackDisabled.Store(true);
+		return false;
+	}
+
+	{
+		FScopeLock StateGuard(&Submission->Lock);
+		Submission->Phase = EWebNativeD3D12SubmissionPhase::Recording;
+	}
+
+	ENQUEUE_RENDER_COMMAND(WebNativeBrowserD3D12AlphaMap)(
+		[Submission](FRHICommandListImmediate& RHICmdList)
+		{
+			void* MappedData = nullptr;
+			int32 MappedRowPitchPixels = 0;
+			int32 MappedHeight = 0;
+			RHICmdList.Transition(FRHITransitionInfo(
+				Submission->ReadbackTexture.GetReference(),
+				ERHIAccess::CopyDest,
+				ERHIAccess::CPURead));
+			RHICmdList.MapStagingSurface(
+				Submission->ReadbackTexture.GetReference(),
+				Submission->Fence.GetReference(),
+				MappedData,
+				MappedRowPitchPixels,
+				MappedHeight);
+
+			const bool bHasMappedData = MappedData != nullptr;
+			const bool bMapped = bHasMappedData
+				&& MappedRowPitchPixels >= Submission->RegionWidth
+				&& MappedHeight >= Submission->RegionHeight;
+			uint8 MaxAlpha = 0;
+			if (bMapped)
+			{
+				const uint8* MappedBytes = static_cast<const uint8*>(MappedData);
+				const int32 RowPitchBytes = MappedRowPitchPixels * 4;
+				for (int32 Row = 0; Row < Submission->RegionHeight; ++Row)
+				{
+					const uint8* RowData = MappedBytes + Row * RowPitchBytes;
+					for (int32 Col = 0; Col < Submission->RegionWidth; ++Col)
+					{
+						MaxAlpha = FMath::Max(MaxAlpha, RowData[Col * 4 + 3]);
+					}
+				}
+			}
+			if (bHasMappedData)
+			{
+				RHICmdList.UnmapStagingSurface(Submission->ReadbackTexture.GetReference());
+			}
+			RHICmdList.Transition(FRHITransitionInfo(
+				Submission->ReadbackTexture.GetReference(),
+				ERHIAccess::CPURead,
+				ERHIAccess::CopyDest));
+
+			FScopeLock StateGuard(&Submission->Lock);
+			Submission->MaxAlpha = MaxAlpha;
+			Submission->Phase = bMapped
+				? EWebNativeD3D12SubmissionPhase::Complete
+				: EWebNativeD3D12SubmissionPhase::Failed;
+		});
+
+	const double MapDeadlineSeconds = FPlatformTime::Seconds() + GWebNativeD3D12AlphaTimeoutSeconds;
+	while (FPlatformTime::Seconds() < MapDeadlineSeconds)
+	{
+		EWebNativeD3D12SubmissionPhase Phase;
+		uint8 MaxAlpha;
+		{
+			FScopeLock StateGuard(&Submission->Lock);
+			Phase = Submission->Phase;
+			MaxAlpha = Submission->MaxAlpha;
+		}
+
+		if (Phase == EWebNativeD3D12SubmissionPhase::Complete)
+		{
+			OutMaxAlpha = MaxAlpha;
+			return true;
+		}
+		if (Phase == EWebNativeD3D12SubmissionPhase::Failed)
+		{
+			GWebNativeD3D12AlphaReadbackDisabled.Store(true);
+			return false;
+		}
+
+		FPlatformProcess::SleepNoStats(GWebNativeD3D12WaitSleepSeconds);
+	}
+
+	// The GPU copy completed, so a delayed render-thread map is safe to finish
+	// later. Keep this single submission alive and disable further alpha
+	// readbacks so a blocked render thread cannot accumulate more work.
+	QuarantineD3D12AlphaSubmission(Submission);
+	GWebNativeD3D12AlphaReadbackDisabled.Store(true);
+	return false;
+}
+#endif
+
+bool FWebNativeBrowserRHIHelper::ReadTextureAlphaD3D12(FSlateTexture2DRHIRef* SlateTexture, int32 X, int32 Y, int32 SampleBlockSize, uint8& OutMaxAlpha, bool bBlocking)
+{
+	if (!SlateTexture || bD3DDeviceRemoved.Load()
+		|| GWebNativeD3D12SubmissionPoisoned.Load()
+		|| GWebNativeD3D12AlphaReadbackDisabled.Load())
+	{
+		return false;
+	}
+
+	auto TextureRef = SlateTexture->GetRHIRef();
+	if (!TextureRef.IsValid())
+	{
+		return false;
+	}
+
+	const FIntVector SourceSize = TextureRef->GetSizeXYZ();
+	if (SourceSize.X <= 0 || SourceSize.Y <= 0)
+	{
+		return false;
+	}
+
+	const int32 BlockSize = FMath::Clamp(SampleBlockSize, 1, 16);
+	const int32 HalfBlock = BlockSize / 2;
+	const int32 Left = FMath::Clamp(X - HalfBlock, 0, SourceSize.X - 1);
+	const int32 Top = FMath::Clamp(Y - HalfBlock, 0, SourceSize.Y - 1);
+	const int32 Right = FMath::Clamp(Left + BlockSize, Left + 1, SourceSize.X);
+	const int32 Bottom = FMath::Clamp(Top + BlockSize, Top + 1, SourceSize.Y);
+	const int32 RegionWidth = Right - Left;
+	const int32 RegionHeight = Bottom - Top;
+	const FIntPoint RequestedOrigin(Left, Top);
+	if (RegionWidth <= 0 || RegionHeight <= 0)
+	{
+		return false;
+	}
+
+	const double CallDeadlineSeconds = FPlatformTime::Seconds()
+		+ (GWebNativeD3D12AlphaTimeoutSeconds * 2.0);
+
+	for (;;)
+	{
+		if (GWebNativeD3D12AlphaReadbackDisabled.Load()
+			|| GWebNativeD3D12SubmissionPoisoned.Load())
+		{
+			return false;
+		}
+
+		TSharedPtr<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe> Submission = D3D12AlphaSubmission;
+		if (Submission.IsValid())
+		{
+			EWebNativeD3D12SubmissionPhase Phase;
+			FGPUFenceRHIRef Fence;
+			bool bMapQueued = false;
+			double StageStartSeconds = 0.0;
+			{
+				FScopeLock StateGuard(&Submission->Lock);
+				Phase = Submission->Phase;
+				Fence = Submission->Fence;
+				bMapQueued = Submission->bMapQueued;
+				StageStartSeconds = Submission->StageStartSeconds;
+			}
+
+			if (Phase == EWebNativeD3D12SubmissionPhase::Submitted
+				&& IsD3D12FenceComplete(Fence))
+			{
+				bool bQueueMap = false;
+				{
+					FScopeLock StateGuard(&Submission->Lock);
+					if (Submission->Phase == EWebNativeD3D12SubmissionPhase::Submitted
+						&& !Submission->bMapQueued)
+					{
+						Submission->Phase = EWebNativeD3D12SubmissionPhase::Recording;
+						Submission->bMapQueued = true;
+						Submission->StageStartSeconds = FPlatformTime::Seconds();
+						bQueueMap = true;
+					}
+				}
+
+				if (bQueueMap)
+				{
+					ENQUEUE_RENDER_COMMAND(WebNativeBrowserD3D12AlphaAsyncMap)(
+						[Submission](FRHICommandListImmediate& RHICmdList)
+						{
+							void* MappedData = nullptr;
+							int32 MappedRowPitchPixels = 0;
+							int32 MappedHeight = 0;
+							RHICmdList.Transition(FRHITransitionInfo(
+								Submission->ReadbackTexture.GetReference(),
+								ERHIAccess::CopyDest,
+								ERHIAccess::CPURead));
+							RHICmdList.MapStagingSurface(
+								Submission->ReadbackTexture.GetReference(),
+								Submission->Fence.GetReference(),
+								MappedData,
+								MappedRowPitchPixels,
+								MappedHeight);
+
+							const bool bHasMappedData = MappedData != nullptr;
+							const bool bMapped = bHasMappedData
+								&& MappedRowPitchPixels >= Submission->RegionWidth
+								&& MappedHeight >= Submission->RegionHeight;
+							uint8 MaxAlpha = 0;
+							if (bMapped)
+							{
+								const uint8* MappedBytes = static_cast<const uint8*>(MappedData);
+								const int32 RowPitchBytes = MappedRowPitchPixels * 4;
+								for (int32 Row = 0; Row < Submission->RegionHeight; ++Row)
+								{
+									const uint8* RowData = MappedBytes + Row * RowPitchBytes;
+									for (int32 Col = 0; Col < Submission->RegionWidth; ++Col)
+									{
+										MaxAlpha = FMath::Max(MaxAlpha, RowData[Col * 4 + 3]);
+									}
+								}
+							}
+							if (bHasMappedData)
+							{
+								RHICmdList.UnmapStagingSurface(Submission->ReadbackTexture.GetReference());
+							}
+							RHICmdList.Transition(FRHITransitionInfo(
+								Submission->ReadbackTexture.GetReference(),
+								ERHIAccess::CPURead,
+								ERHIAccess::CopyDest));
+
+							FScopeLock StateGuard(&Submission->Lock);
+							Submission->MaxAlpha = MaxAlpha;
+							Submission->Phase = bMapped
+								? EWebNativeD3D12SubmissionPhase::Complete
+								: EWebNativeD3D12SubmissionPhase::Failed;
+						});
+				}
+
+				Phase = EWebNativeD3D12SubmissionPhase::Recording;
+				bMapQueued = true;
+				StageStartSeconds = FPlatformTime::Seconds();
+			}
+
+			uint8 CompletedAlpha = 255;
+			FIntPoint CompletedOrigin = FIntPoint::ZeroValue;
+			int32 CompletedWidth = 0;
+			int32 CompletedHeight = 0;
+			FTextureRHIRef CompletedSource;
+			{
+				FScopeLock StateGuard(&Submission->Lock);
+				Phase = Submission->Phase;
+				CompletedAlpha = Submission->MaxAlpha;
+				CompletedOrigin = Submission->Origin;
+				CompletedWidth = Submission->RegionWidth;
+				CompletedHeight = Submission->RegionHeight;
+				CompletedSource = Submission->SourceTexture;
+				bMapQueued = Submission->bMapQueued;
+				StageStartSeconds = Submission->StageStartSeconds;
+			}
+
+			if (Phase == EWebNativeD3D12SubmissionPhase::Complete)
+			{
+				D3D12AlphaReusableTexture = Submission->ReadbackTexture;
+				D3D12AlphaSubmission.Reset();
+				if (CompletedSource.GetReference() == TextureRef.GetReference()
+					&& CompletedOrigin == RequestedOrigin
+					&& CompletedWidth == RegionWidth
+					&& CompletedHeight == RegionHeight)
+				{
+					OutMaxAlpha = CompletedAlpha;
+					return true;
+				}
+				continue;
+			}
+
+			if (Phase == EWebNativeD3D12SubmissionPhase::Failed
+				|| Phase == EWebNativeD3D12SubmissionPhase::Cancelled)
+			{
+				D3D12AlphaSubmission.Reset();
+				GWebNativeD3D12AlphaReadbackDisabled.Store(true);
+				return false;
+			}
+
+			const double NowSeconds = FPlatformTime::Seconds();
+			if ((StageStartSeconds > 0.0
+					&& NowSeconds - StageStartSeconds >= GWebNativeD3D12AlphaTimeoutSeconds)
+				|| (bBlocking && NowSeconds >= CallDeadlineSeconds))
+			{
+				bool bCancelledBeforeRecording = false;
+				{
+					FScopeLock StateGuard(&Submission->Lock);
+					if (Submission->Phase == EWebNativeD3D12SubmissionPhase::Pending)
+					{
+						Submission->Phase = EWebNativeD3D12SubmissionPhase::Cancelled;
+						bCancelledBeforeRecording = true;
+					}
+				}
+				if (!bCancelledBeforeRecording)
+				{
+					QuarantineD3D12AlphaSubmission(Submission);
+				}
+				GWebNativeD3D12AlphaReadbackDisabled.Store(true);
+				return false;
+			}
+
+			if (!bBlocking)
+			{
+				return false;
+			}
+			FPlatformProcess::SleepNoStats(GWebNativeD3D12WaitSleepSeconds);
+			continue;
+		}
+
+		TSharedRef<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe> NewSubmission =
+			MakeShared<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe>();
+		NewSubmission->SourceTexture = TextureRef;
+		NewSubmission->ReadbackTexture = D3D12AlphaReusableTexture;
+		NewSubmission->Origin = RequestedOrigin;
+		NewSubmission->RegionWidth = RegionWidth;
+		NewSubmission->RegionHeight = RegionHeight;
+		NewSubmission->StageStartSeconds = FPlatformTime::Seconds();
+		D3D12AlphaSubmission = NewSubmission;
+
+		ENQUEUE_RENDER_COMMAND(WebNativeBrowserD3D12AlphaAsyncCopy)(
+			[NewSubmission](FRHICommandListImmediate& RHICmdList)
+			{
+				{
+					FScopeLock StateGuard(&NewSubmission->Lock);
+					if (NewSubmission->Phase == EWebNativeD3D12SubmissionPhase::Cancelled)
+					{
+						return;
+					}
+					NewSubmission->Phase = EWebNativeD3D12SubmissionPhase::Recording;
+					NewSubmission->StageStartSeconds = FPlatformTime::Seconds();
+				}
+
+				FTextureRHIRef ReadbackTexture = NewSubmission->ReadbackTexture;
+				const FIntVector ExistingSize = ReadbackTexture.IsValid()
+					? ReadbackTexture->GetSizeXYZ()
+					: FIntVector::ZeroValue;
+				if (!ReadbackTexture.IsValid()
+					|| ExistingSize.X != NewSubmission->RegionWidth
+					|| ExistingSize.Y != NewSubmission->RegionHeight
+					|| ReadbackTexture->GetFormat() != NewSubmission->SourceTexture->GetFormat())
+				{
+					const FRHITextureCreateDesc ReadbackDesc = FRHITextureCreateDesc::Create2D(
+						TEXT("WebNativeBrowserAlphaReadback"),
+						NewSubmission->RegionWidth,
+						NewSubmission->RegionHeight,
+						NewSubmission->SourceTexture->GetFormat())
+						.SetFlags(ETextureCreateFlags::CPUReadback | ETextureCreateFlags::HideInVisualizeTexture)
+						.SetInitialState(ERHIAccess::CopyDest);
+					ReadbackTexture = RHICreateTexture(ReadbackDesc);
+				}
+
+				FGPUFenceRHIRef ReadbackFence = RHICreateGPUFence(TEXT("WebNativeBrowserD3D12AlphaFence"));
+				if (!ReadbackTexture.IsValid() || !ReadbackFence.IsValid())
+				{
+					FScopeLock StateGuard(&NewSubmission->Lock);
+					NewSubmission->Phase = EWebNativeD3D12SubmissionPhase::Failed;
+					return;
+				}
+
+				{
+					FScopeLock StateGuard(&NewSubmission->Lock);
+					NewSubmission->ReadbackTexture = ReadbackTexture;
+					NewSubmission->Fence = ReadbackFence;
+				}
+
+				FRHICopyTextureInfo CopyInfo;
+				CopyInfo.SourcePosition = FIntVector(NewSubmission->Origin.X, NewSubmission->Origin.Y, 0);
+				CopyInfo.DestPosition = FIntVector::ZeroValue;
+				CopyInfo.Size = FIntVector(NewSubmission->RegionWidth, NewSubmission->RegionHeight, 1);
+				RHICmdList.CopyTexture(
+					NewSubmission->SourceTexture.GetReference(),
+					ReadbackTexture.GetReference(),
+					CopyInfo);
+				RHICmdList.WriteGPUFence(ReadbackFence);
+				RHICmdList.ImmediateFlush(EImmediateFlushType::DispatchToRHIThread);
+
+				FScopeLock StateGuard(&NewSubmission->Lock);
+				NewSubmission->Phase = EWebNativeD3D12SubmissionPhase::Submitted;
+				NewSubmission->StageStartSeconds = FPlatformTime::Seconds();
+			});
+
+		if (!bBlocking)
 		{
 			return false;
 		}
 	}
-
-	// Ensure independent allocator / fence / event / command list exist.
-	if (!D3D12ReadbackAllocator.IsValid())
-	{
-		D3D12Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&D3D12ReadbackAllocator));
-	}
-	if (!D3D12ReadbackFence.IsValid())
-	{
-		D3D12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&D3D12ReadbackFence));
-	}
-	if (!D3D12ReadbackFenceEvent)
-	{
-		D3D12ReadbackFenceEvent = CreateEvent(nullptr, false, false, nullptr);
-	}
-	if (!D3D12ReadbackCmdList.IsValid())
-	{
-		D3D12Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12ReadbackAllocator.Get(), nullptr, IID_PPV_ARGS(&D3D12ReadbackCmdList));
-		// Command list is created in the open state; close it so Reset works next call.
-		D3D12ReadbackCmdList->Close();
-	}
-	if (!D3D12ReadbackAllocator.IsValid() || !D3D12ReadbackFence.IsValid() || !D3D12ReadbackFenceEvent || !D3D12ReadbackCmdList.IsValid())
-	{
-		return false;
-	}
-
-	// Wait for our *previous* readback command to complete before reusing the allocator.
-	if (D3D12ReadbackFence->GetCompletedValue() < D3D12ReadbackFenceValue)
-	{
-		D3D12ReadbackFence->SetEventOnCompletion(D3D12ReadbackFenceValue, D3D12ReadbackFenceEvent);
-		WaitForSingleObject(D3D12ReadbackFenceEvent, INFINITE);
-	}
-
-	D3D12ReadbackAllocator->Reset();
-	D3D12ReadbackCmdList->Reset(D3D12ReadbackAllocator.Get(), nullptr);
-
-	// COMMON -> COPY_SOURCE (texture decays to COMMON after the copy path).
-	D3D12_RESOURCE_BARRIER Barrier = {};
-	Barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-	Barrier.Transition.pResource = SourceResource;
-	Barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-	Barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
-	Barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-	D3D12ReadbackCmdList->ResourceBarrier(1, &Barrier);
-
-	// Source: subresource of the UE Slate texture.
-	D3D12_TEXTURE_COPY_LOCATION SrcLoc = {};
-	SrcLoc.pResource = SourceResource;
-	SrcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-	SrcLoc.SubresourceIndex = 0;
-
-	// Destination: placed footprint inside the readback buffer (256-byte row pitch).
-	D3D12_TEXTURE_COPY_LOCATION DstLoc = {};
-	DstLoc.pResource = D3D12ReadbackBuffer.Get();
-	DstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-	DstLoc.PlacedFootprint.Offset = 0;
-	DstLoc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-	DstLoc.PlacedFootprint.Footprint.Width = RegionWidth;
-	DstLoc.PlacedFootprint.Footprint.Height = RegionHeight;
-	DstLoc.PlacedFootprint.Footprint.Depth = 1;
-	DstLoc.PlacedFootprint.Footprint.RowPitch = RowPitch;
-
-	D3D12_BOX SrcBox = {};
-	SrcBox.left = Left;
-	SrcBox.top = Top;
-	SrcBox.right = Right;
-	SrcBox.bottom = Bottom;
-	SrcBox.front = 0;
-	SrcBox.back = 1;
-
-	D3D12ReadbackCmdList->CopyTextureRegion(&DstLoc, 0, 0, 0, &SrcLoc, &SrcBox);
-
-	// COPY_SOURCE -> COMMON (will decay; UE promotes on next access).
-	Barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-	Barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-	D3D12ReadbackCmdList->ResourceBarrier(1, &Barrier);
-
-	D3D12ReadbackCmdList->Close();
-
-	// Execute on UE's command queue.
-	ID3D12CommandList* Lists[] = { D3D12ReadbackCmdList.Get() };
-	D3D12Queue->ExecuteCommandLists(1, Lists);
-
-	// Signal and wait for completion before mapping the readback buffer.
-	++D3D12ReadbackFenceValue;
-	D3D12Queue->Signal(D3D12ReadbackFence.Get(), D3D12ReadbackFenceValue);
-	if (D3D12ReadbackFence->GetCompletedValue() < D3D12ReadbackFenceValue)
-	{
-		D3D12ReadbackFence->SetEventOnCompletion(D3D12ReadbackFenceValue, D3D12ReadbackFenceEvent);
-		WaitForSingleObject(D3D12ReadbackFenceEvent, INFINITE);
-	}
-
-	// Map and scan for max alpha (BGRA8 -> alpha is byte index 3).
-	D3D12_RANGE ReadRange = {};
-	ReadRange.Begin = 0;
-	ReadRange.End = ReadbackBufferSize;
-	void* MappedData = nullptr;
-	if (FAILED(D3D12ReadbackBuffer->Map(0, &ReadRange, &MappedData)))
-	{
-		return false;
-	}
-
-	uint8 MaxAlpha = 0;
-	const uint8* MappedBytes = static_cast<const uint8*>(MappedData);
-	for (int32 Row = 0; Row < RegionHeight; ++Row)
-	{
-		const uint8* RowData = MappedBytes + Row * RowPitch;
-		for (int32 Col = 0; Col < RegionWidth; ++Col)
-		{
-			MaxAlpha = FMath::Max(MaxAlpha, RowData[Col * 4 + 3]);
-		}
-	}
-
-	// No CPU writes to write back; pass an empty range.
-	D3D12_RANGE EmptyRange = {0, 0};
-	D3D12ReadbackBuffer->Unmap(0, &EmptyRange);
-
-	OutMaxAlpha = MaxAlpha;
-	return true;
 }
 #endif // PLATFORM_WINDOWS
 
 bool FWebNativeBrowserRHIHelper::ReadTextureAlpha(FSlateTexture2DRHIRef* SlateTexture, int32 X, int32 Y, int32 SampleBlockSize, uint8& OutMaxAlpha, bool bBlocking)
 {
 	OutMaxAlpha = 255;
-	if (!EnsureShareable(SlateTexture))
+	if (!SlateTexture)
 	{
 		return false;
 	}
@@ -2728,17 +3294,18 @@ bool FWebNativeBrowserRHIHelper::ReadTextureAlpha(FSlateTexture2DRHIRef* SlateTe
 #if PLATFORM_WINDOWS
 	const ERHIInterfaceType RHIType = GDynamicRHI ? GDynamicRHI->GetInterfaceType() : ERHIInterfaceType::Hidden;
 
-	// D3D12 RHI: use D3D12-native readback to avoid creating a D3D11 device
-	// (the pure-D3D12 copy path never creates a D3D11 device, so the legacy
-	// path below would fail — and creating one now causes cross-device page
-	// faults on D3D12 textures). Uses an independent command list/fence so it
-	// never races with the copy path submitted from the CEF IPC thread.
+	// D3D12 RHI: use the bounded UE-RHI readback path.  This avoids both a
+	// private D3D11 bridge and out-of-band submissions to UE's graphics queue.
 	if (RHIType == ERHIInterfaceType::D3D12)
 	{
-		return ReadTextureAlphaD3D12(SlateTexture, X, Y, SampleBlockSize, OutMaxAlpha);
+		return ReadTextureAlphaD3D12(SlateTexture, X, Y, SampleBlockSize, OutMaxAlpha, bBlocking);
+	}
+	if (!EnsureShareable(SlateTexture))
+	{
+		return false;
 	}
 
-	if (!D3D11Device.IsValid() || !D3D11DeviceContext.IsValid() || bD3DDeviceRemoved)
+	if (!D3D11Device.IsValid() || !D3D11DeviceContext.IsValid() || bD3DDeviceRemoved.Load())
 	{
 		return false;
 	}
