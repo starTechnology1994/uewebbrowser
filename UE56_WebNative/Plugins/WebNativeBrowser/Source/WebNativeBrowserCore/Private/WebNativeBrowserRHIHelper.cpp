@@ -186,9 +186,11 @@ static void LoadVulkanInstanceFunctions(IVulkanDynamicRHI* VulkanRHI)
 #if PLATFORM_WINDOWS
 enum class EWebNativeD3D12SubmissionPhase : uint8
 {
+	Idle,
 	Pending,
 	Recording,
 	Submitted,
+	Mapping,
 	Complete,
 	Cancelled,
 	Failed
@@ -200,14 +202,15 @@ enum class EWebNativeD3D12SubmissionPhase : uint8
 struct FWebNativeD3D12AlphaSubmission
 {
 	FCriticalSection Lock;
-	EWebNativeD3D12SubmissionPhase Phase = EWebNativeD3D12SubmissionPhase::Pending;
+	EWebNativeD3D12SubmissionPhase Phase = EWebNativeD3D12SubmissionPhase::Idle;
 	FTextureRHIRef SourceTexture;
 	FTextureRHIRef ReadbackTexture;
 	FGPUFenceRHIRef Fence;
 	FIntPoint Origin = FIntPoint::ZeroValue;
 	int32 RegionWidth = 0;
 	int32 RegionHeight = 0;
-	uint8 MaxAlpha = 255;
+	uint64 RequestId = 0;
+	uint8 Alpha[FWebNativeAlphaTileResult::PixelCapacity] = {};
 	bool bMapQueued = false;
 	double StageStartSeconds = 0.0;
 };
@@ -272,10 +275,13 @@ TSharedPtr<FWebNativeD3D12CopySubmission, ESPMode::ThreadSafe>& GetD3D12CopyQuar
 	return *Quarantine;
 }
 
-TSharedPtr<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe>& GetD3D12AlphaQuarantine()
+TArray<TSharedPtr<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe>>& GetD3D12AlphaQuarantine()
 {
-	static TSharedPtr<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe>* Quarantine =
-		new TSharedPtr<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe>();
+	// Alpha reads are per WebView, so several may already be in flight when a
+	// shared D3D12 failure disables the path process-wide. Keep every affected
+	// submission alive; new requests are rejected once the global flag is set.
+	static TArray<TSharedPtr<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe>>* Quarantine =
+		new TArray<TSharedPtr<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe>>();
 	return *Quarantine;
 }
 
@@ -339,10 +345,48 @@ void QuarantineD3D12AlphaSubmission(
 	}
 
 	FScopeLock QuarantineGuard(&GWebNativeD3D12QuarantineLock);
-	TSharedPtr<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe>& Quarantine = GetD3D12AlphaQuarantine();
-	if (!Quarantine.IsValid())
+	TArray<TSharedPtr<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe>>& Quarantine = GetD3D12AlphaQuarantine();
+	for (const TSharedPtr<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe>& Existing : Quarantine)
 	{
-		Quarantine = Submission;
+		if (Existing.Get() == Submission.Get())
+		{
+			return;
+		}
+	}
+	Quarantine.Add(Submission);
+}
+
+void ProtectD3D12AlphaSubmissionAfterDisable(
+	const TSharedPtr<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe>& Submission)
+{
+	if (!Submission.IsValid())
+	{
+		return;
+	}
+
+	bool bNeedsQuarantine = false;
+	{
+		FScopeLock StateGuard(&Submission->Lock);
+		switch (Submission->Phase)
+		{
+		case EWebNativeD3D12SubmissionPhase::Pending:
+			// The queued render lambda owns a shared reference and observes this
+			// state before touching RHI resources.
+			Submission->Phase = EWebNativeD3D12SubmissionPhase::Cancelled;
+			break;
+		case EWebNativeD3D12SubmissionPhase::Recording:
+		case EWebNativeD3D12SubmissionPhase::Submitted:
+		case EWebNativeD3D12SubmissionPhase::Mapping:
+			bNeedsQuarantine = true;
+			break;
+		default:
+			break;
+		}
+	}
+
+	if (bNeedsQuarantine)
+	{
+		QuarantineD3D12AlphaSubmission(Submission);
 	}
 }
 
@@ -411,6 +455,15 @@ FWebNativeBrowserRHIHelper::FWebNativeBrowserRHIHelper()
 
 FWebNativeBrowserRHIHelper::~FWebNativeBrowserRHIHelper()
 {
+#if PLATFORM_WINDOWS
+	// A process-wide D3D12 failure may occur after this WebView's last Tick, so
+	// protect its own in-flight alpha resources even when Poll was never called.
+	if (GWebNativeD3D12SubmissionPoisoned.Load() || GWebNativeD3D12AlphaReadbackDisabled.Load())
+	{
+		ProtectD3D12AlphaSubmissionAfterDisable(D3D12AlphaSubmission);
+	}
+#endif
+
 	for (TPair<FSlateTexture2DRHIRef*, TSharedPtr<void>>& Entry : SlateTextureHandles)
 	{
 		if (Entry.Key)
@@ -2997,493 +3050,552 @@ bool FWebNativeBrowserRHIHelper::ReadTextureAlphaD3D12LegacyDisabled(FSlateTextu
 }
 #endif
 
-bool FWebNativeBrowserRHIHelper::ReadTextureAlphaD3D12(FSlateTexture2DRHIRef* SlateTexture, int32 X, int32 Y, int32 SampleBlockSize, uint8& OutMaxAlpha, bool bBlocking)
+EWebNativeAlphaTileRequestResult FWebNativeBrowserRHIHelper::RequestTextureAlphaTileD3D12(
+	FSlateTexture2DRHIRef* SlateTexture,
+	const FIntPoint& TileOrigin,
+	uint64 RequestId)
 {
-	if (!SlateTexture || bD3DDeviceRemoved.Load()
+	if (!SlateTexture || RequestId == 0 || bD3DDeviceRemoved.Load()
 		|| GWebNativeD3D12SubmissionPoisoned.Load()
 		|| GWebNativeD3D12AlphaReadbackDisabled.Load())
 	{
-		return false;
+		return EWebNativeAlphaTileRequestResult::Failed;
 	}
 
 	auto TextureRef = SlateTexture->GetRHIRef();
 	if (!TextureRef.IsValid())
 	{
-		return false;
+		return EWebNativeAlphaTileRequestResult::Failed;
 	}
 
 	const FIntVector SourceSize = TextureRef->GetSizeXYZ();
 	if (SourceSize.X <= 0 || SourceSize.Y <= 0)
 	{
-		return false;
+		return EWebNativeAlphaTileRequestResult::Failed;
 	}
 
-	const int32 BlockSize = FMath::Clamp(SampleBlockSize, 1, 16);
-	const int32 HalfBlock = BlockSize / 2;
-	const int32 Left = FMath::Clamp(X - HalfBlock, 0, SourceSize.X - 1);
-	const int32 Top = FMath::Clamp(Y - HalfBlock, 0, SourceSize.Y - 1);
-	const int32 Right = FMath::Clamp(Left + BlockSize, Left + 1, SourceSize.X);
-	const int32 Bottom = FMath::Clamp(Top + BlockSize, Top + 1, SourceSize.Y);
-	const int32 RegionWidth = Right - Left;
-	const int32 RegionHeight = Bottom - Top;
-	const FIntPoint RequestedOrigin(Left, Top);
-	if (RegionWidth <= 0 || RegionHeight <= 0)
+	const FIntPoint Origin(
+		FMath::Clamp(TileOrigin.X, 0, SourceSize.X - 1),
+		FMath::Clamp(TileOrigin.Y, 0, SourceSize.Y - 1));
+	const FIntPoint RegionSize(
+		FMath::Min(FWebNativeAlphaTileResult::TileEdge, SourceSize.X - Origin.X),
+		FMath::Min(FWebNativeAlphaTileResult::TileEdge, SourceSize.Y - Origin.Y));
+	if (RegionSize.X <= 0 || RegionSize.Y <= 0)
 	{
-		return false;
+		return EWebNativeAlphaTileRequestResult::Failed;
 	}
 
-	const double CallDeadlineSeconds = FPlatformTime::Seconds()
-		+ (GWebNativeD3D12AlphaTimeoutSeconds * 2.0);
+	if (!D3D12AlphaSubmission.IsValid())
+	{
+		D3D12AlphaSubmission = MakeShared<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe>();
+	}
+
+	const TSharedPtr<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe> Submission = D3D12AlphaSubmission;
+	{
+		FScopeLock StateGuard(&Submission->Lock);
+		if (Submission->Phase != EWebNativeD3D12SubmissionPhase::Idle)
+		{
+			return EWebNativeAlphaTileRequestResult::Busy;
+		}
+
+		Submission->Phase = EWebNativeD3D12SubmissionPhase::Pending;
+		Submission->SourceTexture = TextureRef;
+		Submission->Origin = Origin;
+		Submission->RegionWidth = RegionSize.X;
+		Submission->RegionHeight = RegionSize.Y;
+		Submission->RequestId = RequestId;
+		Submission->bMapQueued = false;
+		Submission->StageStartSeconds = FPlatformTime::Seconds();
+		FMemory::Memzero(Submission->Alpha, sizeof(Submission->Alpha));
+	}
+
+	ENQUEUE_RENDER_COMMAND(WebNativeBrowserD3D12AlphaTileCopy)(
+		[Submission](FRHICommandListImmediate& RHICmdList)
+		{
+			{
+				FScopeLock StateGuard(&Submission->Lock);
+				if (Submission->Phase == EWebNativeD3D12SubmissionPhase::Cancelled)
+				{
+					return;
+				}
+				if (Submission->Phase != EWebNativeD3D12SubmissionPhase::Pending)
+				{
+					return;
+				}
+				Submission->Phase = EWebNativeD3D12SubmissionPhase::Recording;
+				Submission->StageStartSeconds = FPlatformTime::Seconds();
+			}
+
+			FTextureRHIRef ReadbackTexture = Submission->ReadbackTexture;
+			const FIntVector ExistingSize = ReadbackTexture.IsValid()
+				? ReadbackTexture->GetSizeXYZ()
+				: FIntVector::ZeroValue;
+			if (!ReadbackTexture.IsValid()
+				|| ExistingSize.X != FWebNativeAlphaTileResult::TileEdge
+				|| ExistingSize.Y != FWebNativeAlphaTileResult::TileEdge
+				|| ReadbackTexture->GetFormat() != Submission->SourceTexture->GetFormat())
+			{
+				const FRHITextureCreateDesc ReadbackDesc = FRHITextureCreateDesc::Create2D(
+					TEXT("WebNativeBrowserAlphaTileReadback"),
+					FWebNativeAlphaTileResult::TileEdge,
+					FWebNativeAlphaTileResult::TileEdge,
+					Submission->SourceTexture->GetFormat())
+					.SetFlags(ETextureCreateFlags::CPUReadback | ETextureCreateFlags::HideInVisualizeTexture)
+					.SetInitialState(ERHIAccess::CopyDest);
+				ReadbackTexture = RHICreateTexture(ReadbackDesc);
+			}
+
+			FGPUFenceRHIRef ReadbackFence = Submission->Fence;
+			if (!ReadbackFence.IsValid())
+			{
+				ReadbackFence = RHICreateGPUFence(TEXT("WebNativeBrowserD3D12AlphaTileFence"));
+			}
+			else
+			{
+				ReadbackFence->Clear();
+			}
+
+			if (!ReadbackTexture.IsValid() || !ReadbackFence.IsValid())
+			{
+				FScopeLock StateGuard(&Submission->Lock);
+				Submission->Phase = EWebNativeD3D12SubmissionPhase::Failed;
+				return;
+			}
+
+			{
+				FScopeLock StateGuard(&Submission->Lock);
+				Submission->ReadbackTexture = ReadbackTexture;
+				Submission->Fence = ReadbackFence;
+			}
+
+			FRHICopyTextureInfo CopyInfo;
+			CopyInfo.SourcePosition = FIntVector(Submission->Origin.X, Submission->Origin.Y, 0);
+			CopyInfo.DestPosition = FIntVector::ZeroValue;
+			CopyInfo.Size = FIntVector(Submission->RegionWidth, Submission->RegionHeight, 1);
+			RHICmdList.CopyTexture(
+				Submission->SourceTexture.GetReference(),
+				ReadbackTexture.GetReference(),
+				CopyInfo);
+			RHICmdList.WriteGPUFence(ReadbackFence);
+			RHICmdList.ImmediateFlush(EImmediateFlushType::DispatchToRHIThread);
+
+			FScopeLock StateGuard(&Submission->Lock);
+			Submission->Phase = EWebNativeD3D12SubmissionPhase::Submitted;
+			Submission->StageStartSeconds = FPlatformTime::Seconds();
+		});
+
+	return EWebNativeAlphaTileRequestResult::Started;
+}
+
+EWebNativeAlphaTilePollResult FWebNativeBrowserRHIHelper::PollTextureAlphaTileD3D12(
+	FWebNativeAlphaTileResult& OutResult,
+	double BlockingDeadlineSeconds)
+{
+	OutResult = FWebNativeAlphaTileResult();
+	if (!D3D12AlphaSubmission.IsValid())
+	{
+		return GWebNativeD3D12SubmissionPoisoned.Load() || GWebNativeD3D12AlphaReadbackDisabled.Load()
+			? EWebNativeAlphaTilePollResult::Failed
+			: EWebNativeAlphaTilePollResult::Idle;
+	}
+
+	const TSharedPtr<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe> Submission = D3D12AlphaSubmission;
+	if (GWebNativeD3D12SubmissionPoisoned.Load() || GWebNativeD3D12AlphaReadbackDisabled.Load())
+	{
+		// Another WebView may have disabled the process-wide path while this
+		// helper still owns an in-flight copy/map. Cancel work that has not
+		// started and retain every already-recording submission until teardown.
+		ProtectD3D12AlphaSubmissionAfterDisable(Submission);
+		return EWebNativeAlphaTilePollResult::Failed;
+	}
+	const bool bBlocking = BlockingDeadlineSeconds > 0.0;
 
 	for (;;)
 	{
-		if (GWebNativeD3D12AlphaReadbackDisabled.Load()
-			|| GWebNativeD3D12SubmissionPoisoned.Load())
+		EWebNativeD3D12SubmissionPhase Phase;
+		FGPUFenceRHIRef Fence;
+		double StageStartSeconds = 0.0;
 		{
-			return false;
+			FScopeLock StateGuard(&Submission->Lock);
+			Phase = Submission->Phase;
+			Fence = Submission->Fence;
+			StageStartSeconds = Submission->StageStartSeconds;
 		}
 
-		TSharedPtr<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe> Submission = D3D12AlphaSubmission;
-		if (Submission.IsValid())
+		if (Phase == EWebNativeD3D12SubmissionPhase::Idle)
 		{
-			EWebNativeD3D12SubmissionPhase Phase;
-			FGPUFenceRHIRef Fence;
-			bool bMapQueued = false;
-			double StageStartSeconds = 0.0;
+			return EWebNativeAlphaTilePollResult::Idle;
+		}
+
+		if (Phase == EWebNativeD3D12SubmissionPhase::Submitted && IsD3D12FenceComplete(Fence))
+		{
+			bool bQueueMap = false;
 			{
 				FScopeLock StateGuard(&Submission->Lock);
-				Phase = Submission->Phase;
-				Fence = Submission->Fence;
-				bMapQueued = Submission->bMapQueued;
-				StageStartSeconds = Submission->StageStartSeconds;
+				if (Submission->Phase == EWebNativeD3D12SubmissionPhase::Submitted && !Submission->bMapQueued)
+				{
+					Submission->Phase = EWebNativeD3D12SubmissionPhase::Mapping;
+					Submission->bMapQueued = true;
+					Submission->StageStartSeconds = FPlatformTime::Seconds();
+					bQueueMap = true;
+				}
 			}
 
-			if (Phase == EWebNativeD3D12SubmissionPhase::Submitted
-				&& IsD3D12FenceComplete(Fence))
+			if (bQueueMap)
 			{
-				bool bQueueMap = false;
-				{
-					FScopeLock StateGuard(&Submission->Lock);
-					if (Submission->Phase == EWebNativeD3D12SubmissionPhase::Submitted
-						&& !Submission->bMapQueued)
+				ENQUEUE_RENDER_COMMAND(WebNativeBrowserD3D12AlphaTileMap)(
+					[Submission](FRHICommandListImmediate& RHICmdList)
 					{
-						Submission->Phase = EWebNativeD3D12SubmissionPhase::Recording;
-						Submission->bMapQueued = true;
-						Submission->StageStartSeconds = FPlatformTime::Seconds();
-						bQueueMap = true;
-					}
-				}
+						void* MappedData = nullptr;
+						int32 MappedRowPitchPixels = 0;
+						int32 MappedHeight = 0;
+						RHICmdList.Transition(FRHITransitionInfo(
+							Submission->ReadbackTexture.GetReference(),
+							ERHIAccess::CopyDest,
+							ERHIAccess::CPURead));
+						RHICmdList.MapStagingSurface(
+							Submission->ReadbackTexture.GetReference(),
+							Submission->Fence.GetReference(),
+							MappedData,
+							MappedRowPitchPixels,
+							MappedHeight);
 
-				if (bQueueMap)
-				{
-					ENQUEUE_RENDER_COMMAND(WebNativeBrowserD3D12AlphaAsyncMap)(
-						[Submission](FRHICommandListImmediate& RHICmdList)
+						const bool bHasMappedData = MappedData != nullptr;
+						const bool bMapped = bHasMappedData
+							&& MappedRowPitchPixels >= Submission->RegionWidth
+							&& MappedHeight >= Submission->RegionHeight;
+						uint8 TileAlpha[FWebNativeAlphaTileResult::PixelCapacity] = {};
+						if (bMapped)
 						{
-							void* MappedData = nullptr;
-							int32 MappedRowPitchPixels = 0;
-							int32 MappedHeight = 0;
-							RHICmdList.Transition(FRHITransitionInfo(
-								Submission->ReadbackTexture.GetReference(),
-								ERHIAccess::CopyDest,
-								ERHIAccess::CPURead));
-							RHICmdList.MapStagingSurface(
-								Submission->ReadbackTexture.GetReference(),
-								Submission->Fence.GetReference(),
-								MappedData,
-								MappedRowPitchPixels,
-								MappedHeight);
-
-							const bool bHasMappedData = MappedData != nullptr;
-							const bool bMapped = bHasMappedData
-								&& MappedRowPitchPixels >= Submission->RegionWidth
-								&& MappedHeight >= Submission->RegionHeight;
-							uint8 MaxAlpha = 0;
-							if (bMapped)
+							const uint8* MappedBytes = static_cast<const uint8*>(MappedData);
+							const int32 RowPitchBytes = MappedRowPitchPixels * 4;
+							for (int32 Row = 0; Row < Submission->RegionHeight; ++Row)
 							{
-								const uint8* MappedBytes = static_cast<const uint8*>(MappedData);
-								const int32 RowPitchBytes = MappedRowPitchPixels * 4;
-								for (int32 Row = 0; Row < Submission->RegionHeight; ++Row)
+								const uint8* RowData = MappedBytes + Row * RowPitchBytes;
+								for (int32 Col = 0; Col < Submission->RegionWidth; ++Col)
 								{
-									const uint8* RowData = MappedBytes + Row * RowPitchBytes;
-									for (int32 Col = 0; Col < Submission->RegionWidth; ++Col)
-									{
-										MaxAlpha = FMath::Max(MaxAlpha, RowData[Col * 4 + 3]);
-									}
+									TileAlpha[Row * FWebNativeAlphaTileResult::TileEdge + Col] = RowData[Col * 4 + 3];
 								}
 							}
-							if (bHasMappedData)
-							{
-								RHICmdList.UnmapStagingSurface(Submission->ReadbackTexture.GetReference());
-							}
-							RHICmdList.Transition(FRHITransitionInfo(
-								Submission->ReadbackTexture.GetReference(),
-								ERHIAccess::CPURead,
-								ERHIAccess::CopyDest));
+						}
+						if (bHasMappedData)
+						{
+							RHICmdList.UnmapStagingSurface(Submission->ReadbackTexture.GetReference());
+						}
+						RHICmdList.Transition(FRHITransitionInfo(
+							Submission->ReadbackTexture.GetReference(),
+							ERHIAccess::CPURead,
+							ERHIAccess::CopyDest));
 
-							FScopeLock StateGuard(&Submission->Lock);
-							Submission->MaxAlpha = MaxAlpha;
-							Submission->Phase = bMapped
-								? EWebNativeD3D12SubmissionPhase::Complete
-								: EWebNativeD3D12SubmissionPhase::Failed;
-						});
-				}
-
-				Phase = EWebNativeD3D12SubmissionPhase::Recording;
-				bMapQueued = true;
-				StageStartSeconds = FPlatformTime::Seconds();
+						FScopeLock StateGuard(&Submission->Lock);
+						FMemory::Memcpy(Submission->Alpha, TileAlpha, sizeof(TileAlpha));
+						Submission->Phase = bMapped
+							? EWebNativeD3D12SubmissionPhase::Complete
+							: EWebNativeD3D12SubmissionPhase::Failed;
+					});
 			}
-
-			uint8 CompletedAlpha = 255;
-			FIntPoint CompletedOrigin = FIntPoint::ZeroValue;
-			int32 CompletedWidth = 0;
-			int32 CompletedHeight = 0;
-			FTextureRHIRef CompletedSource;
-			{
-				FScopeLock StateGuard(&Submission->Lock);
-				Phase = Submission->Phase;
-				CompletedAlpha = Submission->MaxAlpha;
-				CompletedOrigin = Submission->Origin;
-				CompletedWidth = Submission->RegionWidth;
-				CompletedHeight = Submission->RegionHeight;
-				CompletedSource = Submission->SourceTexture;
-				bMapQueued = Submission->bMapQueued;
-				StageStartSeconds = Submission->StageStartSeconds;
-			}
-
-			if (Phase == EWebNativeD3D12SubmissionPhase::Complete)
-			{
-				D3D12AlphaReusableTexture = Submission->ReadbackTexture;
-				D3D12AlphaSubmission.Reset();
-				if (CompletedSource.GetReference() == TextureRef.GetReference()
-					&& CompletedOrigin == RequestedOrigin
-					&& CompletedWidth == RegionWidth
-					&& CompletedHeight == RegionHeight)
-				{
-					OutMaxAlpha = CompletedAlpha;
-					return true;
-				}
-				continue;
-			}
-
-			if (Phase == EWebNativeD3D12SubmissionPhase::Failed
-				|| Phase == EWebNativeD3D12SubmissionPhase::Cancelled)
-			{
-				D3D12AlphaSubmission.Reset();
-				GWebNativeD3D12AlphaReadbackDisabled.Store(true);
-				return false;
-			}
-
-			const double NowSeconds = FPlatformTime::Seconds();
-			if ((StageStartSeconds > 0.0
-					&& NowSeconds - StageStartSeconds >= GWebNativeD3D12AlphaTimeoutSeconds)
-				|| (bBlocking && NowSeconds >= CallDeadlineSeconds))
-			{
-				bool bCancelledBeforeRecording = false;
-				{
-					FScopeLock StateGuard(&Submission->Lock);
-					if (Submission->Phase == EWebNativeD3D12SubmissionPhase::Pending)
-					{
-						Submission->Phase = EWebNativeD3D12SubmissionPhase::Cancelled;
-						bCancelledBeforeRecording = true;
-					}
-				}
-				if (!bCancelledBeforeRecording)
-				{
-					QuarantineD3D12AlphaSubmission(Submission);
-				}
-				GWebNativeD3D12AlphaReadbackDisabled.Store(true);
-				return false;
-			}
-
-			if (!bBlocking)
-			{
-				return false;
-			}
-			FPlatformProcess::SleepNoStats(GWebNativeD3D12WaitSleepSeconds);
-			continue;
 		}
 
-		TSharedRef<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe> NewSubmission =
-			MakeShared<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe>();
-		NewSubmission->SourceTexture = TextureRef;
-		NewSubmission->ReadbackTexture = D3D12AlphaReusableTexture;
-		NewSubmission->Origin = RequestedOrigin;
-		NewSubmission->RegionWidth = RegionWidth;
-		NewSubmission->RegionHeight = RegionHeight;
-		NewSubmission->StageStartSeconds = FPlatformTime::Seconds();
-		D3D12AlphaSubmission = NewSubmission;
-
-		ENQUEUE_RENDER_COMMAND(WebNativeBrowserD3D12AlphaAsyncCopy)(
-			[NewSubmission](FRHICommandListImmediate& RHICmdList)
+		{
+			FScopeLock StateGuard(&Submission->Lock);
+			Phase = Submission->Phase;
+			StageStartSeconds = Submission->StageStartSeconds;
+			if (Phase == EWebNativeD3D12SubmissionPhase::Complete)
 			{
+				OutResult.RequestId = Submission->RequestId;
+				OutResult.SourceTexture = Submission->SourceTexture;
+				OutResult.Origin = Submission->Origin;
+				OutResult.Size = FIntPoint(Submission->RegionWidth, Submission->RegionHeight);
+				FMemory::Memcpy(OutResult.Alpha, Submission->Alpha, sizeof(OutResult.Alpha));
+
+				Submission->SourceTexture.SafeRelease();
+				Submission->RequestId = 0;
+				Submission->Origin = FIntPoint::ZeroValue;
+				Submission->RegionWidth = 0;
+				Submission->RegionHeight = 0;
+				Submission->bMapQueued = false;
+				Submission->StageStartSeconds = 0.0;
+				Submission->Phase = EWebNativeD3D12SubmissionPhase::Idle;
+				return OutResult.IsValid()
+					? EWebNativeAlphaTilePollResult::Ready
+					: EWebNativeAlphaTilePollResult::Failed;
+			}
+		}
+
+		if (Phase == EWebNativeD3D12SubmissionPhase::Failed
+			|| Phase == EWebNativeD3D12SubmissionPhase::Cancelled)
+		{
+			GWebNativeD3D12AlphaReadbackDisabled.Store(true);
+			return EWebNativeAlphaTilePollResult::Failed;
+		}
+
+		const double NowSeconds = FPlatformTime::Seconds();
+		const bool bStageTimedOut = StageStartSeconds > 0.0
+			&& NowSeconds - StageStartSeconds >= GWebNativeD3D12AlphaTimeoutSeconds;
+		const bool bCallTimedOut = bBlocking && NowSeconds >= BlockingDeadlineSeconds;
+		if (bStageTimedOut)
+		{
+			bool bCancelledBeforeRecording = false;
+			{
+				FScopeLock StateGuard(&Submission->Lock);
+				if (Submission->Phase == EWebNativeD3D12SubmissionPhase::Pending)
 				{
-					FScopeLock StateGuard(&NewSubmission->Lock);
-					if (NewSubmission->Phase == EWebNativeD3D12SubmissionPhase::Cancelled)
-					{
-						return;
-					}
-					NewSubmission->Phase = EWebNativeD3D12SubmissionPhase::Recording;
-					NewSubmission->StageStartSeconds = FPlatformTime::Seconds();
+					Submission->Phase = EWebNativeD3D12SubmissionPhase::Cancelled;
+					bCancelledBeforeRecording = true;
 				}
-
-				FTextureRHIRef ReadbackTexture = NewSubmission->ReadbackTexture;
-				const FIntVector ExistingSize = ReadbackTexture.IsValid()
-					? ReadbackTexture->GetSizeXYZ()
-					: FIntVector::ZeroValue;
-				if (!ReadbackTexture.IsValid()
-					|| ExistingSize.X != NewSubmission->RegionWidth
-					|| ExistingSize.Y != NewSubmission->RegionHeight
-					|| ReadbackTexture->GetFormat() != NewSubmission->SourceTexture->GetFormat())
-				{
-					const FRHITextureCreateDesc ReadbackDesc = FRHITextureCreateDesc::Create2D(
-						TEXT("WebNativeBrowserAlphaReadback"),
-						NewSubmission->RegionWidth,
-						NewSubmission->RegionHeight,
-						NewSubmission->SourceTexture->GetFormat())
-						.SetFlags(ETextureCreateFlags::CPUReadback | ETextureCreateFlags::HideInVisualizeTexture)
-						.SetInitialState(ERHIAccess::CopyDest);
-					ReadbackTexture = RHICreateTexture(ReadbackDesc);
-				}
-
-				FGPUFenceRHIRef ReadbackFence = RHICreateGPUFence(TEXT("WebNativeBrowserD3D12AlphaFence"));
-				if (!ReadbackTexture.IsValid() || !ReadbackFence.IsValid())
-				{
-					FScopeLock StateGuard(&NewSubmission->Lock);
-					NewSubmission->Phase = EWebNativeD3D12SubmissionPhase::Failed;
-					return;
-				}
-
-				{
-					FScopeLock StateGuard(&NewSubmission->Lock);
-					NewSubmission->ReadbackTexture = ReadbackTexture;
-					NewSubmission->Fence = ReadbackFence;
-				}
-
-				FRHICopyTextureInfo CopyInfo;
-				CopyInfo.SourcePosition = FIntVector(NewSubmission->Origin.X, NewSubmission->Origin.Y, 0);
-				CopyInfo.DestPosition = FIntVector::ZeroValue;
-				CopyInfo.Size = FIntVector(NewSubmission->RegionWidth, NewSubmission->RegionHeight, 1);
-				RHICmdList.CopyTexture(
-					NewSubmission->SourceTexture.GetReference(),
-					ReadbackTexture.GetReference(),
-					CopyInfo);
-				RHICmdList.WriteGPUFence(ReadbackFence);
-				RHICmdList.ImmediateFlush(EImmediateFlushType::DispatchToRHIThread);
-
-				FScopeLock StateGuard(&NewSubmission->Lock);
-				NewSubmission->Phase = EWebNativeD3D12SubmissionPhase::Submitted;
-				NewSubmission->StageStartSeconds = FPlatformTime::Seconds();
-			});
+			}
+			if (!bCancelledBeforeRecording)
+			{
+				QuarantineD3D12AlphaSubmission(Submission);
+			}
+			GWebNativeD3D12AlphaReadbackDisabled.Store(true);
+			return EWebNativeAlphaTilePollResult::Failed;
+		}
+		if (bCallTimedOut)
+		{
+			// The input deadline is not a GPU fault. Leave the single bounded
+			// submission active so a later non-blocking Tick can retire it.
+			return EWebNativeAlphaTilePollResult::Pending;
+		}
 
 		if (!bBlocking)
 		{
-			return false;
+			return EWebNativeAlphaTilePollResult::Pending;
 		}
+		FPlatformProcess::SleepNoStats(GWebNativeD3D12WaitSleepSeconds);
 	}
 }
+
 #endif // PLATFORM_WINDOWS
 
-bool FWebNativeBrowserRHIHelper::ReadTextureAlpha(FSlateTexture2DRHIRef* SlateTexture, int32 X, int32 Y, int32 SampleBlockSize, uint8& OutMaxAlpha, bool bBlocking)
+EWebNativeAlphaTileRequestResult FWebNativeBrowserRHIHelper::RequestTextureAlphaTile(
+	FSlateTexture2DRHIRef* SlateTexture,
+	const FIntPoint& TileOrigin,
+	uint64 RequestId,
+	FWebNativeAlphaTileResult& OutCompletedResult)
 {
-	OutMaxAlpha = 255;
-	if (!SlateTexture)
+	OutCompletedResult = FWebNativeAlphaTileResult();
+	if (!SlateTexture || RequestId == 0)
 	{
-		return false;
+		return EWebNativeAlphaTileRequestResult::Failed;
 	}
 
 #if PLATFORM_WINDOWS
 	const ERHIInterfaceType RHIType = GDynamicRHI ? GDynamicRHI->GetInterfaceType() : ERHIInterfaceType::Hidden;
-
-	// D3D12 RHI: use the bounded UE-RHI readback path.  This avoids both a
-	// private D3D11 bridge and out-of-band submissions to UE's graphics queue.
 	if (RHIType == ERHIInterfaceType::D3D12)
 	{
-		return ReadTextureAlphaD3D12(SlateTexture, X, Y, SampleBlockSize, OutMaxAlpha, bBlocking);
+		return RequestTextureAlphaTileD3D12(SlateTexture, TileOrigin, RequestId);
 	}
-	if (!EnsureShareable(SlateTexture))
+	if (RHIType != ERHIInterfaceType::D3D11 || bAlphaReadbackDisabled
+		|| bD3DDeviceRemoved.Load() || bAlphaReadbackPending)
 	{
-		return false;
+		return bAlphaReadbackPending
+			? EWebNativeAlphaTileRequestResult::Busy
+			: EWebNativeAlphaTileRequestResult::Failed;
 	}
-
-	if (!D3D11Device.IsValid() || !D3D11DeviceContext.IsValid() || bD3DDeviceRemoved.Load())
+	if (!EnsureShareable(SlateTexture) || !D3D11Device.IsValid() || !D3D11DeviceContext.IsValid())
 	{
-		return false;
-	}
-
-	TComPtr<ID3D11Device1> D3D11Device1;
-	if (HRESULT Hr = D3D11Device->QueryInterface(IID_PPV_ARGS(&D3D11Device1)); FAILED(Hr))
-	{
-		return false;
+		return EWebNativeAlphaTileRequestResult::Failed;
 	}
 
 	TComPtr<ID3D11Texture2D> SourceTexture;
-	if (RHIType == ERHIInterfaceType::D3D11)
+	if (CachedDestSlateTexture == SlateTexture && CachedDestD3D11Texture.IsValid())
 	{
-		if (FAILED(D3D11Device->OpenSharedResource(static_cast<HANDLE>(SlateTextureHandles.FindRef(SlateTexture).Get()), IID_PPV_ARGS(&SourceTexture))))
-		{
-			return false;
-		}
+		SourceTexture = CachedDestD3D11Texture;
 	}
-	else if (RHIType == ERHIInterfaceType::D3D12)
+	else
 	{
-		if (FAILED(D3D11Device1->OpenSharedResource1(static_cast<HANDLE>(SlateTextureHandles.FindRef(SlateTexture).Get()), IID_PPV_ARGS(&SourceTexture))))
+		const TSharedPtr<void> SharedHandle = SlateTextureHandles.FindRef(SlateTexture);
+		if (!SharedHandle.IsValid()
+			|| FAILED(D3D11Device->OpenSharedResource(
+				static_cast<HANDLE>(SharedHandle.Get()),
+				IID_PPV_ARGS(&SourceTexture))))
 		{
-			return false;
+			return EWebNativeAlphaTileRequestResult::Failed;
 		}
+		CachedDestSlateTexture = SlateTexture;
+		CachedDestD3D11Texture = SourceTexture;
 	}
-
 	if (!SourceTexture.IsValid())
 	{
-		return false;
+		return EWebNativeAlphaTileRequestResult::Failed;
 	}
 
 	D3D11_TEXTURE2D_DESC SourceDesc = {};
 	SourceTexture->GetDesc(&SourceDesc);
 	if (SourceDesc.Width == 0 || SourceDesc.Height == 0)
 	{
-		return false;
+		return EWebNativeAlphaTileRequestResult::Failed;
 	}
 
-	const int32 BlockSize = FMath::Clamp(SampleBlockSize, 1, 16);
-	const int32 HalfBlock = BlockSize / 2;
-	const int32 Left = FMath::Clamp(X - HalfBlock, 0, static_cast<int32>(SourceDesc.Width) - 1);
-	const int32 Top = FMath::Clamp(Y - HalfBlock, 0, static_cast<int32>(SourceDesc.Height) - 1);
-	const int32 Right = FMath::Clamp(Left + BlockSize, Left + 1, static_cast<int32>(SourceDesc.Width));
-	const int32 Bottom = FMath::Clamp(Top + BlockSize, Top + 1, static_cast<int32>(SourceDesc.Height));
-	const FIntPoint ReadbackOrigin(Left, Top);
-	const FIntPoint ReadbackSize(Right - Left, Bottom - Top);
+	const FIntPoint Origin(
+		FMath::Clamp(TileOrigin.X, 0, static_cast<int32>(SourceDesc.Width) - 1),
+		FMath::Clamp(TileOrigin.Y, 0, static_cast<int32>(SourceDesc.Height) - 1));
+	const FIntPoint RegionSize(
+		FMath::Min(FWebNativeAlphaTileResult::TileEdge, static_cast<int32>(SourceDesc.Width) - Origin.X),
+		FMath::Min(FWebNativeAlphaTileResult::TileEdge, static_cast<int32>(SourceDesc.Height) - Origin.Y));
 
-	if (!AlphaReadbackTexture.IsValid() || AlphaReadbackTextureSize != ReadbackSize)
+	if (!AlphaReadbackTexture.IsValid() || AlphaReadbackTextureFormat != SourceDesc.Format)
 	{
 		D3D11_TEXTURE2D_DESC ReadbackDesc = {};
-		ReadbackDesc.Width = ReadbackSize.X;
-		ReadbackDesc.Height = ReadbackSize.Y;
+		ReadbackDesc.Width = FWebNativeAlphaTileResult::TileEdge;
+		ReadbackDesc.Height = FWebNativeAlphaTileResult::TileEdge;
 		ReadbackDesc.MipLevels = 1;
 		ReadbackDesc.ArraySize = 1;
-		ReadbackDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+		ReadbackDesc.Format = SourceDesc.Format;
 		ReadbackDesc.SampleDesc.Count = 1;
 		ReadbackDesc.Usage = D3D11_USAGE_STAGING;
 		ReadbackDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
 
 		AlphaReadbackTexture.Reset();
-		AlphaReadbackTextureSize = FIntPoint::ZeroValue;
+		AlphaReadbackTextureFormat = DXGI_FORMAT_UNKNOWN;
 		if (FAILED(D3D11Device->CreateTexture2D(&ReadbackDesc, nullptr, &AlphaReadbackTexture)))
 		{
-			return false;
+			return EWebNativeAlphaTileRequestResult::Failed;
 		}
-
-		AlphaReadbackTextureSize = ReadbackSize;
-		bAlphaReadbackPending = false;
+		AlphaReadbackTextureFormat = SourceDesc.Format;
 	}
 
-	if (bAlphaReadbackPending
-		&& AlphaReadbackPendingOrigin == ReadbackOrigin
-		&& AlphaReadbackPendingSize == ReadbackSize)
+	D3D11_BOX SourceBox = {};
+	SourceBox.left = Origin.X;
+	SourceBox.top = Origin.Y;
+	SourceBox.right = Origin.X + RegionSize.X;
+	SourceBox.bottom = Origin.Y + RegionSize.Y;
+	SourceBox.front = 0;
+	SourceBox.back = 1;
+
+	AlphaReadbackPendingResult = FWebNativeAlphaTileResult();
+	AlphaReadbackPendingResult.RequestId = RequestId;
+	AlphaReadbackPendingResult.SourceTexture = SlateTexture->GetRHIRef();
+	AlphaReadbackPendingResult.Origin = Origin;
+	AlphaReadbackPendingResult.Size = RegionSize;
+	D3D11DeviceContext->CopySubresourceRegion(
+		AlphaReadbackTexture.Get(), 0, 0, 0, 0, SourceTexture.Get(), 0, &SourceBox);
+	D3D11DeviceContext->Flush();
+	bAlphaReadbackPending = true;
+	AlphaReadbackStageStartSeconds = FPlatformTime::Seconds();
+	return EWebNativeAlphaTileRequestResult::Started;
+
+#elif PLATFORM_LINUX && WN_USE_VULKAN_DMABUF
+	if (!HostMappedTexturesLock.TryLock())
+	{
+		return EWebNativeAlphaTileRequestResult::Busy;
+	}
+
+	FHostMappedTexture* Entry = HostMappedTextures.Find(SlateTexture);
+	if (!Entry || !Entry->MappedPtr || Entry->Size.X <= 0 || Entry->Size.Y <= 0)
+	{
+		HostMappedTexturesLock.Unlock();
+		return EWebNativeAlphaTileRequestResult::Failed;
+	}
+
+	const FIntPoint Origin(
+		FMath::Clamp(TileOrigin.X, 0, Entry->Size.X - 1),
+		FMath::Clamp(TileOrigin.Y, 0, Entry->Size.Y - 1));
+	const FIntPoint RegionSize(
+		FMath::Min(FWebNativeAlphaTileResult::TileEdge, Entry->Size.X - Origin.X),
+		FMath::Min(FWebNativeAlphaTileResult::TileEdge, Entry->Size.Y - Origin.Y));
+	OutCompletedResult.RequestId = RequestId;
+	OutCompletedResult.SourceTexture = SlateTexture->GetRHIRef();
+	OutCompletedResult.Origin = Origin;
+	OutCompletedResult.Size = RegionSize;
+
+	const uint8* MappedBytes = static_cast<const uint8*>(Entry->MappedPtr);
+	for (int32 Row = 0; Row < RegionSize.Y; ++Row)
+	{
+		const uint8* RowData = MappedBytes + (Origin.Y + Row) * Entry->RowPitch + Origin.X * 4;
+		for (int32 Col = 0; Col < RegionSize.X; ++Col)
+		{
+			OutCompletedResult.Alpha[Row * FWebNativeAlphaTileResult::TileEdge + Col] = RowData[Col * 4 + 3];
+		}
+	}
+	HostMappedTexturesLock.Unlock();
+	return OutCompletedResult.IsValid()
+		? EWebNativeAlphaTileRequestResult::Completed
+		: EWebNativeAlphaTileRequestResult::Failed;
+#else
+	return EWebNativeAlphaTileRequestResult::Failed;
+#endif
+}
+
+EWebNativeAlphaTilePollResult FWebNativeBrowserRHIHelper::PollTextureAlphaTile(
+	FWebNativeAlphaTileResult& OutResult,
+	double BlockingDeadlineSeconds)
+{
+	OutResult = FWebNativeAlphaTileResult();
+
+#if PLATFORM_WINDOWS
+	const ERHIInterfaceType RHIType = GDynamicRHI ? GDynamicRHI->GetInterfaceType() : ERHIInterfaceType::Hidden;
+	if (RHIType == ERHIInterfaceType::D3D12)
+	{
+		return PollTextureAlphaTileD3D12(OutResult, BlockingDeadlineSeconds);
+	}
+	if (RHIType != ERHIInterfaceType::D3D11 || bAlphaReadbackDisabled || bD3DDeviceRemoved.Load())
+	{
+		return EWebNativeAlphaTilePollResult::Failed;
+	}
+	if (!bAlphaReadbackPending)
+	{
+		return EWebNativeAlphaTilePollResult::Idle;
+	}
+
+	const bool bBlocking = BlockingDeadlineSeconds > 0.0;
+	for (;;)
 	{
 		D3D11_MAPPED_SUBRESOURCE Mapped = {};
-		const HRESULT MapHr = D3D11DeviceContext->Map(AlphaReadbackTexture.Get(), 0, D3D11_MAP_READ, bBlocking ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT, &Mapped);
+		const HRESULT MapHr = D3D11DeviceContext->Map(
+			AlphaReadbackTexture.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &Mapped);
 		if (MapHr == DXGI_ERROR_WAS_STILL_DRAWING)
 		{
-			return false;
+			const double NowSeconds = FPlatformTime::Seconds();
+			if (NowSeconds - AlphaReadbackStageStartSeconds >= GWebNativeD3D12AlphaTimeoutSeconds)
+			{
+				bAlphaReadbackPending = false;
+				bAlphaReadbackDisabled = true;
+				AlphaReadbackPendingResult = FWebNativeAlphaTileResult();
+				return EWebNativeAlphaTilePollResult::Failed;
+			}
+			if (bBlocking && NowSeconds >= BlockingDeadlineSeconds)
+			{
+				return EWebNativeAlphaTilePollResult::Pending;
+			}
+			if (!bBlocking)
+			{
+				return EWebNativeAlphaTilePollResult::Pending;
+			}
+			FPlatformProcess::SleepNoStats(GWebNativeD3D12WaitSleepSeconds);
+			continue;
 		}
 
 		bAlphaReadbackPending = false;
 		if (FAILED(MapHr))
 		{
-			return false;
+			bAlphaReadbackDisabled = true;
+			AlphaReadbackPendingResult = FWebNativeAlphaTileResult();
+			return EWebNativeAlphaTilePollResult::Failed;
 		}
 
-		uint8 MaxAlpha = 0;
-		for (int32 Row = 0; Row < ReadbackSize.Y; ++Row)
+		for (int32 Row = 0; Row < AlphaReadbackPendingResult.Size.Y; ++Row)
 		{
-			const uint8* Pixel = static_cast<const uint8*>(Mapped.pData) + Row * Mapped.RowPitch;
-			for (int32 Col = 0; Col < ReadbackSize.X; ++Col)
+			const uint8* RowData = static_cast<const uint8*>(Mapped.pData) + Row * Mapped.RowPitch;
+			for (int32 Col = 0; Col < AlphaReadbackPendingResult.Size.X; ++Col)
 			{
-				MaxAlpha = FMath::Max(MaxAlpha, Pixel[Col * 4 + 3]);
+				AlphaReadbackPendingResult.Alpha[Row * FWebNativeAlphaTileResult::TileEdge + Col] = RowData[Col * 4 + 3];
 			}
 		}
-
 		D3D11DeviceContext->Unmap(AlphaReadbackTexture.Get(), 0);
-		OutMaxAlpha = MaxAlpha;
-		return true;
+
+		OutResult = AlphaReadbackPendingResult;
+		AlphaReadbackPendingResult = FWebNativeAlphaTileResult();
+		AlphaReadbackStageStartSeconds = 0.0;
+		return OutResult.IsValid()
+			? EWebNativeAlphaTilePollResult::Ready
+			: EWebNativeAlphaTilePollResult::Failed;
 	}
-
-	D3D11_BOX SourceBox = {};
-	SourceBox.left = Left;
-	SourceBox.top = Top;
-	SourceBox.right = Right;
-	SourceBox.bottom = Bottom;
-	SourceBox.front = 0;
-	SourceBox.back = 1;
-
-	D3D11DeviceContext->CopySubresourceRegion(AlphaReadbackTexture.Get(), 0, 0, 0, 0, SourceTexture.Get(), 0, &SourceBox);
-	D3D11DeviceContext->Flush();
-	AlphaReadbackPendingOrigin = ReadbackOrigin;
-	AlphaReadbackPendingSize = ReadbackSize;
-	bAlphaReadbackPending = true;
-	if (!bBlocking)
-	{
-		return false;
-	}
-
-	D3D11_MAPPED_SUBRESOURCE Mapped = {};
-	const HRESULT MapHr = D3D11DeviceContext->Map(AlphaReadbackTexture.Get(), 0, D3D11_MAP_READ, 0, &Mapped);
-	bAlphaReadbackPending = false;
-	if (FAILED(MapHr))
-	{
-		return false;
-	}
-
-	uint8 MaxAlpha = 0;
-	for (int32 Row = 0; Row < ReadbackSize.Y; ++Row)
-	{
-		const uint8* Pixel = static_cast<const uint8*>(Mapped.pData) + Row * Mapped.RowPitch;
-		for (int32 Col = 0; Col < ReadbackSize.X; ++Col)
-		{
-			MaxAlpha = FMath::Max(MaxAlpha, Pixel[Col * 4 + 3]);
-		}
-	}
-
-	D3D11DeviceContext->Unmap(AlphaReadbackTexture.Get(), 0);
-	OutMaxAlpha = MaxAlpha;
-	return true;
 #elif PLATFORM_LINUX && WN_USE_VULKAN_DMABUF
-	// ✅ Linux Plan D: 直接从 CPU MappedPtr 读取，零延迟！
-	FScopeLock Lock(&HostMappedTexturesLock);
-	FHostMappedTexture* Entry = HostMappedTextures.Find(SlateTexture);
-	
-	if (Entry && Entry->MappedPtr)
-	{
-		const int32 Width = Entry->Size.X;
-		const int32 Height = Entry->Size.Y;
-		
-		const int32 BlockSize = FMath::Clamp(SampleBlockSize, 1, 16);
-		const int32 HalfBlock = BlockSize / 2;
-		const int32 Left = FMath::Clamp(X - HalfBlock, 0, Width - 1);
-		const int32 Top = FMath::Clamp(Y - HalfBlock, 0, Height - 1);
-		const int32 Right = FMath::Clamp(Left + BlockSize, Left + 1, Width);
-		const int32 Bottom = FMath::Clamp(Top + BlockSize, Top + 1, Height);
-
-		uint8 MaxAlpha = 0;
-		const uint8* MappedData = static_cast<const uint8*>(Entry->MappedPtr);
-		const int32 RowPitch = static_cast<int32>(Entry->RowPitch);
-
-		for (int32 Row = Top; Row < Bottom; ++Row)
-		{
-			const uint8* RowData = MappedData + (Row * RowPitch);
-			for (int32 Col = Left; Col < Right; ++Col)
-			{
-				// PF_B8G8R8A8 格式：Alpha 位于索引 3
-				MaxAlpha = FMath::Max(MaxAlpha, RowData[Col * 4 + 3]);
-			}
-		}
-
-		OutMaxAlpha = MaxAlpha;
-		return true;
-	}
-	return false;
+	return EWebNativeAlphaTilePollResult::Idle;
 #else
-	return false;
+	return EWebNativeAlphaTilePollResult::Idle;
 #endif
 }
 

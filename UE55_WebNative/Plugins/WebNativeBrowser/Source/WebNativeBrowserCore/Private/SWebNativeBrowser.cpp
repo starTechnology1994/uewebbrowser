@@ -5960,6 +5960,14 @@ void SWebNativeBrowser::CloseBrowser()
 	bBrowserClosing.Store(true);
 	bSuspendPaint.Store(true);
 	CloseBrowserInstance();
+	// Explicit Close may leave the Slate widget alive. Drop stale alpha state
+	// and release a retained dense CPU mask after DetachOwner has waited out any
+	// in-flight paint callback.
+	{
+		FScopeLock AlphaGuard(&HitTestAlphaLock);
+		ResetHitTestAlphaCacheLocked();
+		HitTestAlpha.Empty();
+	}
 }
 
 void SWebNativeBrowser::CloseBrowserInstance()
@@ -8032,54 +8040,136 @@ bool SWebNativeBrowser::CopyAcceleratedFrame(const FWebNativeLinuxDmaBufFrame& F
 void SWebNativeBrowser::ResetHitTestAlphaCache()
 {
 	FScopeLock Lock(&HitTestAlphaLock);
+	ResetHitTestAlphaCacheLocked();
+}
+
+void SWebNativeBrowser::ResetHitTestAlphaCacheLocked()
+{
 	HitTestAlpha.Reset();
-	HitTestAlphaKnown.Reset();
 	HitTestAlphaSize = FIntPoint::ZeroValue;
 	HitTestAlphaSourceSize = FIntPoint::ZeroValue;
 	CachedHitTestAlphaBlockSize = 0;
 	bHitTestAlphaUsesGpu = false;
+	GpuAlphaTiles.Reset();
+	PendingGpuAlphaTile = FPendingGpuAlphaTile();
+	++GpuAlphaCacheEpoch;
+	if (GpuAlphaCacheEpoch == 0)
+	{
+		++GpuAlphaCacheEpoch;
+	}
+	GpuAlphaUseSerial = 0;
 	LastGpuAlphaReadbackAttemptSeconds = 0.0;
 }
 
 void SWebNativeBrowser::InvalidateAcceleratedHitTestAlpha(const TArray<FIntRect>& DirtyRects, const FIntPoint& SourceSize) const
 {
 	FScopeLock Lock(&HitTestAlphaLock);
-	if (!bHitTestAlphaUsesGpu || HitTestAlphaKnown.Num() == 0 || HitTestAlphaSize.X <= 0 || HitTestAlphaSize.Y <= 0)
+	if (SourceSize.X <= 0 || SourceSize.Y <= 0)
 	{
 		return;
 	}
 
-	if (HitTestAlphaSourceSize != SourceSize || CachedHitTestAlphaBlockSize <= 0)
+	if (!bHitTestAlphaUsesGpu || HitTestAlphaSourceSize != SourceSize)
 	{
-		HitTestAlpha.Reset();
-		HitTestAlphaKnown.Reset();
+		// CPU fallback can leave a full-resolution alpha allocation behind.
+		// Entering the sparse GPU cache is a mode transition, so release it once.
+		HitTestAlpha.Empty();
 		HitTestAlphaSize = FIntPoint::ZeroValue;
-		HitTestAlphaSourceSize = FIntPoint::ZeroValue;
-		CachedHitTestAlphaBlockSize = 0;
-		bHitTestAlphaUsesGpu = false;
+		HitTestAlphaSourceSize = SourceSize;
+		CachedHitTestAlphaBlockSize = FMath::Clamp(HitTestAlphaBlockSize, 1, 16);
+		bHitTestAlphaUsesGpu = true;
+		GpuAlphaTiles.Reset();
+		PendingGpuAlphaTile = FPendingGpuAlphaTile();
+		++GpuAlphaCacheEpoch;
+		if (GpuAlphaCacheEpoch == 0)
+		{
+			++GpuAlphaCacheEpoch;
+		}
+		GpuAlphaUseSerial = 0;
 		LastGpuAlphaReadbackAttemptSeconds = 0.0;
-		return;
 	}
 
 	if (DirtyRects.Num() == 0)
 	{
-		FMemory::Memzero(HitTestAlphaKnown.GetData(), HitTestAlphaKnown.Num() * sizeof(uint8));
+		GpuAlphaTiles.Reset();
+		if (PendingGpuAlphaTile.bActive)
+		{
+			for (int32 Row = 0; Row < PendingGpuAlphaTile.ValidSize.Y; ++Row)
+			{
+				for (int32 Col = 0; Col < PendingGpuAlphaTile.ValidSize.X; ++Col)
+				{
+					const int32 PixelIndex = Row * GpuAlphaTileSide + Col;
+					PendingGpuAlphaTile.InvalidMask[PixelIndex / 64] |= 1ull << (PixelIndex % 64);
+				}
+			}
+		}
 		return;
 	}
 
-	const int32 BlockSize = FMath::Max(1, CachedHitTestAlphaBlockSize);
 	for (const FIntRect& DirtyRect : DirtyRects)
 	{
-		const int32 MinX = FMath::Clamp((DirtyRect.Min.X - 1) / BlockSize, 0, HitTestAlphaSize.X - 1);
-		const int32 MinY = FMath::Clamp((DirtyRect.Min.Y - 1) / BlockSize, 0, HitTestAlphaSize.Y - 1);
-		const int32 MaxX = FMath::Clamp(FMath::DivideAndRoundUp(DirtyRect.Max.X + 1, BlockSize), 0, HitTestAlphaSize.X);
-		const int32 MaxY = FMath::Clamp(FMath::DivideAndRoundUp(DirtyRect.Max.Y + 1, BlockSize), 0, HitTestAlphaSize.Y);
-		for (int32 Y = MinY; Y < MaxY; ++Y)
+		const FIntRect ExpandedDirty(
+			FMath::Clamp(DirtyRect.Min.X - 1, 0, SourceSize.X),
+			FMath::Clamp(DirtyRect.Min.Y - 1, 0, SourceSize.Y),
+			FMath::Clamp(DirtyRect.Max.X + 1, 0, SourceSize.X),
+			FMath::Clamp(DirtyRect.Max.Y + 1, 0, SourceSize.Y));
+		if (ExpandedDirty.Width() <= 0 || ExpandedDirty.Height() <= 0)
 		{
-			uint8* KnownRow = HitTestAlphaKnown.GetData() + Y * HitTestAlphaSize.X;
-			for (int32 X = MinX; X < MaxX; ++X)
+			continue;
+		}
+
+		for (int32 TileIndex = GpuAlphaTiles.Num() - 1; TileIndex >= 0; --TileIndex)
+		{
+			FGpuAlphaTile& Tile = GpuAlphaTiles[TileIndex];
+			const FIntRect TileRect(Tile.Key.Origin, Tile.Key.Origin + Tile.ValidSize);
+			if (!ExpandedDirty.Intersect(TileRect))
 			{
-				KnownRow[X] = 0;
+				continue;
+			}
+
+			const int32 MinX = FMath::Max(ExpandedDirty.Min.X, TileRect.Min.X) - TileRect.Min.X;
+			const int32 MinY = FMath::Max(ExpandedDirty.Min.Y, TileRect.Min.Y) - TileRect.Min.Y;
+			const int32 MaxX = FMath::Min(ExpandedDirty.Max.X, TileRect.Max.X) - TileRect.Min.X;
+			const int32 MaxY = FMath::Min(ExpandedDirty.Max.Y, TileRect.Max.Y) - TileRect.Min.Y;
+			for (int32 Row = MinY; Row < MaxY; ++Row)
+			{
+				for (int32 Col = MinX; Col < MaxX; ++Col)
+				{
+					const int32 PixelIndex = Row * GpuAlphaTileSide + Col;
+					Tile.ValidMask[PixelIndex / 64] &= ~(1ull << (PixelIndex % 64));
+				}
+			}
+
+			bool bAnyValid = false;
+			for (int32 WordIndex = 0; WordIndex < GpuAlphaTileMaskWordCount; ++WordIndex)
+			{
+				bAnyValid |= Tile.ValidMask[WordIndex] != 0;
+			}
+			if (!bAnyValid)
+			{
+				GpuAlphaTiles.RemoveAtSwap(TileIndex, 1, false);
+			}
+		}
+
+		if (PendingGpuAlphaTile.bActive)
+		{
+			const FIntRect PendingRect(
+				PendingGpuAlphaTile.Key.Origin,
+				PendingGpuAlphaTile.Key.Origin + PendingGpuAlphaTile.ValidSize);
+			if (ExpandedDirty.Intersect(PendingRect))
+			{
+				const int32 MinX = FMath::Max(ExpandedDirty.Min.X, PendingRect.Min.X) - PendingRect.Min.X;
+				const int32 MinY = FMath::Max(ExpandedDirty.Min.Y, PendingRect.Min.Y) - PendingRect.Min.Y;
+				const int32 MaxX = FMath::Min(ExpandedDirty.Max.X, PendingRect.Max.X) - PendingRect.Min.X;
+				const int32 MaxY = FMath::Min(ExpandedDirty.Max.Y, PendingRect.Max.Y) - PendingRect.Min.Y;
+				for (int32 Row = MinY; Row < MaxY; ++Row)
+				{
+					for (int32 Col = MinX; Col < MaxX; ++Col)
+					{
+						const int32 PixelIndex = Row * GpuAlphaTileSide + Col;
+						PendingGpuAlphaTile.InvalidMask[PixelIndex / 64] |= 1ull << (PixelIndex % 64);
+					}
+				}
 			}
 		}
 	}
@@ -8093,8 +8183,18 @@ void SWebNativeBrowser::StoreHitTestAlpha(const TArray<uint8>& FrameData, int32 
 	}
 
 	FScopeLock Lock(&HitTestAlphaLock);
+	if (bHitTestAlphaUsesGpu || GpuAlphaTiles.Num() > 0 || PendingGpuAlphaTile.bActive)
+	{
+		GpuAlphaTiles.Reset();
+		PendingGpuAlphaTile = FPendingGpuAlphaTile();
+		++GpuAlphaCacheEpoch;
+		if (GpuAlphaCacheEpoch == 0)
+		{
+			++GpuAlphaCacheEpoch;
+		}
+		GpuAlphaUseSerial = 0;
+	}
 	bHitTestAlphaUsesGpu = false;
-	HitTestAlphaKnown.Reset();
 
 	const int32 BlockSize = FMath::Clamp(HitTestAlphaBlockSize, 1, 16);
 	const FIntPoint NewAlphaSize(
@@ -8168,59 +8268,210 @@ void SWebNativeBrowser::StoreHitTestAlpha(const TArray<uint8>& FrameData, int32 
 	}
 }
 
-bool SWebNativeBrowser::ReadAcceleratedHitTestAlpha(const FIntPoint& BrowserPoint, uint8& OutAlpha, bool bAllowReadbackRequest, bool bBlockingReadback) const
+void SWebNativeBrowser::ConsumeCompletedGpuAlphaTile(const FWebNativeAlphaTileResult& Result) const
+{
+	if (!Result.IsValid())
+	{
+		return;
+	}
+
+	FScopeLock Lock(&HitTestAlphaLock);
+	if (!PendingGpuAlphaTile.bActive || PendingGpuAlphaTile.RequestId != Result.RequestId)
+	{
+		return;
+	}
+
+	const FPendingGpuAlphaTile CompletedRequest = PendingGpuAlphaTile;
+	PendingGpuAlphaTile = FPendingGpuAlphaTile();
+	if (!bHitTestAlphaUsesGpu
+		|| CompletedRequest.Key.CacheEpoch != GpuAlphaCacheEpoch
+		|| CompletedRequest.Key.SourceSize != HitTestAlphaSourceSize
+		|| CompletedRequest.Key.Origin != Result.Origin
+		|| CompletedRequest.ValidSize != Result.Size
+		|| CompletedRequest.SourceTexture.GetReference() != Result.SourceTexture.GetReference())
+	{
+		return;
+	}
+
+	FGpuAlphaTile NewTile;
+	NewTile.Key = CompletedRequest.Key;
+	NewTile.ValidSize = Result.Size;
+	FMemory::Memcpy(NewTile.Alpha, Result.Alpha, sizeof(NewTile.Alpha));
+
+	bool bAnyValid = false;
+	for (int32 Row = 0; Row < Result.Size.Y; ++Row)
+	{
+		for (int32 Col = 0; Col < Result.Size.X; ++Col)
+		{
+			const int32 PixelIndex = Row * GpuAlphaTileSide + Col;
+			const uint64 PixelBit = 1ull << (PixelIndex % 64);
+			const int32 WordIndex = PixelIndex / 64;
+			if ((CompletedRequest.InvalidMask[WordIndex] & PixelBit) == 0)
+			{
+				NewTile.ValidMask[WordIndex] |= PixelBit;
+				bAnyValid = true;
+			}
+		}
+	}
+	if (!bAnyValid)
+	{
+		return;
+	}
+
+	++GpuAlphaUseSerial;
+	if (GpuAlphaUseSerial == 0)
+	{
+		++GpuAlphaUseSerial;
+	}
+	NewTile.LastUseSerial = GpuAlphaUseSerial;
+
+	int32 TargetIndex = INDEX_NONE;
+	for (int32 Index = 0; Index < GpuAlphaTiles.Num(); ++Index)
+	{
+		if (GpuAlphaTiles[Index].Key == NewTile.Key)
+		{
+			TargetIndex = Index;
+			break;
+		}
+	}
+	if (TargetIndex == INDEX_NONE && GpuAlphaTiles.Num() < GpuAlphaTileCapacity)
+	{
+		TargetIndex = GpuAlphaTiles.AddDefaulted();
+	}
+	if (TargetIndex == INDEX_NONE)
+	{
+		uint64 OldestUseSerial = MAX_uint64;
+		for (int32 Index = 0; Index < GpuAlphaTiles.Num(); ++Index)
+		{
+			if (GpuAlphaTiles[Index].LastUseSerial < OldestUseSerial)
+			{
+				OldestUseSerial = GpuAlphaTiles[Index].LastUseSerial;
+				TargetIndex = Index;
+			}
+		}
+	}
+	if (GpuAlphaTiles.IsValidIndex(TargetIndex))
+	{
+		GpuAlphaTiles[TargetIndex] = NewTile;
+	}
+}
+
+bool SWebNativeBrowser::TryReadGpuAlphaCacheLocked(
+	const FIntRect& QueryRect,
+	uint8& OutAlpha,
+	FIntPoint& OutMissingTileOrigin) const
 {
 	OutAlpha = 255;
-	if (!RHIHelper || !bHasAcceleratedFrame)
+	OutMissingTileOrigin = FIntPoint(-1, -1);
+	if (!bHitTestAlphaUsesGpu
+		|| HitTestAlphaSourceSize.X <= 0 || HitTestAlphaSourceSize.Y <= 0
+		|| QueryRect.Min.X < 0 || QueryRect.Min.Y < 0
+		|| QueryRect.Max.X > HitTestAlphaSourceSize.X
+		|| QueryRect.Max.Y > HitTestAlphaSourceSize.Y
+		|| QueryRect.Width() <= 0 || QueryRect.Height() <= 0)
 	{
 		return false;
 	}
 
-	FSlateTexture2DRHIRef* TextureForRead = nullptr;
-	FIntPoint SourceSize = FIntPoint::ZeroValue;
+	++GpuAlphaUseSerial;
+	if (GpuAlphaUseSerial == 0)
 	{
-		FScopeLock Lock(&AcceleratedTextureLock);
-		TextureForRead = AcceleratedTexture;
-		SourceSize = AcceleratedTextureSize;
+		++GpuAlphaUseSerial;
 	}
+	const uint64 UseSerial = GpuAlphaUseSerial;
+	uint8 MaxAlpha = 0;
 
-	if (!TextureForRead || SourceSize.X <= 0 || SourceSize.Y <= 0)
+	for (int32 Y = QueryRect.Min.Y; Y < QueryRect.Max.Y; ++Y)
 	{
-		return false;
-	}
-
-	const int32 BlockSize = FMath::Clamp(HitTestAlphaBlockSize, 1, 16);
-	const FIntPoint NewAlphaSize(
-		FMath::DivideAndRoundUp(SourceSize.X, BlockSize),
-		FMath::DivideAndRoundUp(SourceSize.Y, BlockSize));
-
-	const int32 BlockX = FMath::Clamp(BrowserPoint.X / BlockSize, 0, NewAlphaSize.X - 1);
-	const int32 BlockY = FMath::Clamp(BrowserPoint.Y / BlockSize, 0, NewAlphaSize.Y - 1);
-	const int32 AlphaIndex = BlockY * NewAlphaSize.X + BlockX;
-
-	{
-		FScopeLock Lock(&HitTestAlphaLock);
-		const bool bNeedsCacheReset = !bHitTestAlphaUsesGpu
-			|| HitTestAlphaSourceSize != SourceSize
-			|| HitTestAlphaSize != NewAlphaSize
-			|| CachedHitTestAlphaBlockSize != BlockSize
-			|| HitTestAlpha.Num() != NewAlphaSize.X * NewAlphaSize.Y
-			|| HitTestAlphaKnown.Num() != NewAlphaSize.X * NewAlphaSize.Y;
-
-		if (bNeedsCacheReset)
+		for (int32 X = QueryRect.Min.X; X < QueryRect.Max.X; ++X)
 		{
-			HitTestAlpha.SetNumZeroed(NewAlphaSize.X * NewAlphaSize.Y);
-			HitTestAlphaKnown.SetNumZeroed(NewAlphaSize.X * NewAlphaSize.Y);
-			HitTestAlphaSourceSize = SourceSize;
-			HitTestAlphaSize = NewAlphaSize;
-			CachedHitTestAlphaBlockSize = BlockSize;
-			bHitTestAlphaUsesGpu = true;
+			const FIntPoint TileOrigin(
+				(X / GpuAlphaTileSide) * GpuAlphaTileSide,
+				(Y / GpuAlphaTileSide) * GpuAlphaTileSide);
+			int32 TileIndex = INDEX_NONE;
+			for (int32 Index = 0; Index < GpuAlphaTiles.Num(); ++Index)
+			{
+				const FGpuAlphaTile& Candidate = GpuAlphaTiles[Index];
+				if (Candidate.Key.CacheEpoch == GpuAlphaCacheEpoch
+					&& Candidate.Key.SourceSize == HitTestAlphaSourceSize
+					&& Candidate.Key.Origin == TileOrigin)
+				{
+					TileIndex = Index;
+					break;
+				}
+			}
+
+			if (TileIndex == INDEX_NONE)
+			{
+				OutMissingTileOrigin = TileOrigin;
+				return false;
+			}
+
+			FGpuAlphaTile& Tile = GpuAlphaTiles[TileIndex];
+			const int32 LocalX = X - TileOrigin.X;
+			const int32 LocalY = Y - TileOrigin.Y;
+			if (LocalX < 0 || LocalY < 0 || LocalX >= Tile.ValidSize.X || LocalY >= Tile.ValidSize.Y)
+			{
+				OutMissingTileOrigin = TileOrigin;
+				return false;
+			}
+
+			const int32 PixelIndex = LocalY * GpuAlphaTileSide + LocalX;
+			const uint64 PixelBit = 1ull << (PixelIndex % 64);
+			if ((Tile.ValidMask[PixelIndex / 64] & PixelBit) == 0)
+			{
+				OutMissingTileOrigin = TileOrigin;
+				return false;
+			}
+
+			Tile.LastUseSerial = UseSerial;
+			MaxAlpha = FMath::Max(MaxAlpha, Tile.Alpha[PixelIndex]);
 		}
+	}
 
-		if (HitTestAlphaKnown.IsValidIndex(AlphaIndex) && HitTestAlphaKnown[AlphaIndex] != 0)
+	OutAlpha = MaxAlpha;
+	return true;
+}
+
+bool SWebNativeBrowser::ReadAcceleratedHitTestAlpha(
+	const FIntPoint& BrowserPoint,
+	uint8& OutAlpha,
+	bool bAllowReadbackRequest,
+	bool bBlockingReadback) const
+{
+	OutAlpha = 255;
+	if (bBrowserClosing.Load() || !RHIHelper || !bHasAcceleratedFrame)
+	{
+		return false;
+	}
+
+	auto MakeQueryRect = [this, &BrowserPoint](const FIntPoint& SourceSize)
+	{
+		const int32 BlockSize = FMath::Clamp(HitTestAlphaBlockSize, 1, 16);
+		const int32 PointX = FMath::Clamp(BrowserPoint.X, 0, SourceSize.X - 1);
+		const int32 PointY = FMath::Clamp(BrowserPoint.Y, 0, SourceSize.Y - 1);
+		const FIntPoint QueryMin((PointX / BlockSize) * BlockSize, (PointY / BlockSize) * BlockSize);
+		return FIntRect(
+			QueryMin,
+			FIntPoint(
+				FMath::Min(QueryMin.X + BlockSize, SourceSize.X),
+				FMath::Min(QueryMin.Y + BlockSize, SourceSize.Y)));
+	};
+
+	// Hover/move cache hits never touch the texture lock. Precise clicks first
+	// serialize with a frame copy below so they cannot accept a cached pixel
+	// from the previous frame while the new frame is being installed.
+	if (!bBlockingReadback)
+	{
+		FScopeLock AlphaGuard(&HitTestAlphaLock);
+		if (bHitTestAlphaUsesGpu && HitTestAlphaSourceSize.X > 0 && HitTestAlphaSourceSize.Y > 0)
 		{
-			OutAlpha = HitTestAlpha[AlphaIndex];
-			return true;
+			FIntPoint MissingTileOrigin;
+			if (TryReadGpuAlphaCacheLocked(
+				MakeQueryRect(HitTestAlphaSourceSize), OutAlpha, MissingTileOrigin))
+			{
+				return true;
+			}
 		}
 	}
 
@@ -8229,51 +8480,214 @@ bool SWebNativeBrowser::ReadAcceleratedHitTestAlpha(const FIntPoint& BrowserPoin
 		return false;
 	}
 
-	const int32 SampleX = FMath::Clamp(BlockX * BlockSize + BlockSize / 2, 0, SourceSize.X - 1);
-	const int32 SampleY = FMath::Clamp(BlockY * BlockSize + BlockSize / 2, 0, SourceSize.Y - 1);
-
-	// 节流策略：
-	// - 鼠标点击(bBlockingReadback=true)：始终允许，保证穿透100%可靠
-	// - Linux DMA-BUF：readback是纯CPU内存读取(~10纳秒)，无需节流
-	// - Windows D3D12/D3D11：readback有GPU命令开销(~0.2-0.5ms)，节流到240fps
-#if PLATFORM_LINUX
-	// Linux DMA-BUF: 零GPU开销，跳过节流，预取始终即时
-#else
-	if (!bBlockingReadback)
+	const double BlockingDeadlineSeconds = bBlockingReadback
+		? FPlatformTime::Seconds() + 0.5
+		: 0.0;
+	bool bTextureLocked = AcceleratedTextureLock.TryLock();
+	while (!bTextureLocked && bBlockingReadback
+		&& FPlatformTime::Seconds() < BlockingDeadlineSeconds)
 	{
-		const double CurrentSeconds = FPlatformTime::Seconds();
-		if (CurrentSeconds - LastGpuAlphaReadbackAttemptSeconds < (1.0 / 240.0))
-		{
-			return false;
-		}
-		LastGpuAlphaReadbackAttemptSeconds = CurrentSeconds;
+		FPlatformProcess::SleepNoStats(0.0005f);
+		bTextureLocked = AcceleratedTextureLock.TryLock();
 	}
-#endif
-
-	uint8 SampleAlpha = 255;
-	if (!RHIHelper->ReadTextureAlpha(TextureForRead, SampleX, SampleY, BlockSize, SampleAlpha, bBlockingReadback))
+	if (!bTextureLocked)
 	{
 		return false;
 	}
 
+	const bool bReadSucceeded = [&]()
 	{
-		FScopeLock Lock(&HitTestAlphaLock);
-		if (!bHitTestAlphaUsesGpu
-			|| HitTestAlphaSourceSize != SourceSize
-			|| HitTestAlphaSize != NewAlphaSize
-			|| CachedHitTestAlphaBlockSize != BlockSize
-			|| !HitTestAlpha.IsValidIndex(AlphaIndex)
-			|| !HitTestAlphaKnown.IsValidIndex(AlphaIndex))
+		FSlateTexture2DRHIRef* TextureForRead = AcceleratedTexture;
+		const FIntPoint SourceSize = AcceleratedTextureSize;
+		if (!TextureForRead || SourceSize.X <= 0 || SourceSize.Y <= 0)
 		{
 			return false;
 		}
 
-		HitTestAlpha[AlphaIndex] = SampleAlpha;
-		HitTestAlphaKnown[AlphaIndex] = 1;
-		OutAlpha = SampleAlpha;
-	}
+		const FTextureRHIRef SourceTexture = TextureForRead->GetRHIRef();
+		if (!SourceTexture.IsValid())
+		{
+			return false;
+		}
 
-	return true;
+		{
+			FScopeLock AlphaGuard(&HitTestAlphaLock);
+			if (!bHitTestAlphaUsesGpu || HitTestAlphaSourceSize != SourceSize)
+			{
+				// Release any dense CPU fallback mask when returning to sparse GPU tiles.
+				HitTestAlpha.Empty();
+				HitTestAlphaSize = FIntPoint::ZeroValue;
+				HitTestAlphaSourceSize = SourceSize;
+				CachedHitTestAlphaBlockSize = FMath::Clamp(HitTestAlphaBlockSize, 1, 16);
+				bHitTestAlphaUsesGpu = true;
+				GpuAlphaTiles.Reset();
+				PendingGpuAlphaTile = FPendingGpuAlphaTile();
+				++GpuAlphaCacheEpoch;
+				if (GpuAlphaCacheEpoch == 0)
+				{
+					++GpuAlphaCacheEpoch;
+				}
+				GpuAlphaUseSerial = 0;
+				LastGpuAlphaReadbackAttemptSeconds = 0.0;
+			}
+		}
+
+		for (;;)
+		{
+			FWebNativeAlphaTileResult PolledResult;
+			EWebNativeAlphaTilePollResult PollResult =
+				RHIHelper->PollTextureAlphaTile(PolledResult);
+			if (PollResult == EWebNativeAlphaTilePollResult::Ready)
+			{
+				ConsumeCompletedGpuAlphaTile(PolledResult);
+			}
+			else if (PollResult == EWebNativeAlphaTilePollResult::Idle)
+			{
+				FScopeLock AlphaGuard(&HitTestAlphaLock);
+				if (PendingGpuAlphaTile.bActive)
+				{
+					PendingGpuAlphaTile = FPendingGpuAlphaTile();
+				}
+			}
+			else if (PollResult == EWebNativeAlphaTilePollResult::Failed)
+			{
+				FScopeLock AlphaGuard(&HitTestAlphaLock);
+				PendingGpuAlphaTile = FPendingGpuAlphaTile();
+				return false;
+			}
+			else if (PollResult == EWebNativeAlphaTilePollResult::Pending && bBlockingReadback)
+			{
+				PollResult = RHIHelper->PollTextureAlphaTile(PolledResult, BlockingDeadlineSeconds);
+				if (PollResult == EWebNativeAlphaTilePollResult::Ready)
+				{
+					ConsumeCompletedGpuAlphaTile(PolledResult);
+				}
+				else if (PollResult == EWebNativeAlphaTilePollResult::Failed)
+				{
+					FScopeLock AlphaGuard(&HitTestAlphaLock);
+					PendingGpuAlphaTile = FPendingGpuAlphaTile();
+					return false;
+				}
+			}
+
+			FIntPoint MissingTileOrigin(-1, -1);
+			uint64 RequestId = 0;
+			uint64 RequestEpoch = 0;
+			FIntPoint RequestSize = FIntPoint::ZeroValue;
+			{
+				FScopeLock AlphaGuard(&HitTestAlphaLock);
+				if (!bHitTestAlphaUsesGpu || HitTestAlphaSourceSize != SourceSize)
+				{
+					return false;
+				}
+
+				if (TryReadGpuAlphaCacheLocked(
+					MakeQueryRect(SourceSize), OutAlpha, MissingTileOrigin))
+				{
+					return true;
+				}
+				if (PendingGpuAlphaTile.bActive)
+				{
+					if (!bBlockingReadback || FPlatformTime::Seconds() >= BlockingDeadlineSeconds)
+					{
+						return false;
+					}
+					continue;
+				}
+
+#if !PLATFORM_LINUX
+				if (!bBlockingReadback)
+				{
+					const double CurrentSeconds = FPlatformTime::Seconds();
+					if (CurrentSeconds - LastGpuAlphaReadbackAttemptSeconds < (1.0 / 240.0))
+					{
+						return false;
+					}
+				}
+#endif
+
+				RequestId = NextGpuAlphaRequestId++;
+				if (RequestId == 0)
+				{
+					RequestId = NextGpuAlphaRequestId++;
+				}
+				RequestEpoch = GpuAlphaCacheEpoch;
+				RequestSize = FIntPoint(
+					FMath::Min(GpuAlphaTileSide, SourceSize.X - MissingTileOrigin.X),
+					FMath::Min(GpuAlphaTileSide, SourceSize.Y - MissingTileOrigin.Y));
+			}
+
+			FWebNativeAlphaTileResult ImmediateResult;
+			const EWebNativeAlphaTileRequestResult RequestResult =
+				RHIHelper->RequestTextureAlphaTile(
+					TextureForRead, MissingTileOrigin, RequestId, ImmediateResult);
+			if (RequestResult == EWebNativeAlphaTileRequestResult::Failed)
+			{
+				return false;
+			}
+			if (RequestResult == EWebNativeAlphaTileRequestResult::Busy)
+			{
+				if (!bBlockingReadback || FPlatformTime::Seconds() >= BlockingDeadlineSeconds)
+				{
+					return false;
+				}
+				continue;
+			}
+
+			{
+				FScopeLock AlphaGuard(&HitTestAlphaLock);
+				if (!bHitTestAlphaUsesGpu
+					|| GpuAlphaCacheEpoch != RequestEpoch
+					|| HitTestAlphaSourceSize != SourceSize)
+				{
+					return false;
+				}
+
+				PendingGpuAlphaTile = FPendingGpuAlphaTile();
+				PendingGpuAlphaTile.bActive = true;
+				PendingGpuAlphaTile.RequestId = RequestId;
+				PendingGpuAlphaTile.Key.CacheEpoch = RequestEpoch;
+				PendingGpuAlphaTile.Key.SourceSize = SourceSize;
+				PendingGpuAlphaTile.Key.Origin = MissingTileOrigin;
+				PendingGpuAlphaTile.ValidSize = RequestSize;
+				PendingGpuAlphaTile.SourceTexture = SourceTexture;
+#if !PLATFORM_LINUX
+				if (!bBlockingReadback)
+				{
+					LastGpuAlphaReadbackAttemptSeconds = FPlatformTime::Seconds();
+				}
+#endif
+			}
+
+			if (RequestResult == EWebNativeAlphaTileRequestResult::Completed)
+			{
+				ConsumeCompletedGpuAlphaTile(ImmediateResult);
+				continue;
+			}
+
+			if (!bBlockingReadback)
+			{
+				return false;
+			}
+
+			PollResult = RHIHelper->PollTextureAlphaTile(PolledResult, BlockingDeadlineSeconds);
+			if (PollResult == EWebNativeAlphaTilePollResult::Ready)
+			{
+				ConsumeCompletedGpuAlphaTile(PolledResult);
+				continue;
+			}
+
+			if (PollResult != EWebNativeAlphaTilePollResult::Pending)
+			{
+				FScopeLock AlphaGuard(&HitTestAlphaLock);
+				PendingGpuAlphaTile = FPendingGpuAlphaTile();
+			}
+			return false;
+		}
+	}();
+
+	AcceleratedTextureLock.Unlock();
+	return bReadSucceeded;
 }
 
 bool SWebNativeBrowser::ShouldMouseEventPassThrough(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent, bool bRequireAccurateAlpha) const
@@ -8285,7 +8699,9 @@ bool SWebNativeBrowser::ShouldMouseEventPassThrough(const FGeometry& MyGeometry,
 
 	const FIntPoint BrowserPoint = GetBrowserPoint(MyGeometry, MouseEvent.GetScreenSpacePosition());
 	uint8 AcceleratedAlpha = 255;
-	if (ReadAcceleratedHitTestAlpha(BrowserPoint, AcceleratedAlpha, bRequireAccurateAlpha, bRequireAccurateAlpha))
+	// Hover/move misses start a bounded non-blocking tile prefetch immediately;
+	// accurate button/touch events use the same request with a shared deadline.
+	if (ReadAcceleratedHitTestAlpha(BrowserPoint, AcceleratedAlpha, true, bRequireAccurateAlpha))
 	{
 		return AcceleratedAlpha <= MouseTransparencyAlphaThreshold;
 	}
@@ -8293,21 +8709,9 @@ bool SWebNativeBrowser::ShouldMouseEventPassThrough(const FGeometry& MyGeometry,
 	FScopeLock Lock(&HitTestAlphaLock);
 	if (bHitTestAlphaUsesGpu)
 	{
-		if (HitTestAlpha.Num() == 0 || HitTestAlphaKnown.Num() == 0 || HitTestAlphaSize.X <= 0 || HitTestAlphaSize.Y <= 0)
-		{
-			return false;
-		}
-
-		const int32 BlockSize = FMath::Max(1, CachedHitTestAlphaBlockSize);
-		const int32 X = FMath::Clamp(BrowserPoint.X / BlockSize, 0, HitTestAlphaSize.X - 1);
-		const int32 Y = FMath::Clamp(BrowserPoint.Y / BlockSize, 0, HitTestAlphaSize.Y - 1);
-		const int32 AlphaIndex = Y * HitTestAlphaSize.X + X;
-		if (!HitTestAlpha.IsValidIndex(AlphaIndex) || !HitTestAlphaKnown.IsValidIndex(AlphaIndex) || HitTestAlphaKnown[AlphaIndex] == 0)
-		{
-			return false;
-		}
-
-		return HitTestAlpha[AlphaIndex] <= MouseTransparencyAlphaThreshold;
+		// Unknown accelerated pixels are deliberately opaque/conservative. The
+		// non-blocking hover prefetch will populate an exact tile on a later tick.
+		return false;
 	}
 
 	if (HitTestAlpha.Num() == 0 || HitTestAlphaSize.X <= 0 || HitTestAlphaSize.Y <= 0)

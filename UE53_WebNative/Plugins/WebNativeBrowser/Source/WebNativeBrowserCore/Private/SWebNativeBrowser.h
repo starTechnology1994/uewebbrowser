@@ -12,6 +12,7 @@
 
 class FWebNativeBrowserRHIHelper;
 class FSlateTexture2DRHIRef;
+struct FWebNativeAlphaTileResult;
 
 #if PLATFORM_LINUX
 struct FWebNativeLinuxDmaBufFrame;
@@ -179,9 +180,12 @@ private:
 #endif
 	FIntPoint GetBrowserPoint(const FGeometry& MyGeometry, const FVector2D& ScreenPosition) const;
 	void ResetHitTestAlphaCache();
+	void ResetHitTestAlphaCacheLocked();
 	void InvalidateAcceleratedHitTestAlpha(const TArray<FIntRect>& DirtyRects, const FIntPoint& SourceSize) const;
 	void StoreHitTestAlpha(const TArray<uint8>& FrameData, int32 InWidth, int32 InHeight, const TArray<FIntRect>& DirtyRects);
 	bool ReadAcceleratedHitTestAlpha(const FIntPoint& BrowserPoint, uint8& OutAlpha, bool bAllowReadbackRequest, bool bBlockingReadback = false) const;
+	void ConsumeCompletedGpuAlphaTile(const FWebNativeAlphaTileResult& Result) const;
+	bool TryReadGpuAlphaCacheLocked(const FIntRect& QueryRect, uint8& OutAlpha, FIntPoint& OutMissingTileOrigin) const;
 	void SendMouseMove(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent, bool bLeaving);
 	void SendMouseClick(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent, bool bMouseUp, int32 ClickCount);
 	FReply MakeInputHandledReply();
@@ -213,13 +217,55 @@ private:
 	FIntPoint PendingViewSize = FIntPoint(1280, 720);
 	double LastResizeRequestTime = 0.0;
 	static constexpr double ResizeDebounceDelaySeconds = 0.2;
+	static constexpr int32 GpuAlphaTileSide = 16;
+	static constexpr int32 GpuAlphaTilePixelCount = GpuAlphaTileSide * GpuAlphaTileSide;
+	static constexpr int32 GpuAlphaTileMaskWordCount = GpuAlphaTilePixelCount / 64;
+	static constexpr int32 GpuAlphaTileCapacity = 32;
+
+	struct FGpuAlphaTileKey
+	{
+		uint64 CacheEpoch = 0;
+		FIntPoint SourceSize = FIntPoint::ZeroValue;
+		FIntPoint Origin = FIntPoint::ZeroValue;
+
+		bool operator==(const FGpuAlphaTileKey& Other) const
+		{
+			return CacheEpoch == Other.CacheEpoch
+				&& SourceSize == Other.SourceSize
+				&& Origin == Other.Origin;
+		}
+	};
+
+	struct FGpuAlphaTile
+	{
+		FGpuAlphaTileKey Key;
+		FIntPoint ValidSize = FIntPoint::ZeroValue;
+		uint8 Alpha[GpuAlphaTilePixelCount] = {};
+		uint64 ValidMask[GpuAlphaTileMaskWordCount] = {};
+		uint64 LastUseSerial = 0;
+	};
+
+	struct FPendingGpuAlphaTile
+	{
+		bool bActive = false;
+		uint64 RequestId = 0;
+		FGpuAlphaTileKey Key;
+		FIntPoint ValidSize = FIntPoint::ZeroValue;
+		FTextureRHIRef SourceTexture;
+		uint64 InvalidMask[GpuAlphaTileMaskWordCount] = {};
+	};
+
 	mutable TArray<uint8> HitTestAlpha;
-	mutable TArray<uint8> HitTestAlphaKnown;
 	mutable FIntPoint HitTestAlphaSize = FIntPoint::ZeroValue;
 	mutable FIntPoint HitTestAlphaSourceSize = FIntPoint::ZeroValue;
 	int32 HitTestAlphaBlockSize = 1;
 	mutable int32 CachedHitTestAlphaBlockSize = 0;
 	mutable bool bHitTestAlphaUsesGpu = false;
+	mutable TArray<FGpuAlphaTile, TInlineAllocator<GpuAlphaTileCapacity>> GpuAlphaTiles;
+	mutable FPendingGpuAlphaTile PendingGpuAlphaTile;
+	mutable uint64 GpuAlphaCacheEpoch = 1;
+	mutable uint64 NextGpuAlphaRequestId = 1;
+	mutable uint64 GpuAlphaUseSerial = 0;
 	mutable double LastGpuAlphaReadbackAttemptSeconds = 0.0;
 	bool bAcceptsInput = true;
 

@@ -15,6 +15,44 @@ class FSlateTexture2DRHIRef;
 struct FWebNativeD3D12AlphaSubmission;
 #endif
 
+enum class EWebNativeAlphaTileRequestResult : uint8
+{
+	Failed,
+	Busy,
+	Started,
+	Completed
+};
+
+enum class EWebNativeAlphaTilePollResult : uint8
+{
+	Idle,
+	Pending,
+	Ready,
+	Failed
+};
+
+// Fixed-size result used by accelerated hit testing. A 16x16 readback caches
+// 256 independent alpha values; it is never reduced to a block maximum.
+struct FWebNativeAlphaTileResult
+{
+	static constexpr int32 TileEdge = 16;
+	static constexpr int32 PixelCapacity = TileEdge * TileEdge;
+
+	uint64 RequestId = 0;
+	FTextureRHIRef SourceTexture;
+	FIntPoint Origin = FIntPoint::ZeroValue;
+	FIntPoint Size = FIntPoint::ZeroValue;
+	uint8 Alpha[PixelCapacity] = {};
+
+	bool IsValid() const
+	{
+		return RequestId != 0
+			&& SourceTexture.IsValid()
+			&& Size.X > 0 && Size.Y > 0
+			&& Size.X <= TileEdge && Size.Y <= TileEdge;
+	}
+};
+
 #if PLATFORM_WINDOWS
 #include "Windows/WindowsHWrapper.h"
 #include "Microsoft/COMPointer.h"
@@ -204,7 +242,14 @@ public:
 	FSlateTexture2DRHIRef* CreateTexture(const FIntPoint& TextureSize);
 	void ReleaseTexture(FSlateTexture2DRHIRef*& SlateTexture);
 	bool CopySharedTextureSync(FSlateTexture2DRHIRef* SlateTexture, void* SharedHandle, const FIntRect& DirtyRect);
-	bool ReadTextureAlpha(FSlateTexture2DRHIRef* SlateTexture, int32 X, int32 Y, int32 SampleBlockSize, uint8& OutMaxAlpha, bool bBlocking = false);
+	EWebNativeAlphaTileRequestResult RequestTextureAlphaTile(
+		FSlateTexture2DRHIRef* SlateTexture,
+		const FIntPoint& TileOrigin,
+		uint64 RequestId,
+		FWebNativeAlphaTileResult& OutCompletedResult);
+	EWebNativeAlphaTilePollResult PollTextureAlphaTile(
+		FWebNativeAlphaTileResult& OutResult,
+		double BlockingDeadlineSeconds = 0.0);
 
 #if PLATFORM_LINUX && WN_USE_VULKAN_DMABUF
 	// Plan D: persistent HOST_VISIBLE VkImage + vkMapMemory (zero staging buffer).
@@ -279,7 +324,13 @@ public:
 
 private:
 	bool EnsureShareable(FSlateTexture2DRHIRef* SlateTexture);
-	bool ReadTextureAlphaD3D12(FSlateTexture2DRHIRef* SlateTexture, int32 X, int32 Y, int32 SampleBlockSize, uint8& OutMaxAlpha, bool bBlocking);
+	EWebNativeAlphaTileRequestResult RequestTextureAlphaTileD3D12(
+		FSlateTexture2DRHIRef* SlateTexture,
+		const FIntPoint& TileOrigin,
+		uint64 RequestId);
+	EWebNativeAlphaTilePollResult PollTextureAlphaTileD3D12(
+		FWebNativeAlphaTileResult& OutResult,
+		double BlockingDeadlineSeconds);
 
 #if PLATFORM_LINUX && WN_USE_VULKAN_DMABUF
 	// Import a DMA-BUF frame shared by CEF into a Vulkan image.
@@ -314,12 +365,12 @@ private:
 	TComPtr<ID3D11Texture2D> CachedDestD3D11Texture;
 
 	TComPtr<ID3D11Texture2D> AlphaReadbackTexture;
-	FIntPoint AlphaReadbackTextureSize = FIntPoint::ZeroValue;
-	FIntPoint AlphaReadbackPendingOrigin = FIntPoint::ZeroValue;
-	FIntPoint AlphaReadbackPendingSize = FIntPoint::ZeroValue;
+	DXGI_FORMAT AlphaReadbackTextureFormat = DXGI_FORMAT_UNKNOWN;
+	FWebNativeAlphaTileResult AlphaReadbackPendingResult;
 	bool bAlphaReadbackPending = false;
+	bool bAlphaReadbackDisabled = false;
+	double AlphaReadbackStageStartSeconds = 0.0;
 	TSharedPtr<FWebNativeD3D12AlphaSubmission, ESPMode::ThreadSafe> D3D12AlphaSubmission;
-	FTextureRHIRef D3D12AlphaReusableTexture;
 	TAtomic<bool> bD3DDeviceRemoved{ false };
 	bool bLoggedCefSharedTextureOpenFailure = false;
 #elif PLATFORM_LINUX && WN_USE_VULKAN_DMABUF
