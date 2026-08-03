@@ -121,6 +121,11 @@ if %errorlevel% neq 0 (
     pause
     exit /b 1
 )
+
+:: Rename Windows -> WindowsXX
+if exist "%ARCHIVE%\Windows%VER%" rd /s /q "%ARCHIVE%\Windows%VER%"
+ren "%ARCHIVE%\Windows" "Windows%VER%"
+
 echo.
 echo [OK] Win64 done.
 echo.
@@ -158,6 +163,11 @@ if %errorlevel% neq 0 (
     pause
     exit /b 1
 )
+
+:: Rename Linux -> LinuxXX
+if exist "%ARCHIVE%\Linux%VER%" rd /s /q "%ARCHIVE%\Linux%VER%"
+ren "%ARCHIVE%\Linux" "Linux%VER%"
+
 echo.
 echo [OK] Linux done.
 
@@ -165,9 +175,11 @@ echo [OK] Linux done.
 echo.
 echo ============================================
 echo   Done: UE5.%VER:~1%
-echo   Output: %ARCHIVE%
+if %DO_WIN64%==1 echo   Win64: %ARCHIVE%\Windows%VER%
+if %DO_LINUX%==1 echo   Linux: %ARCHIVE%\Linux%VER%
 echo ============================================
 echo.
 
-start "" "%ARCHIVE%"
+if %DO_WIN64%==1 start "" "%ARCHIVE%\Windows%VER%"
+if %DO_WIN64%==0 if %DO_LINUX%==1 start "" "%ARCHIVE%\Linux%VER%"
 pause

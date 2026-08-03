@@ -60,6 +60,17 @@
 #endif
 
 // ────────────────────────────────────────────────────────
+// AllowShrinking parameter: bool → EAllowShrinking (UE5.4+)
+//   In UE 5.8 the deprecated bool overload is fully removed,
+//   so EAllowShrinking::No is the only option.
+// ────────────────────────────────────────────────────────
+#if WN_UE5_4_PLUS
+	#define WN_ALLOW_NO_SHRINKING EAllowShrinking::No
+#else
+	#define WN_ALLOW_NO_SHRINKING false
+#endif
+
+// ────────────────────────────────────────────────────────
 // TArray::RemoveAt signature change (UE5.5+)
 //     UE5.5+: RemoveAt(Index, Count, EAllowShrinking)
 //     UE5.4-: RemoveAt(Index, Count, bool bAllowShrinking)

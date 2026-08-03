@@ -353,11 +353,11 @@ public class WebNativeBrowserCore : ModuleRules
 				PublicAdditionalLibraries.Add(LibCefDllWrapperIndexed);
 			}
 
-			// Link against libcef.so for C API symbols (must come AFTER
+			// Link against libcef_wn.so for C API symbols (must come AFTER
 			// libcef_dll_wrapper). We must link from the Binaries directory so
 			// the linker embeds a Binaries/... RUNPATH into the ELF — the
 			// Source directory does not exist in a packaged build and would
-			// cause "cannot open shared object file: libcef.so" at startup.
+			// cause "cannot open shared object file: libcef_wn.so" at startup.
 			// On a clean build the Binaries copy may not exist yet, so we copy
 			// it from Source first (same as the staging step does later).
 			string LibCefSo = Path.Combine(CefRuntime, "libcef_wn.so");

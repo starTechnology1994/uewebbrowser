@@ -8147,7 +8147,7 @@ void SWebNativeBrowser::InvalidateAcceleratedHitTestAlpha(const TArray<FIntRect>
 			}
 			if (!bAnyValid)
 			{
-				GpuAlphaTiles.RemoveAtSwap(TileIndex, 1, false);
+				GpuAlphaTiles.RemoveAtSwap(TileIndex, 1, WN_ALLOW_NO_SHRINKING);
 			}
 		}
 
