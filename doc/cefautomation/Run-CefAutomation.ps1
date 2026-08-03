@@ -31,7 +31,10 @@ param(
     [int]    $HoldSec          = 3,
     [switch] $SkipLaunch,
     [switch] $Screenshots,
-    [switch] $KillOnExit
+    [switch] $KillOnExit,
+    [string] $RemoteBaseUrl    = '',
+    [string] $RemoteSshAlias   = '',
+    [string] $SshExe           = 'C:\Program Files\Git\usr\bin\ssh.exe'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -200,9 +203,20 @@ $ShotDir     = Join-Path $PSScriptRoot 'screenshots'
 $ProcName    = "UE${Version}_WebNative"
 
 if (-not (Test-Path $ProjDir)) { Write-Host "[FATAL] Project dir not found: $ProjDir" -ForegroundColor Red; exit 2 }
+$IsRemote = ($RemoteBaseUrl -ne '')
 $HtmlDir = if (Test-Path $RelHtmlDir) { $RelHtmlDir } else { $SrcHtmlDir }
-if (-not (Test-Path $HtmlDir)) { Write-Host "[FATAL] HTML dir not found: $HtmlDir" -ForegroundColor Red; exit 2 }
+if (-not $IsRemote -and -not (Test-Path $HtmlDir)) { Write-Host "[FATAL] HTML dir not found: $HtmlDir" -ForegroundColor Red; exit 2 }
 if ($Screenshots -and -not (Test-Path $ShotDir)) { New-Item -ItemType Directory -Path $ShotDir | Out-Null }
+
+# URL prefix for case HTML pages.
+#  - local mode:    file:///E:/.../Release/Windows51/.../html
+#  - remote mode:   file:///home/pc/.../html  (pages live on the remote machine)
+$baseUrl = if ($IsRemote) { $RemoteBaseUrl.TrimEnd('/') } else { 'file:///' + ($HtmlDir.Replace('\', '/')) }
+if ($IsRemote) {
+    Write-Host "[REMOTE] attaching to remote UE via SSH tunnel (base URL: $baseUrl)" -ForegroundColor Yellow
+    if (-not (Test-Path $SshExe)) { Write-Host "[FATAL] SshExe not found: $SshExe" -ForegroundColor Red; exit 2 }
+    if (-not $SkipLaunch) { Write-Host "[FATAL] remote mode requires -SkipLaunch (launch the app on the remote host first)" -ForegroundColor Red; exit 2 }
+}
 
 # ================================================================
 #  CDP HELPERS
@@ -648,6 +662,20 @@ function Get-DevToolsPort {
 }
 
 function Get-MainProcessMem {
+    if ($IsRemote) {
+        # sample the remote UE process over SSH (rss KB -> bytes). No local process exists.
+        if ($RemoteSshAlias) {
+            $p = $ProcName.Replace('.exe', '')
+            $out = & $SshExe -o BatchMode=yes $RemoteSshAlias "ps -eo rss=,comm= | grep -i '$p' | grep -v grep | awk '{s+=\$1} END {print s+0}'" 2>$null
+            $kb = 0
+            if ($out) {
+                $last = @($out) | Select-Object -Last 1
+                if ($last -match '^\d+$') { [int64]$kb = [int64]$last }
+            }
+            return @{ WS = ($kb * 1KB); Count = if ($kb -gt 0) { 1 } else { 0 } }
+        }
+        return @{ WS = 0; Count = 0 }
+    }
     $ps = Get-Process -Name $ProcName -ErrorAction SilentlyContinue
     if (-not $ps) { return @{ WS = 0; Count = 0 } }
     $main = $ps | Sort-Object WorkingSet64 -Descending | Select-Object -First 1
@@ -701,7 +729,7 @@ try {
         [System.Threading.CancellationToken]::None).GetAwaiter().GetResult()
 } catch { Write-Host "[FATAL] ws connect failed: $_" -ForegroundColor Red; exit 2 }
 
-$IndexUrl = 'file:///' + ($HtmlDir.Replace('\', '/')) + '/Index.html'
+$IndexUrl = $baseUrl + '/Index.html'
 $results  = @()
 $mem0 = Get-MainProcessMem
 Write-Host ("[MEM] baseline: WS=" + (Format-Mb $mem0.WS) + " procs=" + $mem0.Count)
@@ -709,7 +737,7 @@ Write-Host ("[MEM] baseline: WS=" + (Format-Mb $mem0.WS) + " procs=" + $mem0.Cou
 foreach ($case in $selected) {
     $def = $CasesDef[$case]
     $file = $def.File
-    $caseUrl = 'file:///' + ($HtmlDir.Replace('\', '/')) + '/' + $file
+    $caseUrl = $baseUrl + '/' + $file
 
     if ($case -eq '0' -and $Url) {
         # user supplied -Url: navigate straight to the external site and skip steps

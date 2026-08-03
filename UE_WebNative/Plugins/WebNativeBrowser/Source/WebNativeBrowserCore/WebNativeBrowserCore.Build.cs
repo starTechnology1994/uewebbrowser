@@ -298,22 +298,20 @@ public class WebNativeBrowserCore : ModuleRules
 		}
 		else if (Target.Platform == UnrealTargetPlatform.Linux || Target.Platform == UnrealTargetPlatform.LinuxArm64)
 		{
-			// UE5.1-5.4 VulkanRHI does not propagate all Vulkan ThirdParty include
-			// paths to dependent modules when cross-compiling. Add them explicitly.
+			// VulkanRHI does not propagate Vulkan ThirdParty include paths to
+			// dependent modules when cross-compiling for Linux (all UE5 versions).
+			// Add them explicitly.
 			// Include/vulkan/ is needed for #include <vulkan.h> in IVulkanDynamicRHI.h.
 			// Include/ is needed for #include "vk_video/..." in vulkan_core.h.
-			if (Target.Version.MajorVersion == 5 && Target.Version.MinorVersion <= 4)
+			string VulkanIncludeBase = Path.Combine(EngineDirectory, "Source", "ThirdParty", "Vulkan", "Include");
+			string VulkanIncludeVulkan = Path.Combine(VulkanIncludeBase, "vulkan");
+			if (Directory.Exists(VulkanIncludeVulkan))
 			{
-				string VulkanIncludeBase = Path.Combine(EngineDirectory, "Source", "ThirdParty", "Vulkan", "Include");
-				string VulkanIncludeVulkan = Path.Combine(VulkanIncludeBase, "vulkan");
-				if (Directory.Exists(VulkanIncludeVulkan))
-				{
-					PublicSystemIncludePaths.Add(VulkanIncludeVulkan);
-				}
-				if (Directory.Exists(VulkanIncludeBase))
-				{
-					PublicSystemIncludePaths.Add(VulkanIncludeBase);
-				}
+				PublicSystemIncludePaths.Add(VulkanIncludeVulkan);
+			}
+			if (Directory.Exists(VulkanIncludeBase))
+			{
+				PublicSystemIncludePaths.Add(VulkanIncludeBase);
 			}
 
 			// Architecture detection: UnrealArch.bIsArm64 (UE5.1-5.7) vs

@@ -276,6 +276,50 @@ $msg = @{ id=2; method='Input.dispatchMouseEvent'; params=@{
 脚本已内置内存采样（`WS_MB` / baseline / final）。配合 `-HoldSec` 加长停留时间，
 可观察单案例长时间运行的内存曲线；多次运行取差值即可判断是否有泄漏。
 
+### 4.4 远程调试（SSH 隧道操控远程机器）
+
+**原理**：CDP 走 HTTP/WebSocket，端口可被 SSH 隧道转发到本机。脚本 attach 本地隧道
+端口，用与本地完全相同的 **CDP 真实鼠标/键盘事件**操控远程 UE 页面——事件由远程 CEF
+分发，等价于在远程机器上模拟人工测试（Linux/Windows 产物均可）。
+
+**远程机器准备**：
+
+```bash
+# 1. 部署 UE Linux 打包产物（确保 15 个案例 HTML 齐全）
+# 2. 启动 UE（GUI 会话下），确认 DevTools 端口在监听
+ss -tln | grep 92           # 应看到 922x
+```
+
+**本机建隧道**（把远程 9223 转发到本地 9223，保持运行）：
+
+```powershell
+ssh -N -L 9223:127.0.0.1:9223 kylin-pc
+```
+
+**运行脚本**（必须 `-SkipLaunch`）：
+
+```powershell
+.\Run-CefAutomation.ps1 -SkipLaunch `
+  -RemoteBaseUrl "file:///home/pc/TestWeb/Linux51/UE51_WebNative/Plugins/WebNativeBrowser/Content/webnative/html" `
+  -RemoteSshAlias kylin-pc
+```
+
+新增参数：
+
+| 参数 | 说明 |
+|------|------|
+| `-RemoteBaseUrl` | 远程 HTML 目录的 `file:///` 前缀，脚本据此构造案例 URL（必填启用远程模式） |
+| `-RemoteSshAlias` | SSH 别名；提供后内存监控改为 ssh 采样远程进程 RSS |
+| `-SshExe` | ssh 可执行文件路径（默认 `C:\Program Files\Git\usr\bin\ssh.exe`） |
+
+注意事项：
+
+- 远程模式必须 `-SkipLaunch`（脚本无法远程启动进程，需先在远程手动启动 UE）
+- 不提供 `-RemoteSshAlias` 时内存监控显示 0（本地无进程）
+- `-KillOnExit` 在远程模式不生效（不会杀远程进程）
+- 隧道建议固定用本地 9223（脚本端口扫描从 9223 起）；若本地也在跑 UE，
+  改用 `-L 9224:127.0.0.1:9223` 并把本地 UE 停掉或换个端口段
+
 ---
 
 ## 5. 常见问题
@@ -287,7 +331,7 @@ $msg = @{ id=2; method='Input.dispatchMouseEvent'; params=@{
 | 无法 attach 页面 | 应用最小化/后台时 DevTools target 仍可用；确认 `type=page` |
 | 打包版本不更新 | 案例 HTML 在 `Plugins/WebNativeBrowser/Content/webnative/html`，重新打包生效 |
 | 中文 title 乱码 | 控制台编码问题，脚本输出已用 UTF-8，正常显示 |
-| Linux 版本 | 原理相同（端口不变），但脚本目前面向 Windows 打包产物 |
+| Linux 版本 | 原理相同（端口不变）。Windows 脚本已支持远程模式：SSH 隧道转发 + `-RemoteBaseUrl`/`-RemoteSshAlias`（见 4.4） |
 
 ---
 

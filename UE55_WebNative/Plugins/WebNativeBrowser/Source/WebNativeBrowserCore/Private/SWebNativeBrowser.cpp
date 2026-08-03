@@ -5133,9 +5133,16 @@ if(f)f.style.width=d.percent+'%%';
 			RecordPerfMonitorFrame();
 		}
 
+		// Heartbeat log at most once every 60 seconds, mirroring the GPU
+		// OnAcceleratedPaint cadence (frame-count based logging spammed
+		// ~1 line/sec at 60fps; time-based is stable regardless of FPS).
 		static int32 PaintCount = 0;
-		if ((++PaintCount) % 60 == 1)
+		static double LastHeartbeatTime = 0.0;
+		++PaintCount;
+		const double HeartbeatNow = FPlatformTime::Seconds();
+		if (HeartbeatNow - LastHeartbeatTime >= 60.0)
 		{
+			LastHeartbeatTime = HeartbeatNow;
 			UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: OnPaint (CPU) %dx%d type=%d, frame#%d"),
 				Width, Height, (int32)Type, PaintCount);
 		}
@@ -5320,9 +5327,13 @@ if(f)f.style.width=d.percent+'%%';
 
 		++AcceleratedPaintFrameCount;
 		{
-			// Log every call for first 10 frames, then every 60 frames
-			if (AcceleratedPaintFrameCount <= 10 || AcceleratedPaintFrameCount % 60 == 1)
+			// Heartbeat log at most once every 60 seconds, mirroring the
+			// Windows OnAcceleratedPaint cadence (frame-count based logging
+			// spammed ~1 line/sec at 60fps; time-based is stable regardless of FPS).
+			const double Now = FPlatformTime::Seconds();
+			if (Now - LastAcceleratedPaintLogSeconds >= 60.0)
 			{
+				LastAcceleratedPaintLogSeconds = Now;
 				UE_LOG(LogWebNative, Verbose, TEXT("WebNativeBrowser: OnAcceleratedPaint (Linux) type=%d, frame#%d, plane_count=%d, format=%lu, modifier=%llu"),
 					(int32)Type, AcceleratedPaintFrameCount,
 					(int32)Info.plane_count,
