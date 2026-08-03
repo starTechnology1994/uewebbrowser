@@ -2042,15 +2042,15 @@ bool FWebNativeBrowserCoreModule::EnsureCefInitialized()
 	}
 	FPlatformMisc::SetEnvironmentVar(TEXT("LD_LIBRARY_PATH"), *NewLdPath);
 
-	const FString LibCefPath = FPaths::Combine(RuntimeDir, TEXT("libcef.so"));
-	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: loading libcef.so from %s"), *LibCefPath);
+	const FString LibCefPath = FPaths::Combine(RuntimeDir, TEXT("libcef_wn.so"));
+	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: loading libcef_wn.so from %s"), *LibCefPath);
 	LibCefHandle = FPlatformProcess::GetDllHandle(*LibCefPath);
 	if (!LibCefHandle)
 	{
 		UE_LOG(LogWebNative, Error, TEXT("WebNativeBrowser: failed to load %s"), *LibCefPath);
 		return false;
 	}
-	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: libcef.so loaded successfully."));
+	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: libcef_wn.so loaded successfully."));
 #else
 	const FString LibCefPath = FPaths::Combine(RuntimeDir, TEXT("libcef_wn.dll"));
 	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: loading libcef_wn.dll from %s"), *LibCefPath);
