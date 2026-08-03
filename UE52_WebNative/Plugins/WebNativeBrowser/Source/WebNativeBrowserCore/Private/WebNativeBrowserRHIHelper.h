@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "RHI.h"
 #include "Templates/Function.h"
 #include "WebNativeVersionCompatibility.h"
 

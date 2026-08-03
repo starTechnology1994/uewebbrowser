@@ -137,12 +137,13 @@ public class WebNativeBrowserCore : ModuleRules
 			PrivateDefinitions.Add("_WINSOCKAPI_");
 		}
 
-		// UE5.1 + Unity Build + VS2022: winbase.h (from Windows SDK) declares
+		// UE5.1-5.7 + Unity Build + VS2022: winbase.h (from Windows SDK) declares
 		// _InterlockedIncrement / _InterlockedDecrement / _InterlockedExchange
 		// as inline functions that collide with MSVC compiler intrinsics.
 		// Disabling unity builds forces per-file PCH ordering, which ensures
 		// MinWindows.h is processed before Windows.h, avoiding the conflict.
-		if (Target.Version.MajorVersion == 5 && Target.Version.MinorVersion == 1)
+		// UE5.8 的 Windows 平台头已修复该冲突，可保持默认 Unity 构建。
+		if (Target.Version.MajorVersion == 5 && Target.Version.MinorVersion <= 7)
 		{
 			bUseUnity = false;
 		}

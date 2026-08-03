@@ -159,7 +159,7 @@ function Set-InstalledDescriptor
 		[Parameter(Mandatory = $true)][string[]]$TargetPlatforms
 	)
 
-	$descriptor = Get-Content -LiteralPath $DescriptorPath -Raw |
+	$descriptor = Get-Content -LiteralPath $DescriptorPath -Raw -Encoding UTF8 |
 		ConvertFrom-Json
 	$descriptor.Installed = $true
 	$descriptor.SupportedTargetPlatforms = @($TargetPlatforms)
@@ -218,6 +218,37 @@ function Remove-UnselectedPlatformPayloads
 			{
 				Remove-DirectoryTree -Path $linuxArm64Payload
 			}
+		}
+	}
+}
+
+function Remove-StaleCefFiles
+{
+	param([Parameter(Mandatory = $true)][string]$PackageRoot)
+
+	# libcef 已更名为 libcef_wn。清理任何旧名文件（libcef.dll / libcef.so /
+	# libcef.lib）以及非运行时产物（debug.log、bootstrap.exe、bootstrapc.exe），
+	# 确保它们不会被误打进发布包。
+	$staleNames = @(
+		'libcef.dll',
+		'libcef.so',
+		'libcef.lib',
+		'debug.log',
+		'bootstrap.exe',
+		'bootstrapc.exe')
+
+	foreach ($cefRoot in @(
+		(Join-Path $PackageRoot 'Binaries\ThirdParty\CEF'),
+		(Join-Path $PackageRoot 'Source\ThirdParty\CEF')))
+	{
+		if (-not (Test-Path -LiteralPath $cefRoot -PathType Container))
+		{
+			continue
+		}
+		foreach ($staleName in $staleNames)
+		{
+			Get-ChildItem -LiteralPath $cefRoot -Recurse -File -Filter $staleName |
+				Remove-Item -Force
 		}
 	}
 }
@@ -286,19 +317,19 @@ function Assert-RuntimeFiles
 			'Win64'
 			{
 				$requiredFiles = @(
-					'Binaries\ThirdParty\CEF\Win64\libcef.dll',
+					'Binaries\ThirdParty\CEF\Win64\libcef_wn.dll',
 					'Binaries\ThirdParty\CEF\Win64\WebNativeBrowserHelper.exe')
 			}
 			'Linux'
 			{
 				$requiredFiles = @(
-					'Binaries\ThirdParty\CEF\Linux\x86_64\libcef.so',
+					'Binaries\ThirdParty\CEF\Linux\x86_64\libcef_wn.so',
 					'Binaries\ThirdParty\CEF\Linux\x86_64\WebNativeBrowserHelper')
 			}
 			'LinuxArm64'
 			{
 				$requiredFiles = @(
-					'Binaries\ThirdParty\CEF\Linux\arm64\libcef.so',
+					'Binaries\ThirdParty\CEF\Linux\arm64\libcef_wn.so',
 					'Binaries\ThirdParty\CEF\Linux\arm64\WebNativeBrowserHelper')
 			}
 			default { throw "未知的平台：$targetPlatform" }
@@ -456,6 +487,7 @@ function ConvertTo-ClosedPackage
 	Remove-UnselectedPlatformPayloads `
 		-PackageRoot $PackageRoot `
 		-TargetPlatforms $TargetPlatforms
+	Remove-StaleCefFiles -PackageRoot $PackageRoot
 	New-ProtectedPrecompiledStore -PackageRoot $PackageRoot
 
 	if (Test-Path -LiteralPath $corePrivate)
@@ -479,6 +511,9 @@ function ConvertTo-ClosedPackage
 		Remove-Item -Force
 	Get-ChildItem -LiteralPath $PackageRoot -Recurse -File -Filter '*.license' |
 		Remove-Item -Force
+	# 开发/版本控制辅助文件不属于发布内容，不随包分发
+	Get-ChildItem -LiteralPath $PackageRoot -Recurse -File -Filter '.gitignore' |
+		Remove-Item -Force
 
 	Set-InstalledDescriptor `
 		-DescriptorPath $descriptorPath `
@@ -501,6 +536,26 @@ function ConvertTo-ClosedPackage
 	if (@(Get-ChildItem -LiteralPath $PackageRoot -Recurse -File -Filter '*.license').Count -ne 0)
 	{
 		throw '封闭包中仍有开发许可证。'
+	}
+	if (@(Get-ChildItem -LiteralPath $PackageRoot -Recurse -File -Filter '.gitignore').Count -ne 0)
+	{
+		throw '封闭包中仍有 .gitignore 文件。'
+	}
+
+	$staleCefFiles = @(
+		Get-ChildItem -LiteralPath $PackageRoot -Recurse -File |
+			Where-Object {
+				$_.Name -in @(
+					'libcef.dll',
+					'libcef.so',
+					'libcef.lib',
+					'debug.log',
+					'bootstrap.exe',
+					'bootstrapc.exe')
+			})
+	if ($staleCefFiles.Count -ne 0)
+	{
+		throw '封闭包中仍有旧版 libcef 或非运行时文件。'
 	}
 
 	$protectedManifest = Join-Path $PackageRoot (
@@ -618,7 +673,7 @@ foreach ($requiredSourceFile in @(
 	}
 }
 
-$sourceDescriptorObject = Get-Content -LiteralPath $sourceDescriptor -Raw |
+$sourceDescriptorObject = Get-Content -LiteralPath $sourceDescriptor -Raw -Encoding UTF8 |
 	ConvertFrom-Json
 if (-not ($sourceDescriptorObject.Modules.Name -contains 'WebNativeBrowserCore'))
 {

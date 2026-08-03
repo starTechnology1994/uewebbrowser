@@ -3,10 +3,10 @@
 	"Version": 1,
 	"VersionName": "1.0.0",
 	"FriendlyName": "WebNative Browser",
-	"Description": "High-performance CEF WebView for Unreal Engine 5.1-5.8. Native GPU shared-texture rendering on Win64 (D3D11/D3D12) and Linux (Vulkan DMA-BUF) with full drag & drop, Chinese IME, and clipboard support. Feels native — Kylin / UOS compatible.",
+	"Description": "High-performance enterprise-grade cross-platform Web UI and Chromium browser solution for Unreal Engine 5.1-5.8. Brings Vue, React and modern web apps into UE5 with efficient JavaScript to Blueprint/C++ messaging, Web-to-scene drag or click placement, video, transparency, iframes, file workflows, Chinese IME, multi-widget and multi-instance support on Windows, Linux x86_64 and Linux ARM64.",
 	"Category": "Web Browser",
 	"CanContainContent": true,
-	"IsBetaVersion": true,
+	"IsBetaVersion": false,
 	"Installed": false,
 	"Plugins": [
 		{

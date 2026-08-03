@@ -103,11 +103,20 @@ doc\cefautomation\Run-CefAutomation.ps1
 # 案例 0 加载指定 URL（默认 bilibili）
 .\Run-CefAutomation.ps1 -Cases 0 -Url https://www.bilibili.com
 
+# 案例 0 用真实打字测试（-Url "" 时走 #urlInput 逐字符输入 → 点击 Go）
+.\Run-CefAutomation.ps1 -Cases 0 -Url ""
+
 # 附加到已运行的实例（不启动）
 .\Run-CefAutomation.ps1 -SkipLaunch
 
+# 每个案例保存 PNG 截图到 doc\cefautomation\screenshots
+.\Run-CefAutomation.ps1 -Screenshots
+
 # 测试完成后杀掉 UE 进程
 .\Run-CefAutomation.ps1 -KillOnExit
+
+# 长驻单案例观察内存曲线
+.\Run-CefAutomation.ps1 -Cases 1 -HoldSec 60
 ```
 
 参数一览：
@@ -116,10 +125,11 @@ doc\cefautomation\Run-CefAutomation.ps1
 |------|------|------|
 | `-Version` | `51` | UE 版本（51-58） |
 | `-Cases` | `all` | 案例号，逗号分隔，如 `0,1,9` |
-| `-Url` | `https://www.bilibili.com` | 案例 0 加载的外部 URL |
+| `-Url` | `https://www.bilibili.com` | 案例 0 的外部 URL；传空串 `""` 则改为真实打字测试 |
 | `-WaitPageSec` | `25` | 单案例最长等待时间（秒） |
 | `-HoldSec` | `3` | 案例加载后停留采样内存（秒） |
 | `-SkipLaunch` | 关 | 不启动进程，attach 已运行的实例 |
+| `-Screenshots` | 关 | 每个案例测试后保存 PNG 到 `doc\cefautomation\screenshots` |
 | `-KillOnExit` | 关 | 结束时强制结束 UE 进程 |
 | `-PortMin` / `-PortMax` | `9223` / `9262` | 调试端口扫描范围 |
 
@@ -129,13 +139,15 @@ doc\cefautomation\Run-CefAutomation.ps1
 
 ```
 Index.html（主界面）
-   │  Page.navigate → 案例 N
+   │  Ensure-Page：导航 → 校验 URL（file:// 导航会重建 DevTools target，自动重连）
    ▼
 案例 N 加载 → 等待 readyState=complete
-   │  等待 HoldSec 秒（期间页面活跃渲染）
+   │  等待 HoldSec 秒（期间采样内存）
    ▼
-运行案例专属 JS 验证（Runtime.evaluate）
-   │  Page.navigate → 返回 Index.html
+执行案例 Steps（模拟人工操作 + 断言，见 4.1）
+   │  可选：Page.captureScreenshot 保存 PNG
+   ▼
+Ensure-Page：返回 Index.html（同样自动重连）
    ▼
 确认回到主界面 → 采样进程内存 → 下一个案例
 ```
@@ -143,25 +155,32 @@ Index.html（主界面）
 **核心设计：始终以 Index.html 为主界面往返。** 案例之间通过返回主界面做隔离，
 不残留上一个案例的页面状态，模拟真实用户"进案例 → 测试 → 返回"的操作路径。
 
+> 注意：导航 `file://` 页面时 CEF 会重建 DevTools target，旧 WebSocket 立即失效。
+> 脚本用 `Ensure-Page` 统一处理：断言连接 → 断线自动重连 → 校验 `location.href`
+> 是否为目标页面，因此导航/返回在 CEF 下是可靠的。
+
 ### 3.4 案例清单与验证项
 
-| 案例 | 文件 | 专项验证 |
+每个案例在 `$CasesDef` 中定义自己的 `Steps`，通过 **CDP Input 域模拟真实人工操作**
+（鼠标点击/拖拽/滚轮/键盘打字）后再用 JS 断言结果：
+
+| 案例 | 文件 | 专项验证（模拟人工操作） |
 |------|------|----------|
-| 0 | WebView Loader | 导航到外部 URL（默认 B 站），读取 `location.href` |
-| 1 | Message Channel | `WebNative.on` 存在、按钮数量 |
-| 2 | Interaction | DOM 按钮数、canvas |
-| 3 | DigitalTwin | canvas（ECharts/three 渲染容器） |
-| 4 | Play Video | iframe 数量 |
-| 5 | Input Tester | 键盘按键 DOM |
-| 6 | Iframe Loader | 4 个独立 iframe |
-| 7 | Data Dashboard | canvas + 图表容器数量 |
-| 8 | 3D Globe GIS | canvas（WebGL 球体） |
-| 9 | WebGL 3D Demo | canvas 能否获取 webgl context |
-| 10 | Transparent Overlay | 透明控制按钮 |
-| 11 | WebSocket Realtime | 连接控制按钮 |
-| 12 | Performance Bench | 基准按钮 |
-| 13 | WebRTC Demo | 能力检测按钮 |
-| 14 | Iframe ↔ UE Bridge | iframe（桥接容器） |
+| 0 | WebView Loader | 逐字符输入 URL 并点击 Go，页面导航到输入地址 |
+| 1 | Message Channel | 输入发送次数 100，点击 Send，JS→UE 循环启动 |
+| 2 | Interaction | 拖拽音量滑条、打开自定义下拉选择 Beta |
+| 3 | DigitalTwin | 点击 Open Video 打开视频浮层（show 类） |
+| 4 | Play Video | 点击 Load 注入视频 iframe |
+| 5 | Input Tester | 点击页面聚焦后按 A 键，事件列表出现 keydown |
+| 6 | Iframe Loader | iframe 区域加载完成 |
+| 7 | Data Dashboard | ECharts canvas 渲染 + 鼠标滚轮滚动仪表板 |
+| 8 | 3D Globe GIS | 点击自动旋转 + 悬停/拖拽地球（可选） |
+| 9 | WebGL 3D Demo | canvas 能取到 webgl/webgl2 上下文 |
+| 10 | Transparent Overlay | 真实鼠标拖拽滑条到精确值 128 |
+| 11 | WebSocket Realtime | 点击 Connect，WebSocket 连接成功 |
+| 12 | Performance Bench | 点击 Run 启动基准（状态 != Idle） |
+| 13 | WebRTC Demo | 摄像头/录屏能力按钮存在 |
+| 14 | Iframe ↔ UE Bridge | 桥接 iframe 注入完成 |
 
 ### 3.5 输出示例
 
@@ -169,7 +188,7 @@ Index.html（主界面）
 [OK] CEF devtools port = 9223
 [OK] attached to: file:///.../Index.html
 [MEM] baseline: WS=795.7 MB procs=2
-[PASS] case 0   title=哔哩哔哩 ...      backToIndex=True WS=794.9 MB
+[PASS] case 0   title=哔哩哔哩 ...      backToIndex=True WS=794.9 MB  trend=+0.8 MB  (0.11 MB/s)
       detail: {"url":"https://www.bilibili.com/","hasInput":false}
 ...
 [RESULT] ALL 15 CASES PASS   （退出码 0）
@@ -178,15 +197,69 @@ Index.html（主界面）
 - 退出码 `0`：全部通过
 - 退出码 `1`：有案例失败
 - 退出码 `2`：致命错误（找不到 exe / 端口超时等）
+- 退出码 `3`：检测到可疑内存增长（LEAK?）
+
+### 内存监控说明
+
+脚本在每个案例的 `HoldSec` 停留期间按秒采样主进程 WorkingSet：
+
+| 输出字段 | 含义 |
+|----------|------|
+| `baseline` | 测试开始时内存 |
+| `trend` / `Rate_MBs` | 案例停留期间的增量与每秒增长率 |
+| `final` | 全部案例结束后内存 |
+
+- 增长率 `> 10 MB/s` 且采样点 ≥ 5 时标记为 **LEAK?**（洋红色），退出码 3
+- 配合 `-HoldSec 60` 可对单个案例长时间驻留观察内存曲线，用于泄漏定位：
+  ```powershell
+  .\Run-CefAutomation.ps1 -Cases 1 -HoldSec 60 -Url https://www.bilibili.com
+  ```
 
 ---
 
 ## 4. 进阶用法
 
-### 4.1 案例专项 JS 注入
+### 4.1 案例 Steps 定义（模拟人工测试）
 
-在 `Run-CefAutomation.ps1` 顶部的 `$CasesDef` 里修改 `Verify` 字段即可定制每个
-案例的验证逻辑。表达式必须 `returnByValue` 可序列化（推荐用 `JSON.stringify({...})`）。
+在 `Run-CefAutomation.ps1` 顶部的 `$CasesDef` 里为每个案例配置 `Steps` 数组。
+每一步都是"模拟人工操作 + 断言"，脚本用 CDP `Input` 域发出**真实鼠标/键盘事件**
+（不是 JS 注入），页面收到的就是用户真实操作：
+
+| 步骤类型 | 参数 | 行为 |
+|----------|------|------|
+| `wait` | `Selector` | 等待元素出现 |
+| `waitJs` | `Expr` | 轮询 JS 表达式为真（表达式须为纯表达式/IIFE，勿用顶层 `var` 语句） |
+| `click` | `Selector` | 真实鼠标点击（`ClickCount` 双击、`Button` 右键） |
+| `dblclick` | `Selector` | 真实双击 |
+| `rightclick` | `Selector` | 真实右键 |
+| `hover` | `Selector` | 悬停并停留 250ms |
+| `scroll` | `DeltaY` | 鼠标滚轮分 6 步滚动 |
+| `drag` | `Selector;Dx;Dy` | 分 8 步带抖动拖拽（模拟人手轨迹） |
+| `slider` | `Selector;Value` | 两段式把 range 滑块精确拖到指定值（含 thumb 半宽修正） |
+| `type` | `Selector;Value` | 点击聚焦 → Ctrl+A → 逐字符真实打字（带人类随机延迟） |
+| `input` | `Selector;Value` | JS 赋值兜底（不触发真实按键） |
+| `key` | `Code;Key;Vk` | 真实按键（`rawKeyDown` 保证页面收到 keydown） |
+| `assert` | `Expr;Msg` | 断言 JS 表达式为真 |
+| `js` | `Expr` | 执行 JS 并打印返回值 |
+| `sleep` | `Ms` | 等待 |
+
+- 步骤加 `Optional=1` 时失败只记 WARN，不判 FAIL
+- `waitJs` 的表达式必须是合法表达式（`var` 声明语句被 `!!()` 包裹会产生 SyntaxError，
+  脚本检测到会立刻标红并在控制台打印异常文本）
+
+示例：
+
+```powershell
+'5' = @{
+    File  = '5_InputTester.html'
+    Steps = @(
+        @{ Type = 'wait';  Selector = '#keyboard'; Msg = 'visual keyboard ready' }
+        @{ Type = 'click'; Selector = 'body';      Msg = 'click page to gain focus' }
+        @{ Type = 'key';   Code = 'KeyA'; Key = 'a'; Vk = 65; Msg = 'press key A' }
+        @{ Type = 'waitJs'; Expr = 'document.querySelectorAll("#eventList .evt-type.kd").length > 0'; TimeoutSec = 8; Msg = 'keydown logged' }
+    )
+}
+```
 
 ### 4.2 模拟交互（手动调试示例）
 

@@ -2,8 +2,9 @@
 
 #include "CoreMinimal.h"
 #include "IWebNativeBrowserCore.h"
-#include "RHIResources.h"
+#include "RHI.h"
 #include "Rendering/RenderingCommon.h"
+#include "Styling/SlateBrush.h"
 #include "Widgets/SLeafWidget.h"
 #include "Engine/Texture2D.h"
 #if PLATFORM_LINUX
