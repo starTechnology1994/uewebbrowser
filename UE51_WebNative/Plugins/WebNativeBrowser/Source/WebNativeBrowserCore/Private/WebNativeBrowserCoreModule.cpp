@@ -2032,8 +2032,8 @@ bool FWebNativeBrowserCoreModule::EnsureCefInitialized()
 	FPlatformMisc::SetEnvironmentVar(TEXT("WN_RUNTIME_DIR"), *RuntimeDir);
 
 #if PLATFORM_LINUX
-	// On Linux, set LD_LIBRARY_PATH so dlopen can find libcef.so dependencies
-	// then manually load libcef.so before CefInitialize
+	// On Linux, set LD_LIBRARY_PATH so dlopen can find libcef_wn.so dependencies
+	// then manually load libcef_wn.so before CefInitialize
 	FString CurrentLdPath = FPlatformMisc::GetEnvironmentVariable(TEXT("LD_LIBRARY_PATH"));
 	FString NewLdPath = RuntimeDir;
 	if (!CurrentLdPath.IsEmpty())
@@ -2221,10 +2221,10 @@ bool FWebNativeBrowserCoreModule::EnsureCefInitialized()
 		}
 	}
 
-	// Ensure LD_LIBRARY_PATH includes the absolute path to libcef.so.
+	// Ensure LD_LIBRARY_PATH includes the absolute path to libcef_wn.so.
 	// UE5 sets LD_LIBRARY_PATH with RELATIVE paths (e.g. ../../../...),
 	// but CEF subprocesses are spawned from different working directories
-	// so relative paths don't resolve -> libcef.so not found -> error_code=1002.
+	// so relative paths don't resolve -> libcef_wn.so not found -> error_code=1002.
 	{
 		TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin("WebNativeBrowser");
 		if (Plugin.IsValid())
