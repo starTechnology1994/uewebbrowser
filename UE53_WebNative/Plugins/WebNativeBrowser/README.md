@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
 
 WebNativeBrowser 是面向 Unreal Engine 5 的高性能企业级跨平台 Web UI
 与 Chromium 浏览器解决方案，提供原生浏览器体验，支持 Windows 和
@@ -594,11 +594,11 @@ allow_protected_media=true
 | ------------------------------- | ----- | --------------------------------- |
 | bEnableMouseTransparency        | true  | 启用透明穿透                      |
 | MouseTransparencyAlphaThreshold | 0-255 | 透明度阈值，低于此值穿透          |
-| MouseTransparencyMaskBlockSize  | 1-16  | 透明掩码块大小（性能 / 精度平衡） |
+| MouseTransparencyMaskBlockSize  | 1-8   | 透明掩码块大小（性能 / 精度平衡） |
 
 ## 配置参考
 
-所有配置项位于 `Config/DefaultGame.ini` 的 `[WebNative]` 节点下。以下列出插件读取的全部 **32 个配置项**，按功能分类说明。
+所有配置项位于 `Config/DefaultGame.ini` 的 `[WebNative]` 节点下。以下列出插件读取的全部 **35 个配置项**，按功能分类说明。
 
 > **配置优先级**：打包后可在 `<Project>/Saved/Config/Windows/Game.ini`（或 `Linux/Game.ini`）中覆盖默认值。只需添加 `[WebNative]` 节点并写入要覆盖的键即可，未写入的键保持 `DefaultGame.ini` 的默认值。
 >
@@ -610,20 +610,21 @@ allow_protected_media=true
 > show_cef_performance_monitor=true
 > ```
 >
-> 这样就只覆盖了 `show_cef_performance_monitor`，其余 32 项仍使用 `DefaultGame.ini` 的默认值。
+> 这样就只覆盖了 `show_cef_performance_monitor`，其余 35 项仍使用 `DefaultGame.ini` 的默认值。
 
 ### 常规设置
 
-| 配置键                           | 类型 | 默认值    | 说明                                                                                                                                                                            |
-| -------------------------------- | ---- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `clear_cache`                  | bool | `false` | 程序关闭时清除 CEF 浏览器缓存（Cookie、LocalStorage 等）。在 CEF 已释放所有文件句柄后安全删除                                                                                   |
-| `clear_log`                    | bool | `true`  | 程序关闭时清除 CEF 日志文件。在 CEF 已释放所有文件句柄后安全删除                                                                                                                |
-| `offgpu`                       | bool | `false` | 禁用 GPU 加速渲染，强制使用 CPU 软渲染。仅在 GPU 不可用时开启                                                                                                                   |
-| `touch_events`                 | bool | `false` | 启用触摸输入支持（移动端/触屏设备）                                                                                                                                             |
-| `keyboard_f5`                  | bool | `false` | 允许 F5 键刷新网页                                                                                                                                                              |
-| `ctrl_scale`                   | bool | `false` | 允许 Ctrl + 鼠标滚轮缩放网页                                                                                                                                                    |
-| `gpu_shared_mutex_per_adapter` | bool | `false` | 按 GPU 适配器限制 shared_texture 并发数（`true`：每物理 GPU 仅 1 个实例 GPU 加速，其余 CPU 降级；`false`：所有实例均可 GPU 加速，纯 D3D12 拷贝路径下已无跨设备冲突，**推荐 `false`**） |
-| `linux_single_process`         | bool | `true`  | 仅 Linux：`true` 使用兼容性优先的单进程模式；`false` 使用 Helper 多进程模式。CEF 初始化后不能动态切换，修改后需要重启程序                                                   |
+| 配置键                           | 类型 | 默认值    | 说明                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| -------------------------------- | ---- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `clear_cache`                  | bool | `false` | 程序关闭时清除 CEF 浏览器缓存（Cookie、LocalStorage 等）。在 CEF 已释放所有文件句柄后安全删除                                                                                                                                                                                                                                                                                                                                        |
+| `clear_log`                    | bool | `true`  | 程序关闭时清除 CEF 日志文件。在 CEF 已释放所有文件句柄后安全删除                                                                                                                                                                                                                                                                                                                                                                     |
+| `offgpu`                       | bool | `false` | 禁用 GPU 加速渲染，强制使用 CPU 软渲染。仅在 GPU 不可用时开启                                                                                                                                                                                                                                                                                                                                                                        |
+| `touch_events`                 | bool | `true`  | 启用触摸输入支持（移动端/触屏设备）                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `keyboard_f5`                  | bool | `false` | 允许 F5 键刷新网页                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `ctrl_scale`                   | bool | `false` | 允许 Ctrl + 鼠标滚轮缩放网页                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `gpu_shared_mutex_per_adapter` | bool | `false` | 按 GPU 适配器限制 shared_texture 并发数（`true`：每物理 GPU 仅 1 个实例 GPU 加速，其余 CPU 降级；`false`：所有实例均可 GPU 加速，纯 D3D12 拷贝路径下已无跨设备冲突，**推荐 `false`**）                                                                                                                                                                                                                                   |
+| `multi_open`                   | bool | `false` | 多实例多开模式：`false`（默认）单实例独占锁模式，检测到其他进程已持有锁时自动回退多开（每实例独立缓存/日志目录，避免 SQLite 文件锁冲突）；`true` 直接以多开模式运行，每实例使用独立缓存与日志目录。**云渲染/云游戏场景**：建议 `multi_open=true` 并配合 `clear_cache=true`、`clear_log=true` 使用——云渲染下每个客户端进程相互独立、一般不依赖浏览器缓存，多开实例各自使用独立缓存/日志目录，会话结束时自动清空即可 |
+| `linux_single_process`         | bool | `false` | 仅 Linux：`true` 使用兼容性优先的单进程模式；`false`（默认）使用 Helper 多进程模式。CEF 初始化后不能动态切换，修改后需要重启程序                                                                                                                                                                                                                                                                                                 |
 
 ### 调试与性能
 
@@ -668,10 +669,10 @@ allow_protected_media=true
 
 ### CEF 命令行参数
 
-| 配置键       | 类型   | 说明                                                                                                                                                                                            |
-| ------------ | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `cefcore`  | string | CEF 核心进程参数（CEF Core Args），影响所有子进程。常用：`disable-web-security`、`no-proxy-server`、`allow-file-access-from-files`、`allow-universal-access-from-files`                 |
-| `cef_args` | string | CEF 浏览器进程参数（CEF Extra Args），仅影响渲染进程。常用：`show-background-color`、`background-color=0x00000000`（透明背景）、`disable-features=SitePerProcess`（禁用站点隔离降低内存） |
+| 配置键       | 类型   | 说明                                                                                                                                                                                                                                                                                                                                                                                     |
+| ------------ | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cefcore`  | string | CEF 核心进程参数（CEF Core Args），影响所有子进程。常用：`disable-web-security`、`no-proxy-server`、`allow-file-access-from-files`、`allow-universal-access-from-files`                                                                                                                                                                                                          |
+| `cef_args` | string | CEF 浏览器进程参数（CEF Extra Args），仅影响渲染进程。常用：`show-background-color`、`background-color=0x00000000`（透明背景）。**站点隔离已默认禁用**：插件内置已追加 `disable-features=SitePerProcess,IsolateOrigins,OutOfBlinkCors,...`，无需在 `cef_args` 中重复配置；若重复写 `disable-features` 会以最后值覆盖内置完整列表，导致嵌入式场景所需的其他禁用项重新启用 |
 
 > **注意**：`cefcore` 和 `cef_args` 的区别：
 >
@@ -680,7 +681,7 @@ allow_protected_media=true
 
 ### Linux 单进程/多进程配置
 
-Linux 默认使用兼容性优先的单进程模式。客户可以在项目配置中选择：
+Linux 默认使用多进程模式（`linux_single_process=false`），隔离性和并行能力更好；国产 CPU/GPU 等兼容性优先的环境建议切换到单进程模式。客户可以在项目配置中选择：
 
 ```ini
 [WebNative]
@@ -698,13 +699,13 @@ linux_single_process=true
 
 > **国产化环境兼容保证**：插件不会自行关闭或替换 `linux_single_process=true`。部分国产 CPU + GPU 环境需要让 `NetworkService` 与 CEF 在进程内协同运行，才能正常加载网络视频。由于上游 CEF 的 `--single-process` 诊断模式在 Linux 调用 `CefShutdown()` 时可能触发 `SIGTRAP`，插件只在 UE 已进入最终退出阶段、所有 CEF Browser 均已请求关闭后跳过该调用，并清理残留 Helper；浏览、视频播放、消息通道及运行期行为不受影响。多进程模式仍执行完整的 `CefShutdown()`。
 
-**为什么默认使用单进程？**
+**为什么国产化环境建议使用单进程？**
 
 Chromium 144 默认将网络栈拆分为独立的 `NetworkService` 子进程，通过 Mojo IPC 与主进程通信。在国内 CPU（如飞腾、鲲鹏）+ 国产 GPU（如砺算）等硬件组合上，Mojo IPC 的 Unix domain socket / eventfd 机制可能卡死，导致后续 HTTP 请求全部 Pending，表现为网页图片加载不全、视频脚本加载失败等问题。
 
-默认配置会让 NetworkService 在进程内运行，绕过上述 IPC 通信。经过验证的 Intel/AMD
-或服务器环境可以设置 `linux_single_process=false` 启用多进程；国产化硬件建议先保留默认值，
-完成网页加载、视频播放、消息通道和长时间稳定性测试后再切换。
+单进程配置会让 NetworkService 在进程内运行，绕过上述 IPC 通信。默认（`linux_single_process=false`）在验证过的 Intel/AMD
+或服务器环境直接使用多进程；国产化硬件建议先切换为单进程模式（`linux_single_process=true`），
+完成网页加载、视频播放、消息通道和长时间稳定性测试后再决定是否切换。
 
 ### 推荐配置示例
 
@@ -715,9 +716,12 @@ Chromium 144 默认将网络栈拆分为独立的 `NetworkService` 子进程，�
 clear_cache=true
 clear_log=true
 offgpu=false
-touch_events=false
+multi_open=false
+linux_single_process=false
+touch_events=true
 keyboard_f5=false
 ctrl_scale=false
+gpu_shared_mutex_per_adapter=false
 show_cef_performance_monitor=true
 show_download_notification=true
 debugging_port_min=9223
@@ -742,8 +746,8 @@ allow_multiple_downloads=true
 allow_window_management=true
 allow_extended_reality=false
 allow_other_permission_prompts=false
-cefcore=disable-web-security no-proxy-server allow-file-access-from-files allow-universal-access-from-files
-cef_args=disable-features=SitePerProcess
+cefcore=disable-web-security no-proxy-server allow-file-access-from-files allow-universal-access-from-files allow-running-insecure-content allow-insecure-localhost
+cef_args=
 ```
 
 **生产环境（安全加固）：**
@@ -753,9 +757,12 @@ cef_args=disable-features=SitePerProcess
 clear_cache=false
 clear_log=true
 offgpu=false
-touch_events=false
+multi_open=false
+linux_single_process=false
+touch_events=true
 keyboard_f5=false
 ctrl_scale=false
+gpu_shared_mutex_per_adapter=false
 show_cef_performance_monitor=false
 show_download_notification=true
 debugging_port_min=0
@@ -781,7 +788,50 @@ allow_window_management=true
 allow_extended_reality=false
 allow_other_permission_prompts=false
 cefcore=no-proxy-server
-cef_args=disable-features=SitePerProcess
+cef_args=
+```
+
+**云渲染（云游戏）多开：**
+
+云渲染/云游戏场景下，每个客户端进程都应相互独立、一般不依赖浏览器缓存。建议启用 `multi_open=true`，并配合 `clear_cache=true`、`clear_log=true` 在会话结束后清空各自缓存与日志；其余安全项按上方"生产环境（安全加固）"配置：
+
+```ini
+[WebNative]
+multi_open=true
+clear_cache=true
+clear_log=true
+offgpu=false
+linux_single_process=false
+touch_events=true
+keyboard_f5=false
+ctrl_scale=false
+gpu_shared_mutex_per_adapter=false
+show_cef_performance_monitor=false
+show_download_notification=true
+debugging_port_min=0
+debugging_port_max=0
+media_permission_policy=allow
+permission_prompt_policy=prompt
+allow_microphone=true
+allow_camera=true
+allow_desktop_capture=false
+allow_clipboard=true
+allow_geolocation=true
+allow_notifications=true
+allow_local_network_access=true
+allow_file_system_access=false
+allow_pointer_lock=true
+allow_keyboard_lock=false
+allow_storage_access=true
+allow_protected_media=true
+allow_local_fonts=false
+allow_midi_sysex=false
+allow_multiple_downloads=true
+allow_window_management=true
+allow_extended_reality=false
+allow_other_permission_prompts=false
+cefcore=no-proxy-server
+cef_args=
 ```
 
 ---
@@ -907,60 +957,17 @@ exec "$UE_PROJECT_ROOT/YourProject/Binaries/Linux/YourProject" YourProject \
 
 > **注意**：这些参数会影响 free 性能（每次 free 多一次系统调用），但实测对帧率影响可忽略不计。`FMemory::Trim()` 和 `r.Vulkan.*` cvar 对 Linux 池内存释放无效。
 
-**Q: Windows 下多实例同时运行时，第二个实例崩溃？**
-
-A: **已修复。** 插件已实现纯 D3D12 共享纹理拷贝路径，从根本上解决了 D3D11↔D3D12 跨设备冲突。
-
-**历史问题原因（已通过纯 D3D12 路径解决）：**
-NVIDIA 580.88+ 驱动在 Blackwell（RTX 5080/5090）架构上，D3D12 ↔ D3D11（ANGLE）跨进程共享纹理会触发 TDR（Timeout Detection & Recovery，GPU 重置），导致 `GPU process exited unexpectedly: exit_code=-2147483645`，CEF 触发 FATAL 断言退出。
-
-- NVIDIA 官方论坛已确认：[Driver crash with &#34;re-shared&#34; D3D11on12 textures since driver 580.88](https://forums.developer.nvidia.com/t/driver-crash-with-re-shared-d3d11on12-textures-since-driver-580-88/347923)
-- 已内部立案（2025-11），截至目前（2026-07）最新驱动 610.82 尚未修复
-- AMD、Intel 显卡不受影响
-- 此问题在联网浏览场景中工作稳定了十年，属于 Blackwell 新引入的回归 Bug
-
-**解决方案（纯 D3D12 拷贝路径）：**
-不再创建私有 D3D11 设备桥接 CEF 共享纹理，而是直接在 UE 的 D3D12 命令队列上执行 `CopyTextureRegion`，配合 `ALLOW_SIMULTANEOUS_ACCESS` 标志和独立 fence 同步。所有实例均可安全 GPU 加速，配置 `gpu_shared_mutex_per_adapter=false` 即可。
-
-**解决方案：**
-
-| 方案                                       | 效果                                                                                             | 推荐度                 |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------ | ---------------------- |
-| 纯 D3D12 拷贝路径 + `gpu_shared_mutex_per_adapter=false` | 所有实例均 GPU 加速，通过 UE 的 D3D12 命令队列直接拷贝共享纹理，无跨设备冲突                | **推荐（已实现）** |
-| 配置`offgpu=true`                        | CEF 关闭 ANGLE GPU 渲染，所有实例均用 CPU 软渲染                                                 | 备选（性能较低） |
-| 回退驱动到 577.00                          | 恢复 GPU 共享纹理，多实例正常                                                                    | 不推荐（对客户不可行） |
-| `gpu_shared_mutex_per_adapter=true`（默认互斥） | 每物理 GPU 仅 1 个实例 GPU 加速，其余 CPU 降级                                                  | 备选                   |
-
-**配置方法：**
-
-```ini
-[WebNative]
-gpu_shared_mutex_per_adapter=false
-```
-
-插件已实现纯 D3D12 共享纹理拷贝路径，直接在 UE 的 D3D12 命令队列上执行 GPU→GPU 拷贝，不再创建私有 D3D11 设备，从根本上消除了 D3D11↔D3D12 跨设备冲突。所有实例均可安全启用 GPU 加速。
-
-如果遇到极端驱动兼容性问题，可临时降级：
-
-```ini
-[WebNative]
-offgpu=true
-; gpu_shared_mutex_per_adapter=true   ; 每 GPU 仅 1 实例 GPU 加速，其余 CPU 降级
-```
-
-`offgpu=true` 仅关闭 CEF 子进程的 ANGLE GPU 渲染，UE 端仍走 D3D12 Slate 合成。
-
 **Q: 部分国产 Linux 系统（如银河麒麟）Dev 开发包无法播放视频或硬件解码失效？**
 
 A: 这是 UE Development 构建的已知限制，Shipping 包不受影响。
 
 **原因：** UE Development 构建会安装信号处理器（用于崩溃报告），这些处理器会被 fork 出的 CEF Helper 子进程继承，导致 GPU 进程启动异常，硬件视频解码失效。
 
-| 构建配置 | linux_single_process | 视频/硬件解码 |
-| --- | --- | --- |
-| **Shipping** | `false`（默认） | ✅ 正常（多进程 + GPU 硬件解码） |
-| **Dev** | `false` | ❌ 可能失效（GPU 进程被信号处理器干扰） |
-| **Dev** | `true` | ⚠️ 单进程软件渲染（可播放但无硬件加速） |
+| 构建配置           | linux_single_process | 视频/硬件解码                             |
+| ------------------ | -------------------- | ----------------------------------------- |
+| **Shipping** | `false`（默认）    | ✅ 正常（多进程 + GPU 硬件解码）          |
+| **Dev**      | `false`            | ❌ 可能失效（GPU 进程被信号处理器干扰）   |
+| **Dev**      | `true`             | ⚠️ 单进程软件渲染（可播放但无硬件加速） |
 
 **解决方案（优先级排序）：**
 

@@ -1,3 +1,5 @@
+// Copyright (c) 2026 StarTechnology. All rights reserved.
+
 using UnrealBuildTool;
 
 public class WebNativeBrowserEditor : ModuleRules

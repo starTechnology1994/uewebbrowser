@@ -1,3 +1,5 @@
+// Copyright (c) 2026 StarTechnology. All rights reserved.
+
 #include "CoreMinimal.h"
 #include "Modules/ModuleManager.h"
 

@@ -1,3 +1,5 @@
+// Copyright (c) 2026 StarTechnology. All rights reserved.
+
 #include "WebNativeBrowserCoreModule.h"
 
 #include "Containers/Array.h"

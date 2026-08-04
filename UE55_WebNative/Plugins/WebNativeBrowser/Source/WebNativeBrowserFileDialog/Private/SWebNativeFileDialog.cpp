@@ -1,3 +1,5 @@
+// Copyright (c) 2026 StarTechnology. All rights reserved.
+
 #include "SWebNativeFileDialog.h"
 
 #include "Framework/Application/SlateApplication.h"
