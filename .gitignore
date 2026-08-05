@@ -69,3 +69,6 @@ __pycache__/
 
 # Local Git scratch area (used to create new repositories outside this repo)
 /GitHub/
+
+# Another project directory
+/UESDL/

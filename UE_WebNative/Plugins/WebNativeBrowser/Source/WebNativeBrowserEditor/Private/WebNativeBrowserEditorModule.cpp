@@ -1,3 +1,5 @@
+// Copyright (c) 2026 StarTechnology. All rights reserved.
+
 // WebNativeBrowser Editor Module — 场景生成器
 // 跨平台兼容 UE 5.1-5.8
 
