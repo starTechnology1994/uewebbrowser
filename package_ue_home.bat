@@ -172,6 +172,6 @@ if %DO_LINUX%==1 echo   Linux: %ARCHIVE%\Linux%VER%
 echo ============================================
 echo.
 
-if %DO_WIN64%==1 start "" "%ARCHIVE%\Windows%VER%"
-if %DO_WIN64%==0 if %DO_LINUX%==1 start "" "%ARCHIVE%\Linux%VER%"
-pause
+:: if %DO_WIN64%==1 start "" "%ARCHIVE%\Windows%VER%"
+:: if %DO_WIN64%==0 if %DO_LINUX%==1 start "" "%ARCHIVE%\Linux%VER%"
+:: pause
