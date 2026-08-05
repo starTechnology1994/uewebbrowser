@@ -1,3 +1,5 @@
+// Copyright (c) 2026 StarTechnology. All rights reserved.
+
 // WebNativeBrowser 授权管理器 - 离线验证 + 防时间篡改
 #include "LicenseManager.h"
 #include "LicensePublicKey.h"

@@ -1,3 +1,5 @@
+// Copyright (c) 2026 StarTechnology. All rights reserved.
+
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif

@@ -1,4 +1,4 @@
-// Copyright WebNative. All Rights Reserved.
+// Copyright (c) 2026 StarTechnology. All rights reserved.
 
 #pragma once
 

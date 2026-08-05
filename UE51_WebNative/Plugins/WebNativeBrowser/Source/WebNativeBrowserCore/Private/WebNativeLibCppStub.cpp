@@ -1,4 +1,4 @@
-// Copyright (c) 2025 FA. All rights reserved.
+// Copyright (c) 2026 StarTechnology. All rights reserved.
 //
 // libc++ 19+ ABI compatibility stub for Linux cross-compilation.
 //

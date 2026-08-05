@@ -1,3 +1,5 @@
+// Copyright (c) 2026 StarTechnology. All rights reserved.
+
 #include "SWebNativeBrowser.h"
 #include "WebNativeVersionCompatibility.h"
 #include "LicenseManager.h"

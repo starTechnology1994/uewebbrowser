@@ -1,4 +1,4 @@
-// Copyright (c) 2024-2026. All rights reserved.
+// Copyright (c) 2026 StarTechnology. All rights reserved.
 
 #pragma once
 

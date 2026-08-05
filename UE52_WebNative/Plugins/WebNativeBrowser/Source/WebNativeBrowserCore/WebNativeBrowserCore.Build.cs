@@ -1,3 +1,5 @@
+// Copyright (c) 2026 StarTechnology. All rights reserved.
+
 using System;
 using System.IO;
 using UnrealBuildTool;
