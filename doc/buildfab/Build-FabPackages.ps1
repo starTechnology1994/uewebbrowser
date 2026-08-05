@@ -812,6 +812,17 @@ foreach ($engineInfo in $availableVersions)
 			-PackageRoot $workingPath `
 			-TargetPlatforms $platforms
 
+		# 同步发布文档（中英文），确保 4 份文档随包分发
+		foreach ($docName in @('README.md', 'README_EN.md', 'CHANGELOG.md', 'CHANGELOG_EN.md'))
+		{
+			$docSource = Join-Path $sourcePluginPath $docName
+			if (Test-Path -LiteralPath $docSource -PathType Leaf)
+			{
+				Copy-Item -LiteralPath $docSource -Destination (
+					Join-Path $workingPath $docName) -Force
+			}
+		}
+
 		New-Item -ItemType Directory -Path $publishStaging -Force |
 			Out-Null
 		$stagedPlugin = Join-Path $publishStaging 'WebNativeBrowser'

@@ -1,4 +1,4 @@
-163邮箱
+﻿163邮箱
 startechnology1994@163.com
 qweasd112233.
 
@@ -18,6 +18,10 @@ Hyperwallet帐号
 startechnology1994@163.com
 Xiaorui19950401.
 
+git仓库地址:
+https://github.com/starTechnology1994/uewebbrowser
+
+gitee仓库地址
 
 
 出生地 徐州

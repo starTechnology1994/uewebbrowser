@@ -37,9 +37,9 @@
 
 ## 第二步：加载网页
 
-1. 在 UMG 中加入 **WebNative Browser** 控件。
-2. 将页面放到项目可部署的网页资源位置。
-3. 将 `InitialURL` 指向该页面。
+1. 在 UMG 中加入CanvasPanel 并且拖拽 **WebNative Browser** 控件放置在下面,然后调整Slot撑满CanvelPanel容器。
+2. 将页面放到项目可部署的网页资源位置,比如开发项目下随便一个位置,然后打开属性复制路径`hello.html`的路径。
+3. 将 `InitialURL` 指向复制的`hello.html`页面路径。
 4. 运行 Widget，确认页面可以显示。
 
 开发阶段也可以先加载本地开发服务器，例如 Vue/Vite 或 React 的开发地址；发布时建议使用构建后的静态资源或正式服务地址。
@@ -71,4 +71,3 @@ MessageBody: {"text":"UE 已经收到消息"}
 - 需要设计稳定的消息名称和数据结构：阅读 [消息通信](Messaging.md)。
 - 使用 Vue/React：阅读 [Vue、React 与 AI UI 工作流](Vue-React-AI.md)。
 - 计划打包：阅读 [兼容性与发布检查](Compatibility.md)。
-

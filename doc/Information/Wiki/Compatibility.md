@@ -6,10 +6,10 @@
 | --- | --- |
 | Unreal Engine | 5.1–5.8，对应版本独立包 |
 | Windows | Win64，Windows 10+ |
-| Linux | x86_64 / ARM64，建议 GLIBC 2.31+ |
-| 浏览器环境 | Chromium 144 系列 |
+| Linux | x86_64 / ARM64，最低 GLIBC 2.17（面向公开客户建议 2.31+） |
+| 浏览器环境 | Chromium 144（CEF 131） |
 | 前端 | 标准 HTML/CSS/JavaScript、Vue、React 等 |
-| 国产 GPU | 已完成砺算 GPU 环境适配；以发布版型号/驱动矩阵为准 |
+| 国产 GPU | 已完成砺算、摩尔线程 GPU 环境适配；以发布版型号/驱动矩阵为准 |
 
 以具体 Release 的兼容性表为准。没有列入该 Release 的组合不应默认视为已验证。
 

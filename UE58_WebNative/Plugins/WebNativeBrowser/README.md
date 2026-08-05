@@ -1,9 +1,15 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
 
 WebNativeBrowser 是面向 Unreal Engine 5 的高性能企业级跨平台 Web UI
-与 Chromium 浏览器解决方案，提供原生浏览器体验，支持 Windows 和
-Linux（x86_64、ARM64）。Linux 最低要求 **GLIBC 2.17**，详见
+与 Chromium 浏览器解决方案拥有原生级别的性能，提供原生浏览器体验，支持 Windows 和Linux（x86_64、ARM64）。Linux 最低要求 **GLIBC 2.17**，详见
 [技术规格 → Linux 发行版兼容性](#linux-发行版兼容性)。
+
+> **项目主页与源码仓库**：[https://github.com/starTechnology1994/uewebbrowser](https://github.com/starTechnology1994/uewebbrowser)
+>
+> - 文档与 Wiki：[https://github.com/starTechnology1994/uewebbrowser/wiki](https://github.com/starTechnology1994/uewebbrowser/wiki)
+> - 问题反馈：[https://github.com/starTechnology1994/uewebbrowser/issues](https://github.com/starTechnology1994/uewebbrowser/issues)
+>
+> 闭源发行版（Fab）面向已购买授权的用户；二进制与该仓库内容保持一致，源码仓库仅做对外公开版本与文档维护。
 
 ---
 
@@ -602,12 +608,12 @@ allow_protected_media=true
 
 > **配置优先级**：打包后可在 `<Project>/Saved/Config/Windows/Game.ini`（或 `Linux/Game.ini`）中覆盖默认值。只需添加 `[WebNative]` 节点并写入要覆盖的键即可，未写入的键保持 `DefaultGame.ini` 的默认值。
 >
-> **示例**：假设默认禁用了性能监视器，打包后需要开启：
+> **示例**：假设默认启用了性能监视器，打包后需要关闭：
 >
 > ```ini
 > ; <Project>/Saved/Config/Windows/Game.ini
 > [WebNative]
-> show_cef_performance_monitor=true
+> show_cef_performance_monitor=false
 > ```
 >
 > 这样就只覆盖了 `show_cef_performance_monitor`，其余 35 项仍使用 `DefaultGame.ini` 的默认值。
