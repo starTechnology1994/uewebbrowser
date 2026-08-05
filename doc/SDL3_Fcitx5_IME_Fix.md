@@ -3,6 +3,7 @@
 ## 问题现象
 
 在 Linux (Deepin 25/Fcitx5) 上，UE5 应用**无法输入中文**：
+
 - 输入法候选框闪烁后打一个字符就消失
 - 无法组成拼音，每次只能打一个字符
 - 不仅 WebView 输入框不行，UE 原生 UMG 输入框也不行
@@ -13,11 +14,13 @@
 SDL3 (3.4.4) 同时维护了两条 IME 通路，存在**按键路由冲突**：
 
 ### 通路 1: XIM (X Input Method)
+
 - 旧式 X11 输入法协议
 - 通过 `XFilterEvent()` 拦截按键
 - 由 X 服务器与输入法通信
 
 ### 通路 2: Fcitx5 D-Bus
+
 - 新式 D-Bus 输入法协议
 - 通过 `ProcessKeyEvent` D-Bus 调用
 - 直接与 Fcitx5 进程通信
@@ -245,17 +248,19 @@ SDL_LoadFunction() 逐个绑定 dbus_* 函数指针
 ```
 
 ### 系统无 dbus 时
-| 行为 | 原版 SDL2 | 我们的 SDL2 |
-|------|-----------|-------------|
+
+| 行为               | 原版 SDL2 | 我们的 SDL2                    |
+| ------------------ | --------- | ------------------------------ |
 | `SDL_LoadObject` | 返回 NULL | 返回 NULL（fallback 到嵌入式） |
-| 嵌入式加载 | 无此机制 | `LoadDBUSFromMemory` 成功 |
-| IME 功能 | ❌ 不可用 | ✅ 正常 |
+| 嵌入式加载         | 无此机制  | `LoadDBUSFromMemory` 成功    |
+| IME 功能           | ❌ 不可用 | ✅ 正常                        |
 
 ### 系统有 dbus 时
-| 行为 | 原版 SDL2 | 我们的 SDL2 |
-|------|-----------|-------------|
-| `SDL_LoadObject` | 成功 | 成功（不走 fallback） |
-| IME 功能 | ✅ 正常 | ✅ 正常 |
+
+| 行为               | 原版 SDL2 | 我们的 SDL2           |
+| ------------------ | --------- | --------------------- |
+| `SDL_LoadObject` | 成功      | 成功（不走 fallback） |
+| IME 功能           | ✅ 正常   | ✅ 正常               |
 
 ## 代码改动
 
@@ -387,20 +392,147 @@ nm libSDL2_fPIC.a | grep _binary_libdbus
 
 ---
 
+# 修复四：UE5.7 / UE5.8 Linux SDL3 库重编与 arm64 交叉编译（2026-08-04）
+
+## 背景：为什么库有大有小、有好有坏
+
+UE5.8 引擎目录里出现过两个 `libSDL3_fPIC.a`：
+
+| 库 | 大小 | MD5 | 状态 |
+| -- | ---- | --- | ---- |
+| 6.14MB 小库（当前生效） | 6,435,646 | `6e9fb89e...` | ✅ 补丁源码编译，中文输入正常 |
+| 43.8MB 大库（.bak 失效） | 43,794,548 | `c90c3cd7...` | ❌ 未打补丁，中文输入失效 |
+
+两个库的**体积差异根源是 DWARF 调试节区**（大库带 `.debug_info/.debug_line/.debug_str` 等），**功能差异根源是补丁**：大库的 `SDL_ime.c.o` 没有 `SDL_IME_IsActive`、`SDL_fcitx.c.o` 没有 `SDL_Fcitx_IsActive`、x11events 对 `SDL_IME_*` 零引用 → 走纯 XIM 通路 → fcitx5（D-Bus）收不到完整按键序列 → 无法输入中文。
+
+结论：**编译时必须用补丁源码 + Release（不带 `-g`）**。
+
+## UE5.7 源码状态：本就是完整补丁版
+
+5.7 源码（SDL3 3.2.10，路径 `/sdl_artifacts/源代码/5.7/SDL3/SDL-gui-backend/`）**不需要改任何补丁代码**，与 5.8 补丁版的 `SDL_ime.c` 仅差一行版权年份：
+
+- `SDL_ime.c`：已有完整 `SDL_IME_IsActive`（fcitx 分支 + IBus 分支）
+- `SDL_fcitx.c`：已有 `SDL_Fcitx_IsActive`（`return fcitx_client.ic_path != NULL`）
+- `SDL_fcitx.h` / `SDL_ime.h`：已有对应声明
+- `SDL_x11events.c`：`use_dbus_ime` 已接线
+
+### 之前 5.7 库"带 IBus"的根因
+
+纯**编译配置**问题，不是源码问题：旧库编译时 `SDL_IBUS=ON` 且系统存在 ibus 头 → `HAVE_IBUS_IBUS_H` 被定义 → `SDL_IME_IsActive()` 里的 IBus 分支（无条件 `return true`）被编译进库。用 `SDL_IBUS=OFF` 重编即彻底消除。
+
+## 编译配置关键点（x86_64 与 arm64 通用）
+
+```bash
+cmake -S <源码目录> -B <构建目录> \
+  -DCMAKE_BUILD_TYPE=Release \          # 必须 Release：无 -g → 无调试节区
+  -DCMAKE_POSITION_INDEPENDENT_CODE=ON \ # 生成 libSDL3_fPIC.a（UE 需要的 fPIC 变体）
+  -DSDL_SHARED=OFF \
+  -DSDL_STATIC=ON \
+  -DSDL_IBUS=OFF \                      # 关键：杜绝 IBus 无条件 true 分支
+  -DSDL_DBUS=ON \                       # fcitx 依赖 D-Bus
+  -DSDL_X11=ON \
+  -DSDL_WAYLAND=OFF \                   # UE 只用 X11，缩小体积
+  -DCMAKE_C_FLAGS="-fno-ident"          # 去除编译器标识符号
+```
+
+## 遇到的坑与解决
+
+### 坑 1：5.7 源码树缺 4 个 `.in` 占位文件
+
+configure 报错 `File .../cmake/SDL3Config.cmake.in does not exist`。Epic 改造后的 CMakeLists 仍需这些文件，5.8 里它们是 **0 字节占位文件**（`SDL3Config.cmake.in` / `sdl3.pc.in` / `CPackProjectConfig.cmake.in` / `cmake_uninstall.cmake.in`）。解决：从 5.8 复制空文件到 5.7 的 `cmake/` 目录即可。
+
+### 坑 2：`SDL_dbus.c` 漏 `#include <unistd.h>`
+
+5.7 的 `SDL_dbus.c` 有 Epic 特有的 `LoadDBUSFromMemory()`（把 dbus 库写入临时文件再加载，5.8 官方版已移除），用到 `getpid()/write()/close()`，但文件头只 include 了 `SDL_internal.h`。gcc 编译只报 warning（隐式声明），**clang 默认把隐式声明当 error** → arm64 交叉编译失败。解决：在 `SDL_dbus.c` 补一行 `#include <unistd.h>`（原始文件备份于容器 `/tmp/SDL_dbus.c.orig.bak`）。
+
+## arm64 交叉编译工具链方案（重点）
+
+私有 apt 镜像无 arm64 源，装不了 `gcc-aarch64-linux-gnu`，但 CEF 构建树自带完整交叉编译环境：
+
+| 组件 | 容器内路径 |
+| ---- | ---------- |
+| 编译器 | `/work/cefbuild/chromium/src/third_party/llvm-build/Release+Asserts/bin/clang`（Chromium clang 22，`--target=aarch64-linux-gnu`） |
+| sysroot | `/work/cefbuild/chromium/src/build/linux/debian_bullseye_arm64-sysroot`（完整 arm64 头文件+库：X11/dbus/xkbcommon/wayland/libc/crt） |
+| 链接器 | 同 clang 目录 `ld.lld`（`-fuse-ld=lld`） |
+| 归档 | `llvm-ar` / `llvm-ranlib`（或 `/usr/bin/aarch64-linux-gnu-ar`） |
+| pkg-config | `/usr/bin/aarch64-linux-gnu-pkg-config` + `PKG_CONFIG_LIBDIR/PKG_CONFIG_SYSROOT_DIR` 指向 sysroot |
+
+CMake 工具链文件关键项：`CMAKE_SYSTEM_PROCESSOR=aarch64`、`CMAKE_C_COMPILER_TARGET=aarch64-linux-gnu`、`CMAKE_SYSROOT=<sysroot>`、`CMAKE_FIND_ROOT_PATH_MODE_*` 设为 ONLY。
+
+验证（readelf/nm 检查）：全部对象 ELF64 AArch64；`SDL_IME_IsActive` / `SDL_Fcitx_IsActive` 为 T 符号；`SDL_IBus*` 零引用；`SDL_x11*.o` 与参考库逐一对应；无 `.debug_*` 节区；fcitx 对象含 `R_AARCH64_ADR_PREL_PG_HI21`（PIC 确认）。
+
+## 产物清单（已复制到桌面 `SDL3_arm64_归档\`）
+
+| 版本 | 架构 | 文件名 | 大小 | MD5 |
+| ---- | ---- | ------ | ---- | --- |
+| 5.8 | arm64 | `libSDL3_fPIC_arm64_修复版.a` | 5,714,954 | `d8d3a4541ace3c1c99644bb47df1fffb` |
+
+> 5.7 的 x86_64 / arm64 库已于 8/4 重编，大小与 MD5 有变，最终清单见**修复五**（本批次的 5.7 旧清单作废）。
+
+对比旧库（33~43MB，带 IBus + 调试信息）体积缩小约 8 倍且完全干净。
+
+## 替换路径（替换前先备份原文件）
+
+- x86_64：`Engine\Source\ThirdParty\SDL3\SDL-gui-backend\lib\Unix\x86_64-unknown-linux-gnu\libSDL3_fPIC.a`
+- arm64：`Engine\Source\ThirdParty\SDL3\SDL-gui-backend\lib\Unix\aarch64-unknown-linux-gnu\libSDL3_fPIC.a`
+
+---
+
+# 修复五：UE5.7 Linux SDL3 库最终确认与归档（2026-08-05）
+
+> 本记录补充修复四：8/4 在 sdl3_fix 容器中**重新编译**了 UE5.7 的 x86_64 / arm64 SDL3 库，并完成死循环安全审查。UE5.7 产物清单与替换说明**以本记录为准**（修复四中的 5.7 旧清单已作废）。
+
+## 一、编译配置最终确认（容器 sdl3_fix 实际生效）
+
+8/4 编译的 `build57x64` / `build57arm64` 等全部 build 目录，CMakeCache 确认实际生效配置**与修复四一致**（Release / fPIC / SDL_DBUS=ON / SDL_IBUS=OFF），额外确认：
+
+| 配置项 | 值 | 说明 |
+| ------ | --- | ---- |
+| `CMAKE_PROJECT_VERSION` | **3.2.10** | UE5.7 对应的 SDL3 版本 |
+
+## 二、产物验证（nm 符号检查）
+
+| 检查项 | x86_64 | arm64 | 结果 |
+| ------ | ------ | ----- | ---- |
+| `SDL_IME_IsActive` | T（已定义） | T（已定义） | ✅ 修复一在 |
+| `SDL_Fcitx_IsActive` | T（已定义） | T（已定义） | ✅ 修复一在 |
+| IBus 代码引用 | 无（仅 1 个无关数据符号 `use_libusb_whitelist`） | 同左 | ✅ 无 IBus 分支 |
+
+## 三、最终产物清单（2026-08-05 已复制到桌面 `SDL3_arm64_归档\`）
+
+| 架构 | 文件名 | 大小 | MD5 |
+| ---- | ------ | ---- | --- |
+| x86_64 | `UE5.7_x86_64_libSDL3_fPIC_修复版.a` | **5,270,634** | `d7affb5a5c91232409c7fe0ecc68c547` |
+| arm64 | `UE5.7_arm64_libSDL3_fPIC_修复版.a` | **5,022,474** | `49db7eb64166333eb0057ea5c949d00e` |
+
+> 以本清单为准（修复四中的 5.7 旧清单已作废）。
+
+## 四、死循环 / 无限等待安全审查（2026-08-05）
+
+对修复一、修复二涉及的 **5 处代码修改**逐一审查：
+
+| 修改点 | 代码形态 | 循环？ |
+| ------ | -------- | ------ |
+| `SDL_Fcitx_IsActive()` (SDL_fcitx.c:368) | 单行 `return fcitx_client.ic_path != NULL;` | 无 |
+| `SDL_IME_IsActive()` (SDL_ime.c:200) | 两个 `if` 判断 + `return false` | 无 |
+| `SDL_x11events.c` 按键路由 (960 行) | 纯 `if/else` 分支，每个按键只执行一次 | 无 |
+| `SDL_Fcitx_UpdateTextInputArea` | 坐标计算 + 一次 D-Bus 调用 | 无 |
+| D-Bus 调用链 (SDL_dbus.c) | `connection_send_with_reply_and_block` 带 **300ms 超时**；`connection_send` 非阻塞 | 无无限等待 |
+
+全文件扫描到的 3 处 `while(1)` / `for(;;)` / `while(true)` 均在 **SDL 官方文件**（`SDL_x11clipboard.c`、`SDL_x11opengl.c`、`SDL_x11window.c`），**非本次修改文件**，且均有正常退出条件（`break` 或 `param_timeout` 超时保护）。
+
+**结论：修复代码无死循环，安全。**
+
+> 替换路径见修复四（x86_64 / arm64 相同）。
+
+---
+
 # 附录：所有修改汇总
 
 | # | 修复 | 涉及文件 | 适用版本 | 重要性 |
-|---|------|----------|----------|--------|
+| - | --- | --- | --- | --- |
 | 1 | Fcitx5 IME 中文输入修复 | `SDL_fcitx.h`, `SDL_fcitx.c`, `SDL_ime.h`, `SDL_ime.c`, `SDL_x11events.c` | SDL2 + SDL3 | 极高 |
 | 2 | IME 候选框跟随焦点 | `SDL_fcitx.c` | SDL2 + SDL3 | 高 |
 | 3 | 嵌入式 libdbus | `SDL_dbus.c`, `CMakeLists.txt`, `build_sdl2.sh` | SDL2 已验证, SDL3 待验证 | 极高 |
-
-## SDL 版本矩阵
-
-| SDL 版本 | UE 版本 | IME 修复 | 嵌入式 dbus | 编译状态 |
-|----------|---------|----------|-------------|----------|
-| SDL2 2.0.20 | UE5.1 | 待移植 | 待移植 | ❌ 未编译 |
-| SDL2 2.24.0 | UE5.2/5.3/5.4 | 已移植源码 | 已实现 | ⚠️ 需重编译（缺 IME 修复 + dbus） |
-| SDL2 2.30.6 | UE5.5/5.6 | 待移植 | 待移植 | ❌ 未编译 |
-| SDL3 3.2.10 | UE5.7 | 待移植 | 待移植 | ❌ 未编译 |
-| SDL3 3.4.4 | UE5.8 | 已移植源码 | 待验证 | ⚠️ 缺 arm64 fPIC |
+| 4 | UE5.7/5.8 SDL3 库重编与 arm64 交叉编译 | SDL3 源码 + CMake 构建 + 交叉工具链 | SDL3 | 高 |
+| 5 | UE5.7 SDL3 库最终确认与归档 | 库产物清单 + 死循环安全审查 | SDL3 | 中 |
