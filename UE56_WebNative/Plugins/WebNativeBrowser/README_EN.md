@@ -6,6 +6,7 @@ WebNativeBrowser is a high-performance, enterprise-grade, cross-platform Web UI 
 >
 > - Documentation & Wiki: <https://github.com/starTechnology1994/uewebbrowser/wiki>
 > - Issue tracker: <https://github.com/starTechnology1994/uewebbrowser/issues>
+> - Business contact (licensing, partnership, technical support): **startechnology1994@163.com**
 >
 > The closed-source release (Fab) is intended for licensed users; the binaries are kept consistent with the public repository, which is used only for publicly available versions and documentation.
 

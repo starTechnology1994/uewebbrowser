@@ -2,6 +2,16 @@
 
 #include "WebNativeJsonLibrary.h"
 
+// WNW_ENGINE_GTE_5_4 is defined by WebNativeBrowserCore.Build.cs on UE5.4+;
+// keep a default so the #if below never sees an undefined macro (C4668).
+#ifndef WNW_ENGINE_GTE_5_4
+#define WNW_ENGINE_GTE_5_4 0
+#endif
+#if WNW_ENGINE_GTE_5_4
+// 5.4+ moved FBlueprintExceptionInfo / EBlueprintExceptionType into their own
+// header; Script.h only forward-declares them (include order cleanups).
+#include "Blueprint/BlueprintExceptionInfo.h"
+#endif
 #include "Json.h"
 #include "JsonObjectConverter.h"
 
@@ -284,9 +294,9 @@ bool UWebNativeJsonLibrary::GetFieldNames(const FJsonObjectWrapper& JsonObject, 
 		return false;
 	}
 	FieldNames.Reset(JsonObject.JsonObject->Values.Num());
-	for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : JsonObject.JsonObject->Values)
+	for (const auto& Field : JsonObject.JsonObject->Values)
 	{
-		FieldNames.Add(Field.Key);
+		FieldNames.Add(FString(*Field.Key));
 	}
 	return true;
 }

@@ -8,40 +8,17 @@
 [![Wiki](https://img.shields.io/badge/Docs-Wiki-0a7)](https://github.com/starTechnology1994/uewebbrowser/wiki)
 [![Issues](https://img.shields.io/badge/Support-Issues-orange)](https://github.com/starTechnology1994/uewebbrowser/issues)
 [![Platforms](<https://img.shields.io/badge/Platforms-Win64%20%7C%20Linux%20x86__64%20%7C%20Linux%20ARM64-blue>)]()
-[![C++](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=c%2B%2B)]()
-[![CEF](<https://img.shields.io/badge/CEF-131%20%2F%20Chromium%20144-4285F4?logo=google-chrome>)]()
+
 
 ---
 
 ## 一句话定位
 
-WebNativeBrowser 是面向 Unreal Engine 5.1–5.8 的高性能企业级跨平台 Web UI 与 Chromium 浏览器解决方案，让 Web 技术栈与 UE 三维渲染在同一画面里无缝协作。在 AI 快速发展的今天，如果你希望以最快速度把 AI 生成的前端、AI 应用界面或实时数据大屏落地到三维场景里，它是当前最高效的选择——Vue/React + UE 蓝图的双向通信、完整 Web 能力、GPU 直通渲染与多平台一致性，让你能专注于业务。
+WebNativeBrowser 是面向 Unreal Engine 5.1–5.8 的高性能企业级跨平台 Web UI 与 Chromium 浏览器解决方案，让 Web 技术栈与 UE 三维渲染在同一画面里无缝协作。借助 GPU 直通渲染、智能帧率调节与 JS ↔ UE 双向消息通道，你可以用最快的速度把 Vue/React 前端、AI 应用界面或实时数据大屏落地到三维场景中。
 
 ---
 
-## 它能做什么
-
-### 数字孪生
-
-让 Vue/React 承载设备树、告警、工单、报表、GIS 与业务流程，UE 专注园区、产线、建筑、设备与实时状态，**可视、可查、可控的三维数字世界**。
-
-### 游戏与运行时工具
-
-Web 端做道具库、商城、活动页、任务面板和编辑工具，UE 端保留游戏世界、Actor、玩法和权威逻辑——**快速迭代的游戏 UI 与场景工具**。
-
-### AI 应用界面
-
-AI 助手、知识库、生成式页面在 Web 侧运行，结果回灌 UE 三维角色与场景——**AI 与实时三维的融合体验**。
-
-### 报表与数据大屏
-
-图表、表格、地图、筛选、响应式布局在 Web 侧，态势、对象状态、空间表达在 UE 侧——**数据与三维联动的驾驶舱**。
-
-> 详细场景与架构分层参见 [数字孪生、游戏、AI 与报表解决方案](Solution-Scenarios.md)。
-
----
-
-## 为什么选 WebNativeBrowser
+## 核心能力
 
 ### 高性能 GPU 加速渲染
 
@@ -63,7 +40,7 @@ AI 助手、知识库、生成式页面在 Web 侧运行，结果回灌 UE 三�
 
 ### 完整的现代 Web 能力
 
-- Chromium 144 / CEF 131，**覆盖 WebRTC、WebGL 2.0、MediaSource、Canvas**
+- 基于 **Chromium 内核**，**覆盖 WebRTC、WebGL 2.0、MediaSource、Canvas**
 - 4K 视频，最高 8K 应用场景
 - Widevine DRM、WebRTC、WebSocket、requestAnimationFrame 全部支持
 
@@ -76,29 +53,41 @@ AI 助手、知识库、生成式页面在 Web 侧运行，结果回灌 UE 三�
 ### 企业级特性
 
 - **同一应用多浏览器控件** + **同一打包程序多实例**
-- 与 **Unreal Engine Pixel Streaming** 组合使用
-- 18 项可配置的网页权限策略
-- 离线授权验证机制
+- 与 **Unreal Engine Pixel Streaming** 组合使用，支持云端渲染交付
+- **18 项可配置的网页权限策略**
+- 离线授权验证机制、内置性能监视器与 DevTools 调试
 
 ---
 
-## 用户旅程
+## 快速上手
+
+**三步跑通第一个 Web UI：**
+
+1. **安装插件**：选择与 UE 小版本和平台匹配的安装包，复制到项目 `Plugins` 目录并启用。
+2. **创建网页**：编写 `hello.html`，通过 `WebNative.send("OnHello", {...})` 向 UE 发消息。
+3. **加载与绑定**：在 UMG 中放置 **WebNative Browser** 控件，设置 `InitialURL`，绑定 `OnMessageReceived` 并调用 `SendMessageToJS` 回复。
+
+详细步骤见 [01-快速开始](01-Quick-Start.md)。
+
+---
+
+## 文档导航
 
 按你的角色与目标，按顺序阅读即可：
 
-| 阶段            | 你想做的事                           | 看这一篇                                                   |
-| --------------- | ------------------------------------ | ---------------------------------------------------------- |
-| ① 选包与安装   | 选对 UE 版本/平台，把插件放进项目    | [安装与版本选择](Installation.md)                           |
-| ② 5 分钟跑通   | 创建第一个 Widget、加载 hello.html   | [5 分钟快速开始](Quick-Start.md)                            |
-| ③ 双向通信     | JS ↔ UE 消息、类型兼容、批量发送    | [JS ↔ UE 消息通信](Messaging.md)                           |
-| ④ 前端工程化   | Vue/React 项目接入、AI 生成 UI       | [Vue、React 与 AI UI 工作流](Vue-React-AI.md)               |
-| ⑤ 业务场景     | 数字孪生、游戏、AI、报表的典型架构   | [数字孪生、游戏、AI 与报表](Solution-Scenarios.md)          |
-| ⑥ 高级交互     | Web 拖拽/点击放置到 UE 场景          | [Web → UE 场景放置](Web-to-UE-Placement.md)                |
-| ⑦ 文件与剪贴板 | 文件选择、上传、下载事件             | [文件选择、上传与下载](File-Workflows.md)                   |
-| ⑧ Linux 部署   | ARM64、中文输入、国产 GPU、单/多进程 | [Linux、ARM64 与中文输入](Linux.md)                         |
-| ⑨ 多开与流送   | 多实例、Pixel Streaming 组合         | [多开与 Pixel Streaming](Multi-Instance-Pixel-Streaming.md) |
-| ⑩ 排错与兼容   | 兼容性表、发布前测试、已知问题       | [兼容性与发布检查](Compatibility.md)                        |
-| ⑪ 疑难解答     | 透明穿透、消息延迟、RSS 增长等       | [常见问题](FAQ.md)                                          |
+| 章节              | 内容                                  | 文档                                                     |
+| ----------------- | ------------------------------------- | -------------------------------------------------------- |
+| ① 快速开始       | 安装插件、创建第一个 Widget、加载网页 | [01-快速开始](01-Quick-Start.md)                          |
+| ② 双向通讯       | JS ↔ UE 消息、类型兼容、协议设计     | [02-双向通讯](02-Messaging.md)                            |
+| ③ 参数配置       | WebNativeWidget 全部参数、事件与函数  | [03-WebNativeWidget 参数配置](03-Widget-Configuration.md) |
+| ④ 高级交互       | Web 拖拽/点击放置到 UE 场景           | [04-高级交互](04-Advanced-Interaction.md)                 |
+| ⑤ 案例介绍       | 数字孪生、游戏、AI、报表的典型架构    | [05-案例介绍](05-Solution-Scenarios.md)                   |
+| ⑥ CEF 配置       | ini 配置项、权限策略、命令行参数      | [06-CEF 参数配置](06-CEF-Configuration.md)                |
+| ⑦ 文件上传下载   | 文件选择、上传、下载事件与提示        | [07-文件上传下载](07-File-Workflows.md)                   |
+| ⑧ 平台兼容性     | 支持范围、发布前测试矩阵              | [08-平台兼容性](08-Compatibility.md)                      |
+| ⑨ 云渲染支持     | 多实例、多开与 Pixel Streaming        | [09-云渲染支持](09-Cloud-Rendering.md)                    |
+| ⑩ Linux 中文支持 | ARM64、中文输入、国产 GPU、单/多进程  | [10-Linux 中文支持](10-Linux.md)                          |
+| ⑪ 疑难解答       | 常见问题、调试与排错                  | [11-疑难解答](11-FAQ.md)                                  |
 
 ---
 
@@ -109,13 +98,13 @@ AI 助手、知识库、生成式页面在 Web 侧运行，结果回灌 UE 三�
 | Unreal Engine | 5.1 – 5.8（每个版本独立包）                                        |
 | Windows       | Win64，Windows 10+                                                  |
 | Linux         | x86_64 / ARM64，**最低 GLIBC 2.17**（面向公开客户建议 2.31+） |
-| 浏览器内核    | Chromium 144 / CEF 131                                              |
+| 浏览器内核    | Chromium 内核                                                     |
 | 渲染后端      | D3D11 / D3D12（Windows）、Vulkan（Linux）                           |
 | 最大帧率      | 120 FPS                                                             |
 | 国产 GPU      | 已完成砺算、摩尔线程专项适配                                        |
 | 编程语言      | C++17                                                               |
 
-> 详细发行版兼容性表与发布前测试清单见 [兼容性与发布检查](Compatibility.md)。
+> 详细兼容性表与发布前测试清单见 [08-平台兼容性](08-Compatibility.md)。
 
 ---
 
@@ -126,6 +115,7 @@ AI 助手、知识库、生成式页面在 Web 侧运行，结果回灌 UE 三�
 - **源码 / Issue / Release**：[https://github.com/starTechnology1994/uewebbrowser](https://github.com/starTechnology1994/uewebbrowser)
 - **文档与 Wiki**：[https://github.com/starTechnology1994/uewebbrowser/wiki](https://github.com/starTechnology1994/uewebbrowser/wiki)
 - **问题反馈**：[https://github.com/starTechnology1994/uewebbrowser/issues](https://github.com/starTechnology1994/uewebbrowser/issues)
+- **商务合作 / 授权咨询**：[startechnology1994@163.com](mailto:startechnology1994@163.com)
 
 ### 提交问题前请准备
 
@@ -145,30 +135,12 @@ AI 助手、知识库、生成式页面在 Web 侧运行，结果回灌 UE 三�
 
 ---
 
-## 🙏 尊重版权与开发者劳动
-
-WebNativeBrowser 是商业闭源软件。看似"只是一个浏览器插件"，但每一行代码背后都凝聚了大量**国产化与跨平台底层适配**的实际工程投入——这些方向在公开社区里几乎没有人系统性做过：
-
-- **Linux ARM64 全栈适配**：从 CEF Helper 多进程、GPU 渲染、Vulkan 共享纹理到中文输入法、剪贴板、Runtime Slate 文件对话框，逐一打通
-- **国产 GPU 专项验证与适配**：砺算、摩尔线程等国产 GPU 的 GPU 进程、视频硬件解码、渲染管线兼容性问题，没有现成方案可参考，只能逐项调试
-- **国产操作系统深度验证**：麒麟 V10 SP1、UOS Server 20 等系统的库版本、桌面环境、输入法集成与单/多进程切换
-- **三平台统一体验**：Windows D3D11/D3D12、Linux x86_64/ARM64 Vulkan，跨平台的 JS↔UE 通信、性能监视器、权限策略保持行为一致
-
-这些工作**没有捷径，也无法靠公开社区拼凑**——它需要长期投入、对底层系统的理解，以及对客户真实部署环境的持续跟踪。
-
-请通过 [GitHub Releases](https://github.com/starTechnology1994/uewebbrowser/releases) 关注公开版本更新，**商业使用请购买正式授权**——这是支持我们持续维护、跟进新国产化硬件与新 UE 版本的最直接方式。
-
-- 未经授权使用、复制、传播本插件源代码或二进制文件均属侵权
-- 禁止逆向工程、反编译、反汇编本插件
-- 详细授权条款、个人版/商业版定价与法律声明见仓库 README 授权章节
-
----
-
 ## 版本与许可
 
-- 当前版本：**v1.0.0**（2026-07-12）
+- 当前版本：**v1.0.0**
 - 授权类型：个人版 / 商业版（详见 README 授权与定价章节）
 - 闭源发布：Fab 商店
+- 未经授权使用、复制、传播本插件源代码或二进制文件均属侵权；禁止逆向工程、反编译、反汇编
 
 ---
 

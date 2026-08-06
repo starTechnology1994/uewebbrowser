@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
 	[string]$Version = 'All',
 	[string]$Platform = 'All',
