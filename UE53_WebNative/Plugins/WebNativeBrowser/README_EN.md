@@ -85,6 +85,14 @@ WebNativeBrowser is especially suited to digital twins: let mature web technolog
 - **Event-driven**: JS subscribes by function name using `on()` / `off()`
 - Supports C++ delegates and Blueprint dynamic delegates; messages are batched for performance
 
+### Built-in JSON Function Library (Out of the Box)
+
+- Built-in C++ JSON Blueprint function library, **ready out of the box** — no third-party JSON plugin (e.g. JsonBlueprintUtilities) required
+- Powered by the engine's native Json / JsonUtilities modules, available on Win64 / Linux / LinuxArm64
+- Dynamically build, read, and modify nested JSON objects and arrays of any depth (including object arrays) **without pre-defining structs**
+- Full operation chain: `Create Json Object` / `Load Json From String` / `Json Object To String` / `Get/Set Json fields and arrays` / `Has Json Field` / `Get Json Field Names` / `Remove Json Field`
+- Measured performance: ~0.06 µs per single field read, ~2 µs per deserialize (engine-side built-in Json backend, no per-call allocation overhead)
+
 ### Navigation Controls
 
 | Blueprint Function | Description                          |
@@ -140,7 +148,7 @@ WebNativeBrowser is positioned as a high-performance, enterprise-grade cross-pla
 
 | License Type | 1-Year License | 10-Year License | Usage Scope                                     |
 | ------------ | -------------: | --------------: | ----------------------------------------------- |
-| Individual   | 1,200 RMB      | 10,000 RMB      | Purchaser only                                  |
+| Individual   | 1,000 RMB      | 8,000 RMB       | Purchaser only                                  |
 | Commercial   | 2,000 RMB      | 15,000 RMB      | Unlimited people, devices and projects within the same legal entity |
 
 **License Notes:**

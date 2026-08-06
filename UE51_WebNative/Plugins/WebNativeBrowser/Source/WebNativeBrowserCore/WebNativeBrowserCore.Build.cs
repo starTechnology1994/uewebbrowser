@@ -175,6 +175,7 @@ public class WebNativeBrowserCore : ModuleRules
 			"ApplicationCore",
 			"HTTP",
 			"Json",
+			"JsonUtilities",
 			"Projects",
 			"RenderCore",
 			"RHI",

@@ -87,6 +87,14 @@ WebNativeBrowser 特别适用于数字孪生：让成熟 Web 技术承载数据�
 - **事件驱动**：JS 端通过 `on()` / `off()` 按函数名订阅
 - 支持 C++ 委托和 Blueprint 动态委托，消息批量合并以优化性能
 
+### 内置 JSON 函数库（开箱即用）
+
+- 内置 C++ 实现的 JSON 蓝图函数库，**开箱即用**，无需安装 JsonBlueprintUtilities 等任何第三方 JSON 插件
+- 基于引擎原生 Json / JsonUtilities 模块，Win64 / Linux / LinuxArm64 全平台可用
+- 动态构建、读取和修改任意层级的嵌套 JSON 对象与数组（含对象数组），**无需预先定义结构体**
+- 覆盖完整操作链：`Create Json Object` / `Load Json From String` / `Json Object To String` / `Get/Set Json 各类型字段与数组` / `Has Json Field` / `Get Json Field Names` / `Remove Json Field`
+- 实测性能：单字段读取约 0.06 µs/次，反序列化约 2 µs/次（基于引擎内置 Json 后端，无额外逐次分配开销）
+
 ### 导航控制
 
 | 蓝图函数      | 功能                           |
@@ -107,7 +115,7 @@ WebNativeBrowser 特别适用于数字孪生：让成熟 Web 技术承载数据�
 - Web 页面可作为道具库、资产库、建筑目录、设备列表或运行时工具栏
 - 支持从 Web 拖拽资源进入 UE 场景的放置工作流
 - 支持点击 Web 条目后切换到 UE 游戏视口，再在场景中点击放置
-- 蓝图可直接调用 `SetFocusToGameViewport`、`GetRawPlatformCursorPos` 和 `DeprojectCursorToWorld`
+- 蓝图可直接调用插件封装函数 `SetFocusToGameViewport`、`GetRawPlatformCursorPos` 和 `DeprojectCursorToWorld`
 - 项目可自行组合射线检测、预览体、吸附、碰撞、权限与 Actor 创建规则
 
 > WebNativeBrowser 负责 Web/UE 之间的消息、焦点与光标空间衔接；最终 UObject/Actor 操作应由项目在 UE 游戏线程中执行，并校验网页传入的资源 ID 和业务参数。
@@ -143,7 +151,7 @@ WebNativeBrowser 定位为面向 Unreal Engine 5 的高性能企业级跨平台 
 
 | 授权类型 |  1 年授权 |  10 年授权 | 使用范围                             |
 | -------- | --------: | ---------: | ------------------------------------ |
-| 个人版   | 1,200 RMB | 10,000 RMB | 仅限购买者本人                       |
+| 个人版   | 1,000 RMB |  8,000 RMB | 仅限购买者本人                       |
 | 商业版   | 2,000 RMB | 15,000 RMB | 同一法律主体内部不限人数、设备和项目 |
 
 **授权说明：**
@@ -850,7 +858,7 @@ cef_args=
 | CEF 版本 | Chromium 144 (CEF 131)                     |
 | 支持平台 | Windows 10+, Linux (Vulkan, GLIBC ≥ 2.17) |
 | 渲染后端 | D3D11/D3D12 (Windows), Vulkan (Linux)      |
-| 最大帧率 | 120 FPS                                    |
+| 最大帧率 | 120 FP                                     |
 | C++ 标准 | C++17                                      |
 
 ### Linux 发行版兼容性

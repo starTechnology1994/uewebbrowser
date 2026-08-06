@@ -812,8 +812,8 @@ foreach ($engineInfo in $availableVersions)
 			-PackageRoot $workingPath `
 			-TargetPlatforms $platforms
 
-		# 同步发布文档（中英文），确保 4 份文档随包分发
-		foreach ($docName in @('README.md', 'README_EN.md', 'CHANGELOG.md', 'CHANGELOG_EN.md'))
+		# 同步发布文档（中英文）与 CEF 许可证，确保随包分发
+		foreach ($docName in @('README.md', 'README_EN.md', 'CHANGELOG.md', 'CHANGELOG_EN.md', 'LICENSE.txt'))
 		{
 			$docSource = Join-Path $sourcePluginPath $docName
 			if (Test-Path -LiteralPath $docSource -PathType Leaf)

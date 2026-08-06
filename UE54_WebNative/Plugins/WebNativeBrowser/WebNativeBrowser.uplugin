@@ -14,10 +14,6 @@
 	"IsBetaVersion": false,
 	"Installed": false,
 	"Plugins": [
-		{
-			"Name": "JsonBlueprintUtilities",
-			"Enabled": true
-		}
 	],
 	"SupportedTargetPlatforms": [
 		"Win64",

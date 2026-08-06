@@ -40,7 +40,7 @@
 1. 在 UMG 中加入CanvasPanel 并且拖拽 **WebNative Browser** 控件放置在下面,然后调整Slot撑满CanvelPanel容器。
 2. 将页面放到项目可部署的网页资源位置,比如开发项目下随便一个位置,然后打开属性复制路径`hello.html`的路径。
 3. 将 `InitialURL` 指向复制的`hello.html`页面路径。
-4. 运行 Widget，确认页面可以显示。
+4. 在关卡中创建运行 Widget，确认页面可以显示。
 
 开发阶段也可以先加载本地开发服务器，例如 Vue/Vite 或 React 的开发地址；发布时建议使用构建后的静态资源或正式服务地址。
 
