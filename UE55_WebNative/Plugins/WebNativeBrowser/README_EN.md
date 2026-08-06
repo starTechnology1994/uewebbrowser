@@ -1,4 +1,4 @@
-﻿# WebNative Browser Plugin
+# WebNative Browser Plugin
 
 WebNativeBrowser is a high-performance, enterprise-grade, cross-platform Web UI and Chromium browser solution for Unreal Engine 5, providing a native browser experience on Windows and Linux (x86_64, ARM64). Linux requires a minimum of **GLIBC 2.17**. See [Technical Specifications → Linux Distribution Compatibility](#linux-distribution-compatibility).
 
@@ -286,34 +286,6 @@ WebNative.on("OnGameData", function(messageBody) {
     console.log(gameData.players);
 });
 ```
-
-### Per-Message Size Limit
-
-To guarantee identical behavior across Windows, Linux x86_64, and Linux arm64, message bodies are measured in **UTF-8 encoded bytes**. The supported per-`MessageBody` limits are:
-
-| Direction | Per-`MessageBody` Limit | Where the size is computed                                                     |
-| --------- | ----------------------- | ------------------------------------------------------------------------------ |
-| JS → UE   | 4 MiB                   | Object is `JSON.stringify()`-ed first, then the UTF-8 byte count of the result string |
-| UE → JS   | 2 MiB                   | UTF-8 byte count after converting the UE `FString`                              |
-
-> Do not send single messages larger than the limits above. The plugin neither truncates messages nor automatically splits a single `MessageBody`; oversized content beyond the limit is not a supported usage and its cross-platform performance and delivery are not guaranteed. Files, images, binaries, or large datasets should be transferred via files, HTTP/local services, or split into multiple messages with `sequence`, `total`, and checksum fields by the business layer.
-
-JS can check the actual byte count before sending:
-
-```javascript
-const message = JSON.stringify(data);
-const bytes = new TextEncoder().encode(message).byteLength;
-if (bytes <= 4 * 1024 * 1024) {
-    WebNative.send("OnLargeData", message);
-}
-```
-
-Additional notes:
-
-- `4 MiB` / `2 MiB` are the supported per-message limits in bytes, not character counts; Chinese, emoji, and other characters usually occupy multiple bytes in UTF-8.
-- `FunctionName` should be kept short; we recommend no more than 256 UTF-8 bytes.
-- The internal shared-memory batch capacity is 64 MiB; it is the total capacity of a batched group of messages and does not mean a single message can be 64 MiB.
-- When the UE → JS direction sends many messages in the same frame, the plugin automatically splits them into batches by message count and final UTF-8 byte count; splitting does not change message order and never splits a single `MessageBody`.
 
 ### Complete Example: Web Login
 

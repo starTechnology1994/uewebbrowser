@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
 
 WebNativeBrowser 是面向 Unreal Engine 5 的高性能企业级跨平台 Web UI
 与 Chromium 浏览器解决方案拥有原生级别的性能，提供原生浏览器体验，支持 Windows 和Linux（x86_64、ARM64）。Linux 最低要求 **GLIBC 2.17**，详见
@@ -289,34 +289,6 @@ WebNative.on("OnGameData", function(messageBody) {
     console.log(gameData.players);
 });
 ```
-
-### 单条消息大小上限
-
-为保证 Windows、Linux x86_64 和 Linux arm64 行为一致，消息体统一按 **UTF-8 编码后的字节数**计算。插件对外支持的单条 `MessageBody` 上限如下：
-
-| 方向     | 单条`MessageBody` 上限 | 大小计算位置                                                    |
-| -------- | -----------------------: | --------------------------------------------------------------- |
-| JS → UE |                    4 MiB | 对象先执行`JSON.stringify()`，再计算结果字符串的 UTF-8 字节数 |
-| UE → JS |                    2 MiB | 计算 UE 端`FString` 转成 UTF-8 后的字节数                     |
-
-> 请勿发送超过上述大小的单条消息。插件不会截断消息，也不会自动拆分一个 `MessageBody`；超过上限的超大内容不属于受支持用法，其跨平台性能和送达结果不作保证。文件、图片、二进制或大型数据集应通过文件、HTTP/本地服务传输，或者由业务层拆成多条带 `sequence`、`total` 和校验值的消息。
-
-JS 可以在发送前这样检查实际字节数：
-
-```javascript
-const message = JSON.stringify(data);
-const bytes = new TextEncoder().encode(message).byteLength;
-if (bytes <= 4 * 1024 * 1024) {
-    WebNative.send("OnLargeData", message);
-}
-```
-
-补充说明：
-
-- `4 MiB` / `2 MiB` 是单条消息体的对外支持上限，不是字符数量；中文、emoji 等字符在 UTF-8 中通常占多个字节。
-- `FunctionName` 应保持简短，建议不超过 256 个 UTF-8 字节。
-- 内部共享内存批次容量为 64 MiB；它是多条消息合批后的总容量，不代表单条消息可以发送 64 MiB。
-- UE → JS 在同一帧连续发送大量消息时，插件会按消息条数和最终 UTF-8 字节数自动切分批次；切分不会改变消息顺序，也不会拆分单条 `MessageBody`。
 
 ### 完整示例：网页登录
 

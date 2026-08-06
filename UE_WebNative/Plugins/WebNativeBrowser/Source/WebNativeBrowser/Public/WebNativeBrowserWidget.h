@@ -1,3 +1,5 @@
+// Copyright (c) 2026 StarTechnology. All rights reserved.
+
 #pragma once
 
 #include "Components/Widget.h"
