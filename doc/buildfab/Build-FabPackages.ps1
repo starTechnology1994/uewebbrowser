@@ -823,6 +823,18 @@ foreach ($engineInfo in $availableVersions)
 			}
 		}
 
+		# 补拷 Config 目录。RunUAT BuildPlugin -Rocket 不拷贝 FilterPlugin.ini
+		#（被识别为构建时文件），导致 Config 目录缺失。Fab 要求 Code Plugin
+		# zip 必须包含 Config 目录（可为空，不含 FilterPlugin.ini 也可通过）。
+		$sourceConfig = Join-Path $sourcePluginPath 'Config'
+		$destConfig = Join-Path $workingPath 'Config'
+		if (Test-Path -LiteralPath $sourceConfig -PathType Container)
+		{
+			New-Item -ItemType Directory -Path $destConfig -Force | Out-Null
+			Copy-Item -Path (Join-Path $sourceConfig '*') `
+				-Destination $destConfig -Recurse -Force
+		}
+
 		New-Item -ItemType Directory -Path $publishStaging -Force |
 			Out-Null
 		$stagedPlugin = Join-Path $publishStaging 'WebNativeBrowser'
