@@ -1,4 +1,4 @@
-# 11 疑难解答
+﻿# 11 疑难解答
 
 > 常见问题、调试手段与排错思路。
 
@@ -11,9 +11,9 @@
 调用 `ToggleDevTools()`（蓝图/C++，见 [03-WebNativeWidget 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/03-Widget-Configuration)）打开 Chromium DevTools，或通过远程调试端口在 Chrome/Edge 中调试：
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/faq-01-devtools.png" alt="DevTools 调试窗口" width="80%">
+  <img src="images/faq-01-devtools.png" alt="DevTools 调试窗口" width="80%">
   <br>
-  <em>图 11-1 DevTools 调试窗口（截图后替换本图）</em>
+  <em>图 11-1 DevTools 调试窗口</em>
 </div>
 
 远程调试端口范围由 [06-CEF 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/06-CEF-Configuration) 的 `debugging_port_min/max` 控制（默认 9223–9262，`0` 表示禁用）。
@@ -23,9 +23,9 @@
 配置 `show_cef_performance_monitor=true` 后，浏览器左上角显示实时 FPS / 内存 / 渲染模式叠加层，用于快速判断瓶颈在网页还是 UE：
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/faq-02-perf-monitor.png" alt="CEF 性能监视器" width="80%">
+  <img src="images/faq-02-perf-monitor.png" alt="CEF 性能监视器" width="80%">
   <br>
-  <em>图 11-2 CEF 性能监视器（截图后替换本图）</em>
+  <em>图 11-2 CEF 性能监视器</em>
 </div>
 
 ### 1.3 日志位置

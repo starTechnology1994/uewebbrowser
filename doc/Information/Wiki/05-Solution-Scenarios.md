@@ -1,4 +1,4 @@
-# 05 案例介绍
+﻿# 05 案例介绍
 
 > WebNativeBrowser 不只是用于显示网页。它把成熟 Web 生态、业务数据和 Unreal Engine 实时三维能力连接起来，特别适用于需要快速开发、频繁迭代和跨平台交付的产品。
 
@@ -37,9 +37,9 @@
 通过 JS ↔ UE 消息，可以实现 **"页面选择设备 — UE 镜头定位 — 场景高亮 — 状态回推报表"** 的双向工作流。
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/scenario-02-digital-twin.png" alt="数字孪生案例效果" width="80%">
+  <img src="images/scenario-02-digital-twin.png" alt="数字孪生案例效果" width="80%">
   <br>
-  <em>图 5-2 数字孪生案例效果（截图后替换本图）</em>
+  <em>图 5-2 数字孪生案例效果</em>
 </div>
 
 ---
@@ -51,9 +51,9 @@ Web 可以快速构建**道具库、活动页、商城、任务面板、内容�
 角色、资产权限、Actor 创建、联网权威逻辑和玩法规则仍由 UE 项目负责。
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/scenario-03-game-tools.png" alt="游戏与运行时工具案例" width="80%">
+  <img src="images/scenario-03-game-tools.png" alt="游戏与运行时工具案例" width="80%">
   <br>
-  <em>图 5-3 游戏与运行时工具案例（截图后替换本图）</em>
+  <em>图 5-3 游戏与运行时工具案例</em>
 </div>
 
 ---
@@ -71,9 +71,9 @@ WebNativeBrowser 可用于：
 > 插件提供 Web UI 与 UE 的连接能力，**不内置**大语言模型、推理服务、模型账号或客户业务知识库；这些能力由客户现有 AI 服务或项目后端提供。
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/scenario-04-ai-ui.png" alt="AI 应用界面案例" width="80%">
+  <img src="images/scenario-04-ai-ui.png" alt="AI 应用界面案例" width="80%">
   <br>
-  <em>图 5-4 AI 应用界面案例（截图后替换本图）</em>
+  <em>图 5-4 AI 应用界面案例</em>
 </div>
 
 ---
@@ -91,9 +91,9 @@ Web 前端拥有成熟的图表、表格、地图、筛选器、主题和响应�
 UE 可以向页面推送场景状态，页面也可以筛选、定位或控制三维对象。报表团队和 UE 场景团队可以依据稳定的消息契约并行开发。
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/scenario-05-report-dashboard.png" alt="报表与数据大屏案例" width="80%">
+  <img src="images/scenario-05-report-dashboard.png" alt="报表与数据大屏案例" width="80%">
   <br>
-  <em>图 5-5 报表与数据大屏案例（截图后替换本图）</em>
+  <em>图 5-5 报表与数据大屏案例</em>
 </div>
 
 ---

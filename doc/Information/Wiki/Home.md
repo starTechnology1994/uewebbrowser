@@ -1,4 +1,4 @@
-# WebNative Browser
+﻿# WebNative Browser
 
 > 在 Unreal Engine 5 中嵌入原生级 Chromium 浏览器，把 Vue、React 与现代 Web 应用带入三维场景。
 >
@@ -8,7 +8,6 @@
 [![Wiki](https://img.shields.io/badge/Docs-Wiki-0a7)](https://github.com/starTechnology1994/uewebbrowser/wiki)
 [![Issues](https://img.shields.io/badge/Support-Issues-orange)](https://github.com/starTechnology1994/uewebbrowser/issues)
 [![Platforms](<https://img.shields.io/badge/Platforms-Win64%20%7C%20Linux%20x86__64%20%7C%20Linux%20ARM64-blue>)]()
-
 
 ---
 
@@ -75,8 +74,8 @@ WebNativeBrowser 是面向 Unreal Engine 5.1–5.8 的高性能企业级跨平�
 
 按你的角色与目标，按顺序阅读即可：
 
-| 章节              | 内容                                  | 文档                                                     |
-| ----------------- | ------------------------------------- | -------------------------------------------------------- |
+| 章节              | 内容                                  | 文档                                                                                                          |
+| ----------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | ① 快速开始       | 安装插件、创建第一个 Widget、加载网页 | [01-快速开始](https://github.com/starTechnology1994/uewebbrowser/wiki/01-Quick-Start)                          |
 | ② 双向通讯       | JS ↔ UE 消息、类型兼容、协议设计     | [02-双向通讯](https://github.com/starTechnology1994/uewebbrowser/wiki/02-Messaging)                            |
 | ③ 参数配置       | WebNativeWidget 全部参数、事件与函数  | [03-WebNativeWidget 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/03-Widget-Configuration) |
@@ -100,7 +99,7 @@ WebNativeBrowser 是面向 Unreal Engine 5.1–5.8 的高性能企业级跨平�
 | Unreal Engine | 5.1 – 5.8（每个版本独立包）                                        |
 | Windows       | Win64，Windows 10+                                                  |
 | Linux         | x86_64 / ARM64，**最低 GLIBC 2.17**（面向公开客户建议 2.31+） |
-| 浏览器内核    | Chromium 内核                                                     |
+| 浏览器内核    | Chromium 内核                                                       |
 | 渲染后端      | D3D11 / D3D12（Windows）、Vulkan（Linux）                           |
 | 最大帧率      | 120 FPS                                                             |
 | 国产 GPU      | 已完成砺算、摩尔线程专项适配                                        |

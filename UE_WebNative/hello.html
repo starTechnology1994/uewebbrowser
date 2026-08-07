@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>WebNativeBrowser Quick Start</title>
+  <style>
+    html, body {
+      margin: 0;
+      min-height: 100vh;
+      background: transparent;
+    }
+    body {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      gap: 32px;
+      color: #f5f5f5;
+      font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    }
+    h1 {
+      font-size: 64px;
+      margin: 0;
+      text-align: center;
+      color: #ffffff;
+    }
+    button {
+      font-size: 32px;
+      padding: 16px 48px;
+      border: none;
+      border-radius: 8px;
+      background: #2d8cf0;
+      color: #fff;
+      cursor: pointer;
+    }
+    button:hover {
+      background: #57a3f3;
+    }
+  </style>
+</head>
+<body>
+  <h1 id="title">Hello Unreal Engine</h1>
+  <button id="send">发送到 UE</button>
+
+  <script>
+    document.getElementById("send").addEventListener("click", () => {
+      WebNative.send("OnHello", {
+        text: "来自网页的消息",
+        time: new Date().toISOString()
+      });
+    });
+
+    WebNative.on("HelloResult", (messageBody) => {
+      const result = JSON.parse(messageBody);
+      document.getElementById("title").textContent = result.text;
+    });
+  </script>
+</body>
+</html>

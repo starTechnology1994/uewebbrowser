@@ -1,4 +1,4 @@
-# 04 高级交互
+﻿# 04 高级交互
 
 > 本章介绍 WebNativeBrowser 的高级交互能力：**从 Web 拖拽/点击放置到 UE 场景**，以及鼠标穿透、DevTools 调试等进阶用法。
 
@@ -24,9 +24,9 @@
 ## 2. 点击放置流程
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/interaction-01-click-flow.png" alt="点击放置流程" width="80%">
+  <img src="images/interaction-01-click-flow.png" alt="点击放置流程" width="80%">
   <br>
-  <em>图 4-1 点击放置流程（截图后替换本图）</em>
+  <em>图 4-1 点击放置流程</em>
 </div>
 
 1. 用户点击 Web 资源条目。
@@ -53,9 +53,9 @@ WebNative.send("DragModel", {
 ## 3. 拖拽放置流程
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/interaction-02-drag-flow.png" alt="拖拽放置流程" width="80%">
+  <img src="images/interaction-02-drag-flow.png" alt="拖拽放置流程" width="80%">
   <br>
-  <em>图 4-2 拖拽放置流程（截图后替换本图）</em>
+  <em>图 4-2 拖拽放置流程</em>
 </div>
 
 1. Web 的 `dragstart` 记录当前资源，并通知 UE 准备放置。
@@ -115,6 +115,15 @@ WebNative.send("DragModel", {
 - 典型场景：半透明 HUD 面板，面板空白处点击可直接操作场景中的对象。
 
 参数完整说明见 [03-WebNativeWidget 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/03-Widget-Configuration) 第 4 节。
+
+---
+
+## 8. 参考资源
+
+| 资源                                                                                                              | 用途                                                                                                         |
+| ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| [`Plugins/WebNativeBrowser/Content/webnative/html/3_digitaltwin.html`](https://github.com/starTechnology1994/uewebbrowser) | 数字孪生前端案例：模型点击/拖拽通知、`data-model-id` / `data-model-path` 属性规范、属性面板、设备树实现 |
+| [`Plugins/WebNativeBrowser/Content/webnative/Blueprints/BP_DemoScene`](https://github.com/starTechnology1994/uewebbrowser) | 蓝图示例：解析 `DragModel` 消息、`SetFocusToGameViewport` 切换焦点、`DeprojectCursorToWorld` 反投影、Tick 更新预览 Actor |
 
 ---
 

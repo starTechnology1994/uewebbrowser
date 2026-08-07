@@ -1,4 +1,4 @@
-# 06 CEF 参数配置
+﻿# 06 CEF 参数配置
 
 > 插件运行期参数通过项目 ini 文件中的 **`[WebNative]` 配置节** 统一管理。本章列出全部配置项、默认值、用途与推荐组合。
 
@@ -9,9 +9,9 @@
 插件的 ini 配置写入项目的 `Config/DefaultGame.ini`（开发期）或打包后 `Saved/Config/<平台>/Game.ini`：
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/cef-01-ini-location.png" alt="DefaultGame.ini 配置位置" width="80%">
+  <img src="images/cef-01-ini-location.png" alt="DefaultGame.ini 配置位置" width="80%">
   <br>
-  <em>图 6-1 DefaultGame.ini 配置位置（截图后替换本图）</em>
+  <em>图 6-1 DefaultGame.ini 配置位置</em>
 </div>
 
 ```ini

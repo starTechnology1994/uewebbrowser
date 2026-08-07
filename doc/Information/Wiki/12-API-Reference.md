@@ -1,4 +1,4 @@
-# 12 API 参考
+﻿# 12 API 参考
 
 > 面向开发者的完整 API 参考：UMG Widget 蓝图 API、`window.WebNative` JS 桥接 API、C++ 高级接口。配置类说明与推荐组合见 [03-WebNativeWidget 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/03-Widget-Configuration) 与 [06-CEF 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/06-CEF-Configuration)。
 

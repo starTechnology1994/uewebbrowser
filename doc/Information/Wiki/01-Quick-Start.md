@@ -1,4 +1,4 @@
-# 01 快速开始
+﻿# 01 快速开始
 
 > 目标：**10 分钟内跑通完整链路** —— 安装插件、加载网页、JS → UE 发消息、UE → JS 回消息。
 
@@ -56,6 +56,40 @@ YourProject/
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>WebNativeBrowser Quick Start</title>
+  <style>
+    html, body {
+      margin: 0;
+      min-height: 100vh;
+      background: transparent;
+    }
+    body {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      gap: 32px;
+      color: #f5f5f5;
+      font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    }
+    h1 {
+      font-size: 64px;
+      margin: 0;
+      text-align: center;
+      color: #ffffff;
+    }
+    button {
+      font-size: 32px;
+      padding: 16px 48px;
+      border: none;
+      border-radius: 8px;
+      background: #2d8cf0;
+      color: #fff;
+      cursor: pointer;
+    }
+    button:hover {
+      background: #57a3f3;
+    }
+  </style>
 </head>
 <body>
   <h1 id="title">Hello Unreal Engine</h1>
@@ -84,24 +118,55 @@ YourProject/
 
 ## 3. 第二步：加载网页
 
-1. 打开 UMG 编辑器，添加一个 **CanvasPanel**，将 **Web Native Browser** 控件拖入，调整 Slot 撑满容器：
+### 3.1 创建 UMG Widget Blueprint
+
+在 UE 编辑器的 **内容浏览器（Content Browser）** 中，新建一个 **Widget Blueprint**：
+
+1. 右键 `Content` 目录 → **User Interface → Widget Blueprint**。
+2. 弹出父类选择框，保持默认 **User Widget**，点击 **Select**。
+3. 命名为 `UMG_Demo`，双击打开进入 UMG 编辑器。
+
+### 3.2 放置 WebNative Browser 控件
+
+1. 在 UMG 编辑器左侧 **Hierarchy** 面板中默认有一个 **CanvasPanel**（如果没有，拖一个进去作为根容器）。
+2. 打开右侧 **Palette**，搜索 `Web Native Browser`，将控件拖入 **CanvasPanel**，调整 Slot 撑满容器：
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/quickstart-02-umg-widget.png" alt="UMG 中放置 WebNative Browser" width="80%">
+  <img src="images/quickstart-02-umg-widget.png" alt="UMG 中放置 WebNative Browser" width="80%">
   <br>
-  <em>图 1-2 UMG 中放置 WebNative Browser 控件（截图后替换本图）</em>
+  <em>图 1-2 UMG 中放置 WebNative Browser 控件</em>
 </div>
 
-2. 在项目内容浏览器中选中 `hello.html`，右键 **Copy Reference** 复制路径。
-3. 选中 WebNative Browser 控件，在 Details 面板的 **WebNative | Page** 分类下，将 `InitialURL` 设置为复制的路径：
+### 3.3 配置 InitialURL
+
+1. 在系统文件浏览器中定位 `hello.html`，**按住 Shift + 右键 → 复制为路径**（Win10/11），得到形如 `E:\UEProjects\YourProject\hello.html` 的物理路径。
+2. 在该路径前加 `file:///` 前缀，并把 `\` 改为 `/`（例如 `file:///E:/UEProjects/YourProject/hello.html`）。
+3. 选中 WebNative Browser 控件，在 Details 面板 **WebNative | Page** 分类下，将 `InitialURL` 填入该路径：
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/quickstart-03-details-config.png" alt="Details 面板配置 InitialURL" width="80%">
+  <img src="images/quickstart-03-details-config.png" alt="Details 面板配置 InitialURL" width="80%">
   <br>
-  <em>图 1-3 Details 面板配置 InitialURL（截图后替换本图）</em>
+  <em>图 1-3 Details 面板配置 InitialURL</em>
 </div>
 
-4. 在关卡中创建运行 Widget（`Create Widget → Add to Viewport`），确认页面正常显示。
+### 3.4 在关卡中显示 Widget
+
+打开任意关卡蓝图（Level Blueprint），在 `Event BeginPlay` 中拉出 `Create Widget` 节点（Class 选 `UMG_Demo`），再连到 `Add to Viewport`：
+
+<div align="center">
+  <img src="images/quickstart-07-add-to-viewport.png" alt="Create Widget 与 Add to Viewport 蓝图节点" width="80%">
+  <br>
+  <em>图 1-4 Create Widget 与 Add to Viewport 蓝图节点</em>
+</div>
+
+播放关卡后，`hello.html` 页面会随 `UMG_Demo` 一起显示到画面上：
+
+<div align="center">
+  <img src="images/quickstart-08-page-loaded.png" alt="播放关卡后页面在 UE 视口显示" width="80%">
+  <br>
+  <em>图 1-5 播放关卡后页面在 UE 视口显示</em>
+</div>
+
 
 ---
 
@@ -110,9 +175,9 @@ YourProject/
 在 WebNative Browser 控件的 Details 面板中绑定 **OnMessageReceived** 事件：
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/quickstart-04-bind-message.png" alt="绑定 OnMessageReceived" width="80%">
+  <img src="images/quickstart-04-bind-message.png" alt="绑定 OnMessageReceived" width="80%">
   <br>
-  <em>图 1-4 绑定 OnMessageReceived（截图后替换本图）</em>
+  <em>图 1-4 绑定 OnMessageReceived</em>
 </div>
 
 点击"发送到 UE"按钮后，事件收到两个参数：
@@ -138,9 +203,9 @@ MessageBody: {"text":"UE 已经收到消息"}
 在蓝图中调用 **Send Message To JS** 节点，分别填入 `FunctionName` 与 `MessageBody`（String 类型）：
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/quickstart-06-sendmessage-js.png" alt="SendMessageToJS 蓝图节点" width="80%">
+  <img src="images/quickstart-06-sendmessage-js.png" alt="SendMessageToJS 蓝图节点" width="80%">
   <br>
-  <em>图 1-6 调用 SendMessageToJS 蓝图节点（截图后替换本图）</em>
+  <em>图 1-6 调用 SendMessageToJS 蓝图节点</em>
 </div>
 
 网页的 `WebNative.on("HelloResult", ...)` 回调会收到**原始字符串**，在明确是 JSON 时自行调用 `JSON.parse()`。
@@ -150,9 +215,9 @@ MessageBody: {"text":"UE 已经收到消息"}
 ## 6. 运行效果
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/quickstart-05-run-result.png" alt="运行效果：网页显示在 UE 场景" width="80%">
+  <img src="images/quickstart-05-run-result.png" alt="运行效果：网页显示在 UE 场景" width="80%">
   <br>
-  <em>图 1-5 运行效果：网页显示在 UE 场景（截图后替换本图）</em>
+  <em>图 1-8 运行效果：双向通信完整闭环</em>
 </div>
 
 - 页面正常显示在三维场景中；
@@ -165,11 +230,11 @@ MessageBody: {"text":"UE 已经收到消息"}
 
 ## 7. 常见安装问题
 
-| 现象             | 排查方向                                                                        |
-| ---------------- | ------------------------------------------------------------------------------- |
-| 插件模块无法加载 | 包与 UE 小版本或平台不匹配，重新下载匹配的包                                    |
-| 打包后找不到网页 | 确认网页资源已包含进包，避免写开发电脑的绝对路径                                |
-| Linux 无法启动   | 核对架构与 GLIBC、Vulkan/GPU 驱动、文件权限、运行时文件完整性                   |
+| 现象             | 排查方向                                                                                                                             |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| 插件模块无法加载 | 包与 UE 小版本或平台不匹配，重新下载匹配的包                                                                                         |
+| 打包后找不到网页 | 确认网页资源已包含进包，避免写开发电脑的绝对路径                                                                                     |
+| Linux 无法启动   | 核对架构与 GLIBC、Vulkan/GPU 驱动、文件权限、运行时文件完整性                                                                        |
 | 页面空白         | 检查`InitialURL` 路径、CSP、跨域；用 [11-疑难解答](https://github.com/starTechnology1994/uewebbrowser/wiki/11-FAQ) 的 DevTools 定位 |
 
 ---

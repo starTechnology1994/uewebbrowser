@@ -1,4 +1,4 @@
-# 02 双向通讯
+﻿# 02 双向通讯
 
 > WebNativeBrowser 使用 `FunctionName + MessageBody` 形式在网页与 UE 之间交换业务消息，两端均提供简单一致的 API。且消息通道拥有极致的性能10万+消息只需要200ms就能处理完成
 

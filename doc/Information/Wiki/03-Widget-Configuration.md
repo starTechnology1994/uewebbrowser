@@ -1,4 +1,4 @@
-# 03 WebNativeWidget 参数配置
+﻿# 03 WebNativeWidget 参数配置
 
 > 本章完整列出 **WebNative Browser** 控件（UMG Widget）的全部公开参数、事件与函数，并说明推荐的配置组合。
 
@@ -7,9 +7,9 @@
 ## 1. Details 面板总览
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/widget-01-details-overview.png" alt="Widget Details 参数总览" width="80%">
+  <img src="images/widget-01-details-overview.png" alt="Widget Details 参数总览" width="80%">
   <br>
-  <em>图 3-1 WebNative Browser 控件 Details 参数总览（截图后替换本图）</em>
+  <em>图 3-1 WebNative Browser 控件 Details 参数总览</em>
 </div>
 
 所有参数按 **WebNative | Page / Rendering / Input / Message** 分类组织，以下逐项说明。
