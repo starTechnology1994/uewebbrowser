@@ -30,7 +30,15 @@ gitee仓库地址
 
 为企业和组织提供高性能解决方案，专注于虚幻引擎驱动的数字孪生和人工智能驱动的快速开发。
 我们帮助企业将复杂的需求转化为生产就绪的交互式3D应用程序，涵盖智能城市、工业控制平台、数据可视化和沉浸式体验
+Provide high-performance solutions for enterprises and organizations, focusing on Unreal Engine driven digital twins and AI driven rapid development.
+We help businesses transform complex requirements into production ready interactive 3D applications, covering smart cities, industrial control platforms, data visualization, and immersive experiences
 
 
 
 
+在 Fab 提交页的 Version Notes 里写
+This plugin uses UE's standard bUsePrecompiled mechanism. The Core module ( WebNativeBrowserCore ) ships precompiled binaries in Resources/WebNativePrecompiled/Payload/ , restored at UBT evaluation time. Source stubs are present and compile successfully; actual implementation is in the precompiled artifacts.
+
+CEF (Chromium Embedded Framework) runtime files are in Source/ThirdParty/CEF/ — these are pre-built third-party dependencies that cannot be rebuilt on Epic's infrastructure (Chromium source alone is 15GB+).
+
+The plugin has been tested and verified on UE 5.1–5.8 across Win64 / Linux x86_64 / Linux ARM64.
