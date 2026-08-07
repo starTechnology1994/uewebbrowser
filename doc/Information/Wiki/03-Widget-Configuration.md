@@ -7,7 +7,7 @@
 ## 1. Details 面板总览
 
 <div align="center">
-  <img src="images/widget-01-details-overview.png" alt="Widget Details 参数总览" width="80%">
+  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/widget-01-details-overview.png" alt="Widget Details 参数总览" width="80%">
   <br>
   <em>图 3-1 WebNative Browser 控件 Details 参数总览（截图后替换本图）</em>
 </div>
@@ -42,7 +42,7 @@
 **说明：**
 
 - `FrameRate` 与智能帧率调节配合：页面静止时自动暂停渲染，动画/视频按需唤醒，实际开销远低于"固定 60 帧"。
-- 国产 GPU 或虚拟机等环境若出现渲染异常，可关闭 GPU 加速（或通过 [06-CEF 参数配置](06-CEF-Configuration.md) 的 `offgpu` 全局关闭）。
+- 国产 GPU 或虚拟机等环境若出现渲染异常，可关闭 GPU 加速（或通过 [06-CEF 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/06-CEF-Configuration) 的 `offgpu` 全局关闭）。
 - `bAllowCpuRenderFallback` 建议保持 `true`，保证极端环境下页面仍可显示。
 
 ---
@@ -74,7 +74,7 @@
 **说明：**
 
 - 该参数防止网页高频消息（如每秒千条状态流）压垮游戏线程。
-- 消息超过预算的部分会在后续帧继续派发，不会丢失；业务仍应遵循 [02-双向通讯](02-Messaging.md) 的"发送变化量"建议。
+- 消息超过预算的部分会在后续帧继续派发，不会丢失；业务仍应遵循 [02-双向通讯](https://github.com/starTechnology1994/uewebbrowser/wiki/02-Messaging) 的"发送变化量"建议。
 
 ---
 
@@ -113,7 +113,7 @@
 
 ## 下一步
 
-- 消息协议设计：[02-双向通讯](02-Messaging.md)
-- ini 全局配置与权限策略：[06-CEF 参数配置](06-CEF-Configuration.md)
-- 拖拽/点击放置高级交互：[04-高级交互](04-Advanced-Interaction.md)
-- 完整 API 参考（含 JS 桥接与 C++ 接口）：[12-API 参考](12-API-Reference.md)
+- 消息协议设计：[02-双向通讯](https://github.com/starTechnology1994/uewebbrowser/wiki/02-Messaging)
+- ini 全局配置与权限策略：[06-CEF 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/06-CEF-Configuration)
+- 拖拽/点击放置高级交互：[04-高级交互](https://github.com/starTechnology1994/uewebbrowser/wiki/04-Advanced-Interaction)
+- 完整 API 参考（含 JS 桥接与 C++ 接口）：[12-API 参考](https://github.com/starTechnology1994/uewebbrowser/wiki/12-API-Reference)

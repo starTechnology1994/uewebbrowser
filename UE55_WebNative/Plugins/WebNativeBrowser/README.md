@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
 
 WebNativeBrowser 是面向 Unreal Engine 5 的高性能企业级跨平台 Web UI
 与 Chromium 浏览器解决方案拥有原生级别的性能，提供原生浏览器体验，支持 Windows 和Linux（x86_64、ARM64）。Linux 最低要求 **GLIBC 2.17**，详见
@@ -140,10 +140,17 @@ WebNativeBrowser 特别适用于数字孪生：让成熟 Web 技术承载数据�
 | ---- | ---------------------------------------------------------------------------------------------------- |
 | 1    | 启动编辑器运行一次，插件自动在`Saved/licenses/` 生成 `计算机名_用户名_machine_id.dat` 机器码文件 |
 | 2    | 将该机器码文件发送给授权方，获取`.license` 授权文件                                                |
-| 3    | 将`.license` 文件放入 `Plugins/WebNativeBrowser/Content/webnative/licenses/`                     |
-| 4    | 重启编辑器，授权生效                                                                                 |
+| 3    | 将`.license` 文件放入插件目录的 `Content/webnative/licenses/`，重启编辑器后授权生效                   |
 
-*打包后的程序续期，只需将 `.license` 放入 `<项目>/Saved/licenses/` 即可续期，无需重新打包。
+> **`.license` 的放置位置与插件安装位置对应**，插件会自动查找，以下两种位置均支持：
+>
+> - **项目级安装**：`<项目>/Plugins/WebNativeBrowser/Content/webnative/licenses/`
+> - **引擎级安装（Fab 商城下载默认）**：`<UE 引擎目录>/Engine/Plugins/Marketplace/WebNativeBrowser/Content/webnative/licenses/`
+>
+> 插件通过 `IPluginManager` 定位自身 Content 目录，无论安装在项目还是引擎目录都能找到授权文件，无需修改任何配置。
+
+*打包时 `.license` 会作为物理文件（NonUFS）随插件复制到目标位置的 `Content/webnative/licenses/`（不进 .pak），客户可随时替换该文件以更换或续期授权。
+*打包后的程序续期，只需将 `.license` 放入 `<项目>/Saved/licenses/` 即可续期，无需重新打包（`Saved/licenses/` 优先级最高，用于按机器授权与续期）。
 
 ### 收费标准
 

@@ -100,6 +100,6 @@ WebNative.off("PlayerState", onPlayerState);
 
 ## 下一步
 
-- 完整参数与事件列表：[03-WebNativeWidget参数配置](03-Widget-Configuration.md)
-- Vue/React 工程化与消息契约设计：[05-案例介绍](05-Solution-Scenarios.md)
-- 消息延迟与性能排查：[11-疑难解答](11-FAQ.md)
+- 完整参数与事件列表：[03-WebNativeWidget参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/03-Widget-Configuration)
+- Vue/React 工程化与消息契约设计：[05-案例介绍](https://github.com/starTechnology1994/uewebbrowser/wiki/05-Solution-Scenarios)
+- 消息延迟与性能排查：[11-疑难解答](https://github.com/starTechnology1994/uewebbrowser/wiki/11-FAQ)

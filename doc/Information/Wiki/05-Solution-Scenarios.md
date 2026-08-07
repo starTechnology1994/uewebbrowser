@@ -37,7 +37,7 @@
 通过 JS ↔ UE 消息，可以实现 **"页面选择设备 — UE 镜头定位 — 场景高亮 — 状态回推报表"** 的双向工作流。
 
 <div align="center">
-  <img src="images/scenario-02-digital-twin.png" alt="数字孪生案例效果" width="80%">
+  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/scenario-02-digital-twin.png" alt="数字孪生案例效果" width="80%">
   <br>
   <em>图 5-2 数字孪生案例效果（截图后替换本图）</em>
 </div>
@@ -46,12 +46,12 @@
 
 ## 3. 游戏与运行时工具
 
-Web 可以快速构建**道具库、活动页、商城、任务面板、内容门户和运行时编辑工具**。结合 [04-高级交互](04-Advanced-Interaction.md) 的拖拽/点击放置能力，用户可以从网页资源面板选择道具，再在 UE 世界中预览和放置。
+Web 可以快速构建**道具库、活动页、商城、任务面板、内容门户和运行时编辑工具**。结合 [04-高级交互](https://github.com/starTechnology1994/uewebbrowser/wiki/04-Advanced-Interaction) 的拖拽/点击放置能力，用户可以从网页资源面板选择道具，再在 UE 世界中预览和放置。
 
 角色、资产权限、Actor 创建、联网权威逻辑和玩法规则仍由 UE 项目负责。
 
 <div align="center">
-  <img src="images/scenario-03-game-tools.png" alt="游戏与运行时工具案例" width="80%">
+  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/scenario-03-game-tools.png" alt="游戏与运行时工具案例" width="80%">
   <br>
   <em>图 5-3 游戏与运行时工具案例（截图后替换本图）</em>
 </div>
@@ -71,7 +71,7 @@ WebNativeBrowser 可用于：
 > 插件提供 Web UI 与 UE 的连接能力，**不内置**大语言模型、推理服务、模型账号或客户业务知识库；这些能力由客户现有 AI 服务或项目后端提供。
 
 <div align="center">
-  <img src="images/scenario-04-ai-ui.png" alt="AI 应用界面案例" width="80%">
+  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/scenario-04-ai-ui.png" alt="AI 应用界面案例" width="80%">
   <br>
   <em>图 5-4 AI 应用界面案例（截图后替换本图）</em>
 </div>
@@ -91,7 +91,7 @@ Web 前端拥有成熟的图表、表格、地图、筛选器、主题和响应�
 UE 可以向页面推送场景状态，页面也可以筛选、定位或控制三维对象。报表团队和 UE 场景团队可以依据稳定的消息契约并行开发。
 
 <div align="center">
-  <img src="images/scenario-05-report-dashboard.png" alt="报表与数据大屏案例" width="80%">
+  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/scenario-05-report-dashboard.png" alt="报表与数据大屏案例" width="80%">
   <br>
   <em>图 5-5 报表与数据大屏案例（截图后替换本图）</em>
 </div>
@@ -179,12 +179,12 @@ AI 生成后**必须人工检查**：
 - 只加载可信页面；在线内容使用 HTTPS；不在网页代码中保存长期密钥。
 - UE 端把 JS 消息当作外部输入，校验 FunctionName、字段、范围和权限。
 - 高风险命令加入业务确认和权限检查；不因为页面运行在应用内部就绕过输入验证。
-- 权限策略的全局收紧方式见 [06-CEF 参数配置](06-CEF-Configuration.md)。
+- 权限策略的全局收紧方式见 [06-CEF 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/06-CEF-Configuration)。
 
 ---
 
 ## 下一步
 
-- 拖拽/点击放置实现：[04-高级交互](04-Advanced-Interaction.md)
-- 消息协议与性能上限：[02-双向通讯](02-Messaging.md)
-- CEF 参数配置：[06-CEF 参数配置](06-CEF-Configuration.md)
+- 拖拽/点击放置实现：[04-高级交互](https://github.com/starTechnology1994/uewebbrowser/wiki/04-Advanced-Interaction)
+- 消息协议与性能上限：[02-双向通讯](https://github.com/starTechnology1994/uewebbrowser/wiki/02-Messaging)
+- CEF 参数配置：[06-CEF 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/06-CEF-Configuration)

@@ -22,13 +22,13 @@
 - 使用与 CPU 架构匹配的插件包（x86_64 / ARM64 不通用）。
 - 核对 GLIBC 版本与系统库。
 - 核对 Vulkan、GPU 与驱动。
-- 国产环境注意单/多进程模式（[10-Linux 中文支持](10-Linux.md)）。
+- 国产环境注意单/多进程模式（[10-Linux 中文支持](https://github.com/starTechnology1994/uewebbrowser/wiki/10-Linux)）。
 - 完整复制插件运行时文件并检查文件权限。
 
 ---
 
 ## 下一步
 
-- Linux 与中文输入：[10-Linux 中文支持](10-Linux.md)
-- 多开与云渲染：[09-云渲染支持](09-Cloud-Rendering.md)
-- 常见问题排查：[11-疑难解答](11-FAQ.md)
+- Linux 与中文输入：[10-Linux 中文支持](https://github.com/starTechnology1994/uewebbrowser/wiki/10-Linux)
+- 多开与云渲染：[09-云渲染支持](https://github.com/starTechnology1994/uewebbrowser/wiki/09-Cloud-Rendering)
+- 常见问题排查：[11-疑难解答](https://github.com/starTechnology1994/uewebbrowser/wiki/11-FAQ)

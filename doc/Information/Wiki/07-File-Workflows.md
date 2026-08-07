@@ -65,7 +65,7 @@ WebNative.on("webNativeDownloadFailed", (messageBody) => {
 
 ## 3. 内置下载提示
 
-配置项（见 [06-CEF 参数配置](06-CEF-Configuration.md)）：
+配置项（见 [06-CEF 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/06-CEF-Configuration)）：
 
 ```ini
 [WebNative]
@@ -85,7 +85,7 @@ show_download_notification=true
 2. **纯无桌面部署**：没有可交互桌面时，不应依赖本机弹窗完成工作流。
 3. **像素流送远端用户选文件**：应在**远端用户浏览器**中选取并上传，再由项目服务器接收；这不是渲染机器本地文件选择。
 
-如果产品面向像素流送，建议单独设计 Web 上传服务和权限策略。详见 [09-云渲染支持](09-Cloud-Rendering.md)。
+如果产品面向像素流送，建议单独设计 Web 上传服务和权限策略。详见 [09-云渲染支持](https://github.com/starTechnology1994/uewebbrowser/wiki/09-Cloud-Rendering)。
 
 ---
 
@@ -102,6 +102,6 @@ show_download_notification=true
 
 ## 下一步
 
-- 下载提示与权限配置：[06-CEF 参数配置](06-CEF-Configuration.md)
-- 远端上传与像素流送：[09-云渲染支持](09-Cloud-Rendering.md)
-- 平台差异与发布测试：[08-平台兼容性](08-Compatibility.md)
+- 下载提示与权限配置：[06-CEF 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/06-CEF-Configuration)
+- 远端上传与像素流送：[09-云渲染支持](https://github.com/starTechnology1994/uewebbrowser/wiki/09-Cloud-Rendering)
+- 平台差异与发布测试：[08-平台兼容性](https://github.com/starTechnology1994/uewebbrowser/wiki/08-Compatibility)

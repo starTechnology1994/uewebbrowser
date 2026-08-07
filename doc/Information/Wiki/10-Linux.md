@@ -18,7 +18,7 @@
 ## 2. 中文输入
 
 <div align="center">
-  <img src="images/linux-01-chinese-input.png" alt="Linux 中文输入验证" width="80%">
+  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/linux-01-chinese-input.png" alt="Linux 中文输入验证" width="80%">
   <br>
   <em>图 10-1 Linux 中文输入验证（截图后替换本图）</em>
 </div>
@@ -38,4 +38,4 @@
 
 ## 下一步
 
-- 常见问题：[11-疑难解答](11-FAQ.md)
+- 常见问题：[11-疑难解答](https://github.com/starTechnology1994/uewebbrowser/wiki/11-FAQ)

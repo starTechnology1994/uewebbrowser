@@ -24,7 +24,7 @@
 ## 2. 点击放置流程
 
 <div align="center">
-  <img src="images/interaction-01-click-flow.png" alt="点击放置流程" width="80%">
+  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/interaction-01-click-flow.png" alt="点击放置流程" width="80%">
   <br>
   <em>图 4-1 点击放置流程（截图后替换本图）</em>
 </div>
@@ -53,7 +53,7 @@ WebNative.send("DragModel", {
 ## 3. 拖拽放置流程
 
 <div align="center">
-  <img src="images/interaction-02-drag-flow.png" alt="拖拽放置流程" width="80%">
+  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/interaction-02-drag-flow.png" alt="拖拽放置流程" width="80%">
   <br>
   <em>图 4-2 拖拽放置流程（截图后替换本图）</em>
 </div>
@@ -76,7 +76,7 @@ WebNative.send("DragModel", {
 | `GetRawPlatformCursorPos(OutScreenPos)`                       | Tick更新平台光标的屏幕坐标         |
 | `DeprojectCursorToWorld(ScreenPos, OutWorldPos, OutWorldDir)` | Tick将屏幕坐标转换为世界空间射线   |
 
-这些接口均可用于蓝图工作流；C++ 项目也可以调用对应公开函数（见 [03-WebNativeWidget 参数配置](03-Widget-Configuration.md) 第 7 节）。
+这些接口均可用于蓝图工作流；C++ 项目也可以调用对应公开函数（见 [03-WebNativeWidget 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/03-Widget-Configuration) 第 7 节）。
 
 ---
 
@@ -114,13 +114,13 @@ WebNative.send("DragModel", {
 - `MouseTransparencyAlphaThreshold`：低于该 alpha 值的像素视为透明，鼠标点击穿透到 UE。
 - 典型场景：半透明 HUD 面板，面板空白处点击可直接操作场景中的对象。
 
-参数完整说明见 [03-WebNativeWidget 参数配置](03-Widget-Configuration.md) 第 4 节。
+参数完整说明见 [03-WebNativeWidget 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/03-Widget-Configuration) 第 4 节。
 
 ---
 
 
 ## 下一步
 
-- 完整参数与接口：[03-WebNativeWidget 参数配置](03-Widget-Configuration.md)
-- 消息协议设计：[02-双向通讯](02-Messaging.md)
-- 典型业务场景架构：[05-案例介绍](05-Solution-Scenarios.md)
+- 完整参数与接口：[03-WebNativeWidget 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/03-Widget-Configuration)
+- 消息协议设计：[02-双向通讯](https://github.com/starTechnology1994/uewebbrowser/wiki/02-Messaging)
+- 典型业务场景架构：[05-案例介绍](https://github.com/starTechnology1994/uewebbrowser/wiki/05-Solution-Scenarios)

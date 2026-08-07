@@ -134,14 +134,21 @@ WebNativeBrowser is especially suited to digital twins: let mature web technolog
 
 The plugin uses a license file mechanism; the editor environment requires a valid license to use:
 
-| Step | Operation                                                                                                                          |
-| ---- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Step | Operation                                                                                                                                   |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | 1    | Run the editor once; the plugin automatically generates a `计算机名_用户名_machine_id.dat` machine code file in `Saved/licenses/` |
 | 2    | Send the machine code file to the licensor to obtain a `.license` file                                                             |
-| 3    | Put the `.license` file into `Plugins/WebNativeBrowser/Content/webnative/licenses/`                                                 |
-| 4    | Restart the editor; the license takes effect                                                                                       |
+| 3    | Put the `.license` file into the plugin's `Content/webnative/licenses/` directory, then restart the editor                                |
 
-*To renew a packaged application, simply place the `.license` file into `<Project>/Saved/licenses/` — no repackaging is required.
+> **The `.license` location must match where the plugin is installed**; the plugin locates it automatically, and both of the following locations are supported:
+>
+> - **Project-level install**: `<Project>/Plugins/WebNativeBrowser/Content/webnative/licenses/`
+> - **Engine-level install (default for Fab Marketplace downloads)**: `<UE Engine Root>/Engine/Plugins/Marketplace/WebNativeBrowser/Content/webnative/licenses/`
+>
+> The plugin resolves its own Content directory via `IPluginManager`, so it finds the license file whether the plugin is installed under the project or the engine — no configuration changes are required.
+
+*When packaging, the `.license` file is staged as a physical (NonUFS) file into the plugin's `Content/webnative/licenses/` at the target location (not inside the .pak), so customers can replace it at any time to change or renew the license.
+*To renew a packaged application, simply place the `.license` file into `<Project>/Saved/licenses/` — no repackaging is required (`Saved/licenses/` takes the highest priority and is used for per-machine licensing and renewal).
 
 ### Pricing
 

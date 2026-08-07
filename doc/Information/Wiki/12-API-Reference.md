@@ -1,6 +1,6 @@
 # 12 API 参考
 
-> 面向开发者的完整 API 参考：UMG Widget 蓝图 API、`window.WebNative` JS 桥接 API、C++ 高级接口。配置类说明与推荐组合见 [03-WebNativeWidget 参数配置](03-Widget-Configuration.md) 与 [06-CEF 参数配置](06-CEF-Configuration.md)。
+> 面向开发者的完整 API 参考：UMG Widget 蓝图 API、`window.WebNative` JS 桥接 API、C++ 高级接口。配置类说明与推荐组合见 [03-WebNativeWidget 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/03-Widget-Configuration) 与 [06-CEF 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/06-CEF-Configuration)。
 
 ---
 
@@ -18,7 +18,7 @@ WebNativeBrowser 提供三个层次的 API：
 
 ## 2. Widget 属性（BlueprintReadWrite）
 
-控件位于 UMG 面板 **WebNative Browser**，属性按 `WebNative | Page / Rendering / Input / Message` 分类。默认值与详细说明见 [03-WebNativeWidget 参数配置](03-Widget-Configuration.md) 第 2–5 节，此处仅列完整清单。
+控件位于 UMG 面板 **WebNative Browser**，属性按 `WebNative | Page / Rendering / Input / Message` 分类。默认值与详细说明见 [03-WebNativeWidget 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/03-Widget-Configuration) 第 2–5 节，此处仅列完整清单。
 
 | 分类      | 属性                              | 类型      | 默认值        | 说明摘要                                         |
 | --------- | --------------------------------- | --------- | ------------- | ------------------------------------------------ |
@@ -149,7 +149,7 @@ const FWebNativeBrowserRuntimeOptions& Options =
     IWebNativeBrowserCoreModule::Get().GetRuntimeOptions();
 ```
 
-`FWebNativeBrowserRuntimeOptions` 字段对应 [06-CEF 参数配置](06-CEF-Configuration.md) 的全部 ini 键（`bClearCache` ↔ `clear_cache`、`bMultiOpen` ↔ `multi_open` 等），运行期读取可判断当前生效配置。
+`FWebNativeBrowserRuntimeOptions` 字段对应 [06-CEF 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/06-CEF-Configuration) 的全部 ini 键（`bClearCache` ↔ `clear_cache`、`bMultiOpen` ↔ `multi_open` 等），运行期读取可判断当前生效配置。
 
 ### 6.2 创建浏览器视图（无 UMG 场景）
 
@@ -204,6 +204,6 @@ TSharedRef<SWidget> SlateWidget = View->GetSlateWidget(); // 加入你的 Slate 
 
 ## 下一步
 
-- 参数说明与推荐组合：[03-WebNativeWidget 参数配置](03-Widget-Configuration.md)
-- ini 配置键与权限策略：[06-CEF 参数配置](06-CEF-Configuration.md)
-- 消息协议设计：[02-双向通讯](02-Messaging.md)
+- 参数说明与推荐组合：[03-WebNativeWidget 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/03-Widget-Configuration)
+- ini 配置键与权限策略：[06-CEF 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/06-CEF-Configuration)
+- 消息协议设计：[02-双向通讯](https://github.com/starTechnology1994/uewebbrowser/wiki/02-Messaging)

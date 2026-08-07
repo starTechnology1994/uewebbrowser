@@ -42,7 +42,7 @@
 - 正常退出和异常退出后再次启动
 - 缓存、日志、下载与配置是否符合项目预期
 
-> 多开受单实例独占锁与缓存/日志隔离控制，可通过 [06-CEF 参数配置](06-CEF-Configuration.md) 的 `multi_open` 配置。实际可运行数量由 CPU、GPU、显存、内存、网页复杂度、视频数量和输出分辨率决定。
+> 多开受单实例独占锁与缓存/日志隔离控制，可通过 [06-CEF 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/06-CEF-Configuration) 的 `multi_open` 配置。实际可运行数量由 CPU、GPU、显存、内存、网页复杂度、视频数量和输出分辨率决定。
 
 ---
 
@@ -87,5 +87,5 @@ Pixel Streaming 用户点击 `<input type="file">` 时，真正需要选择的�
 
 ## 下一步
 
-- 多开与缓存配置：[06-CEF 参数配置](06-CEF-Configuration.md)
-- Linux 中文支持：[10-Linux 中文支持](10-Linux.md)
+- 多开与缓存配置：[06-CEF 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/06-CEF-Configuration)
+- Linux 中文支持：[10-Linux 中文支持](https://github.com/starTechnology1994/uewebbrowser/wiki/10-Linux)

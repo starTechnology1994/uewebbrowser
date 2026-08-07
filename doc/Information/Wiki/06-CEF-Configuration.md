@@ -9,7 +9,7 @@
 插件的 ini 配置写入项目的 `Config/DefaultGame.ini`（开发期）或打包后 `Saved/Config/<平台>/Game.ini`：
 
 <div align="center">
-  <img src="images/cef-01-ini-location.png" alt="DefaultGame.ini 配置位置" width="80%">
+  <img src="https://raw.githubusercontent.com/wiki/starTechnology1994/uewebbrowser/images/cef-01-ini-location.png" alt="DefaultGame.ini 配置位置" width="80%">
   <br>
   <em>图 6-1 DefaultGame.ini 配置位置（截图后替换本图）</em>
 </div>
@@ -63,7 +63,7 @@ cef_args=
 | 配置键                           | 类型 | 默认值    | 用途                                                                                                           |
 | -------------------------------- | ---- | --------- | -------------------------------------------------------------------------------------------------------------- |
 | `show_cef_performance_monitor` | bool | `false` | 浏览器左下角实时性能叠加层（FPS / 内存 / 渲染模式）                                                            |
-| `show_download_notification`   | bool | `true`  | 显示内置下载进度条与完成/失败提示；`false` 时仅广播 JS 下载事件（见 [07-文件上传下载](07-File-Workflows.md)） |
+| `show_download_notification`   | bool | `true`  | 显示内置下载进度条与完成/失败提示；`false` 时仅广播 JS 下载事件（见 [07-文件上传下载](https://github.com/starTechnology1994/uewebbrowser/wiki/07-File-Workflows)） |
 | `debugging_port_min`           | int  | `9223`  | DevTools 远程调试端口范围下限（`0` 表示禁用）                                                                |
 | `debugging_port_max`           | int  | `9262`  | 端口范围上限，范围内自动选择首个可用端口                                                                       |
 
@@ -167,5 +167,5 @@ html, body { background: transparent; }
 
 ## 下一步
 
-- Widget 层参数：[03-WebNativeWidget 参数配置](03-Widget-Configuration.md)
-- 下载提示与文件流程：[07-文件上传下载](07-File-Workflows.md)
+- Widget 层参数：[03-WebNativeWidget 参数配置](https://github.com/starTechnology1994/uewebbrowser/wiki/03-Widget-Configuration)
+- 下载提示与文件流程：[07-文件上传下载](https://github.com/starTechnology1994/uewebbrowser/wiki/07-File-Workflows)
