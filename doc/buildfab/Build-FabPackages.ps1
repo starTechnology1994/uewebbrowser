@@ -840,6 +840,18 @@ foreach ($engineInfo in $availableVersions)
 		$stagedPlugin = Join-Path $publishStaging 'WebNativeBrowser'
 		Move-Item -LiteralPath $workingPath -Destination $stagedPlugin
 
+		# Fab Code Plugin 要求：包内不能有 Binaries/ 和 Intermediate/
+		# 预编译文件已保留在 Resources/WebNativePrecompiled/Payload/，
+		# 用户项目编译时通过 bUsePrecompiled 机制自动恢复。
+		@('Binaries', 'Intermediate') | ForEach-Object {
+			$cleanPath = Join-Path $stagedPlugin $_
+			if (Test-Path -LiteralPath $cleanPath)
+			{
+				Remove-Item -LiteralPath $cleanPath -Recurse -Force
+				Write-Host "[UE $engineVersion] 已删除 Fab 禁用目录：$_"
+			}
+		}
+
 		$manifest = [ordered]@{
 			Product = 'WebNativeBrowser'
 			EngineVersion = $engineVersion
@@ -851,7 +863,7 @@ foreach ($engineInfo in $availableVersions)
 			ClosedCore = $true
 			ProjectPluginRebuildRecovery = $true
 		}
-		$zipName = "WebNativeBrowser-UE$engineVersion-$platformLabel.zip"
+		$zipName = "WebNativeBrowser-UE$engineVersion.zip"
 		$zipStaging = Join-Path $outputRootPath (
 			".zip-$([System.Guid]::NewGuid().ToString('N')).zip")
 		if (-not $NoZip)
