@@ -29,11 +29,13 @@ YourProject/
 └─ YourProject.uproject
 ```
 
+> ⚠️ **插件目录名必须是 `WebNativeBrowser`**。无论从商店、官网还是 Git 仓库获取的压缩包或源码目录，解压后目录名不一定叫这个名字（如 `WebNativeBrowser-master`、`UEWebNativeBrowser` 等），**请先重命名为 `WebNativeBrowser` 再放入项目**，否则引擎无法识别和加载插件模块。
+
 安装步骤：
 
 1. **关闭** Unreal Editor。
 2. 如果是升级：备份项目配置，**完整移除**旧的 `Plugins/WebNativeBrowser` 目录（避免旧二进制或资源残留）。
-3. 将新插件目录复制到项目 `Plugins` 下。
+3. 确认插件目录名为 `WebNativeBrowser`（不是则先重命名），整体复制到项目 `Plugins` 下。
 4. 启动项目，在 **Edit → Plugins** 中确认 **WebNative Browser** 已启用，按提示重启编辑器。
 5. 授权：正式授权流程以购买渠道附带的授权说明为准，不要把机器码或授权文件提交到公开仓库。
 
