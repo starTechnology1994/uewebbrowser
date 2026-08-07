@@ -198,7 +198,7 @@ WebNative.off("EventName", handleMessage);
 
 ```cpp
 // C++ — send a message to JS
-WebView->SendMessageToJavaScript(TEXT("OnGameScore"), TEXT(R"({"score": 9999, "level": 42})"));
+WebView->SendMessageToJS(TEXT("OnGameScore"), TEXT(R"({"score": 9999, "level": 42})"));
 
 // Blueprint — use the SendMessageToJS node
 //   FunctionName: "OnPlayerData"
@@ -344,7 +344,7 @@ void UMyLoginWidget::OnWebViewMessage(const FString& FunctionName, const FString
             bSuccess ? TEXT("true") : TEXT("false"),
             bSuccess ? TEXT("Welcome back!") : TEXT("Incorrect username or password")
         );
-        WebView->SendMessageToJavaScript(TEXT("LoginResult"), ResultJson);
+        WebView->SendMessageToJS(TEXT("LoginResult"), ResultJson);
     }
 }
 ```

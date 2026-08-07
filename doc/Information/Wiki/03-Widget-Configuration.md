@@ -98,7 +98,7 @@
 | `GoBack` / `GoForward`                                | —                                                                        | 后退 / 前进                                                              |
 | `Reload`                                                | `bool bIgnoreCache = false`                                             | 刷新页面，可选忽略缓存                                                   |
 | `ExecuteJavaScript`                                     | `FString Script`                                                        | 在页面执行任意 JS 代码                                                   |
-| `SendMessageToJS`                                       | `FString FunctionName, FString MessageBody`                             | 向网页发送消息（`SendMessageToJavaScript` 为其别名）                   |
+| `SendMessageToJS`                                       | `FString FunctionName, FString MessageBody`                             | 向网页发送消息（网页侧 `WebNative.on` 接收）                           |
 | `SetFocusToGameViewport`                                | —                                                                        | 将输入焦点从页面切回 UE 游戏视口WebNative原生实现（拖拽放置场景用）      |
 | `GetRawPlatformCursorPos`                               | `out FVector2D OutScreenPos`                                            | 获取平台光标的屏幕坐标，能拿到最顶层的鼠标位置,不受界面影响,返回是否有效 |
 | `DeprojectCursorToWorld`                                | `FVector2D ScreenPos, out FVector OutWorldPos, out FVector OutWorldDir` | 屏幕坐标反投影为世界空间射线,建议优先使用这个进行坐标转化操作            |
@@ -116,3 +116,4 @@
 - 消息协议设计：[02-双向通讯](02-Messaging.md)
 - ini 全局配置与权限策略：[06-CEF 参数配置](06-CEF-Configuration.md)
 - 拖拽/点击放置高级交互：[04-高级交互](04-Advanced-Interaction.md)
+- 完整 API 参考（含 JS 桥接与 C++ 接口）：[12-API 参考](12-API-Reference.md)

@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
 
 WebNativeBrowser 是面向 Unreal Engine 5 的高性能企业级跨平台 Web UI
 与 Chromium 浏览器解决方案拥有原生级别的性能，提供原生浏览器体验，支持 Windows 和Linux（x86_64、ARM64）。Linux 最低要求 **GLIBC 2.17**，详见
@@ -201,7 +201,7 @@ WebNative.off("EventName", handleMessage);
 
 ```cpp
 // C++ — 发送消息给 JS
-WebView->SendMessageToJavaScript(TEXT("OnGameScore"), TEXT(R"({"score": 9999, "level": 42})"));
+WebView->SendMessageToJS(TEXT("OnGameScore"), TEXT(R"({"score": 9999, "level": 42})"));
 
 // Blueprint — 调用 SendMessageToJS 节点
 //   FunctionName: "OnPlayerData"
@@ -347,7 +347,7 @@ void UMyLoginWidget::OnWebViewMessage(const FString& FunctionName, const FString
             bSuccess ? TEXT("true") : TEXT("false"),
             bSuccess ? TEXT("欢迎回来!") : TEXT("用户名或密码错误")
         );
-        WebView->SendMessageToJavaScript(TEXT("LoginResult"), ResultJson);
+        WebView->SendMessageToJS(TEXT("LoginResult"), ResultJson);
     }
 }
 ```

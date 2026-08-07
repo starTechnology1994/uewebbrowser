@@ -88,6 +88,7 @@ WebNativeBrowser 是面向 Unreal Engine 5.1–5.8 的高性能企业级跨平�
 | ⑨ 云渲染支持     | 多实例、多开与 Pixel Streaming        | [09-云渲染支持](09-Cloud-Rendering.md)                    |
 | ⑩ Linux 中文支持 | ARM64、中文输入、国产 GPU、单/多进程  | [10-Linux 中文支持](10-Linux.md)                          |
 | ⑪ 疑难解答       | 常见问题、调试与排错                  | [11-疑难解答](11-FAQ.md)                                  |
+| ⑫ API 参考       | 蓝图 / JS 桥接 / C++ 接口速查         | [12-API 参考](12-API-Reference.md)                        |
 
 ---
 

@@ -1,4 +1,4 @@
-﻿# WebNativeBrowser 插件技术方案文档
+# WebNativeBrowser 插件技术方案文档
 
 > 版本：基于 UE 5.8 分支代码整理
 > 插件路径：`e:\GitProjects\SmartFactory\UE5_8Webview\Plugins\WebNativeBrowser`
@@ -354,7 +354,7 @@ for each message:
 | `bEnableMouseTransparency` / `MouseTransparencyAlphaThreshold` | 鼠标穿透 |
 | `bAutoResizeToWidget` | 是否跟随 UMG 容器尺寸 |
 | `MessageDispatchBudgetPerFrame` | 每帧最大分发消息数 |
-| `LoadURL` / `ExecuteJavaScript` / `SendMessageToJavaScript` | Blueprint 可调 |
+| `LoadURL` / `ExecuteJavaScript` / `SendMessageToJS` | Blueprint 可调 |
 | `ShowDevTools` / `CloseDevTools` / `ToggleDevTools` | 调试工具 |
 | `OnMessageReceived` / `OnLoadStateChanged` / `OnUrlChanged` / `OnBeforePopup` | 事件委托 |
 
