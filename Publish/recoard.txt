@@ -1,0 +1,62 @@
+﻿163邮箱
+startechnology1994@163.com
+qweasd112233.
+
+Epic帐号
+startechnology1994@163.com
+qweasd112233.
+
+github帐号
+startechnology1994@163.com
+qweasd112233.
+
+gitee帐号
+startechnology1994@163.com
+qweasd112233.
+令牌：5349c608d447ad68e3caf9cc85b91509
+
+Hyperwallet帐号
+startechnology1994@163.com
+Xiaorui19950401.
+
+git仓库地址:
+https://github.com/starTechnology1994/uewebbrowser
+
+gitee仓库地址
+
+
+出生地 徐州
+第一个宠物名称：大黄
+
+
+当 AI 生成前端界面成为常态，WebNativeBrowser 让 UE 项目直接站在这一浪潮上——UI 生产速度由天入分钟，虚幻引擎的能力边界被彻底打开
+
+
+
+为企业和组织提供高性能解决方案，专注于虚幻引擎驱动的数字孪生和人工智能驱动的快速开发。
+我们帮助企业将复杂的需求转化为生产就绪的交互式3D应用程序，涵盖智能城市、工业控制平台、数据可视化和沉浸式体验
+Provide high-performance solutions for enterprises and organizations, focusing on Unreal Engine driven digital twins and AI driven rapid development.
+We help businesses transform complex requirements into production ready interactive 3D applications, covering smart cities, industrial control platforms, data visualization, and immersive experiences
+
+
+
+
+在 Fab 提交页的 Version Notes 里写
+这个插件使用预编译模块机制（Precompiled Module），Core模块（WebNativeBrowserCore）的实际实现在预编译二进制中，源码仅保留接口供编译通过。 
+必须使用C++项目 ，蓝图项目请先在编辑器中创建任意C++类升级为C++项目；插件作者可通过生成项目解决方案用于开发
+
+This plugin uses the precompiled module mechanism, and the actual implementation of the Core module (WebNativeBrowserCore) is in precompiled binary. The source code only retains the interface for compilation to pass. C++projects must be used. For blueprint projects, please first create any C++class in the editor to upgrade to a C++project; Plugin authors can generate project solutions for development purposes
+
+
+
+
+第三方授权
+YAN XING WANG
+WebNativeBrowser
+软件 #1 的名称与版本：Chromium Embedded Framework (CEF) 144.0.28+ga64d412 (Chromium 144.0.7559.255)
+软件网址：https://bitbucket.org/chromiumembedded/cef/
+问题回答：CEF (Chromium Embedded Framework) is an embedded framework based on the open-source browser Chromium 144.0.7559.255, which allows this plugin to provide enterprise level web browser controls in Unreal Engine 5. It supports modern browser capabilities such as HTML5, CSS3, JavaScript ES2020+, WebGL 2.0, WebRTC, hardware accelerated rendering, GPU compositing, PDF viewing, and text input. The plugin requires CEF because the UE's built-in Web Browser control has performance limitations in production environments, does not support Linux/ARM64, and cannot meet the needs of enterprise level data large screens and digital twins. CEF is the only mature and production level validated multi platform embedded browser solution.
+
+Link method: Dynamic Linking. The CEF runtime is stored as an independent dll/so file in the Source/EarthParty/CEF/directory of the plugin, and is loaded as needed during runtime. This method avoids the inability of Chromium source code (15GB+) to compile on Epic infrastructure; Support cross platform binary publishing; Future Chromium security updates can be independently upgraded.
+
+Data transmission: No. CEF defaults to not sending data, diagnostic information, or using statistics to any remote servers. This plugin has disabled all Google related services (including crash reporting, URL completion, spell checking, translation, etc.) when using CEF, which is explicitly disabled in the configuration file. All web browsing behavior takes place entirely locally and only communicates with external servers when the user's business code actively calls the web API.
