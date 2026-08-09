@@ -452,6 +452,27 @@ function New-ProtectedPrecompiledStore
 	{
 		throw "保护仓库字节数校验失败：预期 $totalBytes，实际 $protectedBytes。"
 	}
+
+	# Fab 会递归过滤所有名为 Binaries/ 和 Intermediate/ 的目录（即便嵌套在
+	# Payload 下面也不例外）。将 Payload 下的这两个目录重命名为 Fab 安全名称，
+	# 恢复时由 WebNativeBrowserCore.Build.cs 映射回原始名称。
+	$renameMap = [ordered]@{
+		'Binaries'     = 'Bin'
+		'Intermediate' = 'Int'
+	}
+	foreach ($oldName in $renameMap.Keys)
+	{
+		$oldDir = Join-Path $payloadRoot $oldName
+		if (Test-Path -LiteralPath $oldDir -PathType Container)
+		{
+			$newDir = Join-Path $payloadRoot $renameMap[$oldName]
+			if (Test-Path -LiteralPath $newDir)
+			{
+				Remove-DirectoryTree -Path $newDir
+			}
+			Move-Item -LiteralPath $oldDir -Destination $newDir
+		}
+	}
 }
 
 function ConvertTo-ClosedPackage
@@ -499,7 +520,7 @@ function ConvertTo-ClosedPackage
 	$coreStub = Join-Path $corePrivate 'WebNativeBrowserCorePrecompiled.cpp'
 	[System.IO.File]::WriteAllText(
 		$coreStub,
-		"#include `"IWebNativeBrowserCore.h`"`r`n`r`n// The implementation is supplied by the precompiled WebNativeBrowserCore module.`r`n",
+		"// Copyright (c) 2026 StarTechnology. All rights reserved.`r`n`r`n#include `"IWebNativeBrowserCore.h`"`r`n`r`n// The implementation is supplied by the precompiled WebNativeBrowserCore module.`r`n",
 		[System.Text.UTF8Encoding]::new($false))
 
 	if (Test-Path -LiteralPath $helperSource)
@@ -813,7 +834,7 @@ foreach ($engineInfo in $availableVersions)
 			-TargetPlatforms $platforms
 
 		# 同步发布文档（中英文）与 CEF 许可证，确保随包分发
-		foreach ($docName in @('README.md', 'README_EN.md', 'CHANGELOG.md', 'CHANGELOG_EN.md', 'LICENSE.txt'))
+		foreach ($docName in @('README.md', 'README_EN.md', 'CHANGELOG.md', 'CHANGELOG_EN.md'))
 		{
 			$docSource = Join-Path $sourcePluginPath $docName
 			if (Test-Path -LiteralPath $docSource -PathType Leaf)

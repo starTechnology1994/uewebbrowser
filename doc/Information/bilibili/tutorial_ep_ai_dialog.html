@@ -1,0 +1,927 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI 助手 + 报表 + UE 场景联动</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+  color: #e0e0e0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+}
+
+/* ===== 顶部 Header ===== */
+.header {
+  flex-shrink: 0;
+  height: 50px;
+  display: flex;
+  align-items: center;
+  padding: 0 20px;
+  background: rgba(20, 22, 28, 0.85);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid rgba(255,255,255,0.06);
+  z-index: 10;
+}
+.header h1 {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 1px;
+  background: linear-gradient(135deg, #7c4dff, #448aff);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+.header .sub {
+  font-size: 11px;
+  color: rgba(255,255,255,0.3);
+  margin-left: 10px;
+}
+.header-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 11px;
+}
+.badge {
+  padding: 3px 10px;
+  border-radius: 10px;
+  font-size: 10px;
+  font-weight: 600;
+}
+.badge-ue  { background: rgba(67,160,71,0.2);  color: #66bb6a; }
+.badge-ai  { background: rgba(124,77,255,0.2); color: #b388ff; }
+.badge-mock { background: rgba(255,179,0,0.2);  color: #ffb300; }
+.clock {
+  font-family: "SF Mono","Consolas","Monaco",monospace;
+  color: rgba(255,255,255,0.5);
+  font-size: 12px;
+}
+
+/* ===== 主体三栏 ===== */
+.main {
+  flex: 1;
+  display: flex;
+  overflow: hidden;
+}
+
+/* ===== 左侧面板 - 数据报表 ===== */
+.left-panel {
+  width: 280px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: rgba(20, 22, 28, 0.78);
+  backdrop-filter: blur(12px);
+  border-right: 1px solid rgba(255,255,255,0.06);
+  overflow-y: auto;
+  padding: 14px;
+  gap: 12px;
+}
+
+.panel-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(255,255,255,0.5);
+  text-transform: uppercase;
+  letter-spacing: 2px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid rgba(255,255,255,0.08);
+}
+
+/* KPI 卡片 */
+.kpi-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.kpi-card {
+  background: rgba(255,255,255,0.04);
+  border: 1px solid rgba(255,255,255,0.06);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.kpi-label {
+  font-size: 10px;
+  color: rgba(255,255,255,0.4);
+  margin-bottom: 4px;
+}
+.kpi-value {
+  font-size: 22px;
+  font-weight: 700;
+}
+.kpi-value.green  { color: #66bb6a; }
+.kpi-value.blue   { color: #42a5f5; }
+.kpi-value.yellow { color: #ffb300; }
+.kpi-value.red    { color: #ef5350; }
+.kpi-unit {
+  font-size: 10px;
+  color: rgba(255,255,255,0.3);
+  margin-left: 2px;
+}
+
+/* 设备状态列表 */
+.device-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.device-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.15s;
+  font-size: 12px;
+}
+.device-item:hover {
+  background: rgba(124,77,255,0.1);
+}
+.device-item.active {
+  background: rgba(124,77,255,0.2);
+  border: 1px solid rgba(124,77,255,0.25);
+}
+.device-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.device-dot.normal  { background: #66bb6a; box-shadow: 0 0 6px rgba(102,187,106,0.4); }
+.device-dot.warning { background: #ffb300; box-shadow: 0 0 6px rgba(255,179,0,0.4);  }
+.device-dot.alarm   { background: #ef5350; box-shadow: 0 0 6px rgba(239,83,80,0.4);  }
+.device-name { flex: 1; }
+.device-temp { color: rgba(255,255,255,0.35); font-size: 11px; }
+
+/* Mini 趋势图 */
+.trend-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: 56px;
+}
+.trend-bar {
+  flex: 1;
+  border-radius: 2px 2px 0 0;
+  min-width: 4px;
+  background: linear-gradient(to top, rgba(124,77,255,0.7), rgba(68,138,255,0.4));
+  transition: height 0.6s ease;
+}
+
+/* 告警 */
+.alarm-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.alarm-item:hover { background: rgba(255,255,255,0.04); }
+.alarm-item.critical { border-left: 2px solid #ef5350; }
+.alarm-item.warning  { border-left: 2px solid #ffb300; }
+.alarm-item.info     { border-left: 2px solid #42a5f5; }
+.alarm-time { color: rgba(255,255,255,0.3); font-size: 10px; flex-shrink: 0; }
+
+/* ===== 中间区域 - UE 场景 ===== */
+.center-panel {
+  flex: 1;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+}
+.scene-placeholder {
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(rgba(124,77,255,0.03) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(124,77,255,0.03) 1px, transparent 1px);
+  background-size: 40px 40px;
+  pointer-events: none;
+}
+.scene-label {
+  position: relative;
+  z-index: 1;
+  font-size: 13px;
+  color: rgba(255,255,255,0.12);
+  letter-spacing: 4px;
+  font-weight: 300;
+  pointer-events: none;
+}
+/* 设备高亮指示器 */
+.highlight-indicator {
+  position: absolute;
+  width: 120px;
+  height: 120px;
+  border: 2px solid rgba(124,77,255,0.4);
+  border-radius: 50%;
+  animation: pulse 1.8s ease-in-out infinite;
+  pointer-events: none;
+  display: none;
+}
+.highlight-indicator.show { display: block; }
+@keyframes pulse {
+  0%, 100% { transform: scale(1);   opacity: 0.6; }
+  50%      { transform: scale(1.15); opacity: 0.1; }
+}
+.highlight-name {
+  position: absolute;
+  top: -28px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 11px;
+  color: #b388ff;
+  white-space: nowrap;
+  background: rgba(20,22,28,0.9);
+  padding: 2px 10px;
+  border-radius: 4px;
+  border: 1px solid rgba(124,77,255,0.3);
+}
+
+/* 操作 Toast */
+.scene-toast {
+  position: absolute;
+  bottom: 40px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(124,77,255,0.3);
+  border: 1px solid rgba(124,77,255,0.4);
+  border-radius: 20px;
+  padding: 6px 20px;
+  font-size: 12px;
+  color: #b388ff;
+  opacity: 0;
+  transition: opacity 0.3s;
+  pointer-events: none;
+  z-index: 2;
+}
+.scene-toast.show { opacity: 1; }
+
+/* ===== 右侧面板 - AI 对话框 ===== */
+.right-panel {
+  width: 380px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: rgba(20, 22, 28, 0.82);
+  backdrop-filter: blur(12px);
+  border-left: 1px solid rgba(255,255,255,0.06);
+}
+
+.ai-header {
+  flex-shrink: 0;
+  padding: 12px 16px;
+  border-bottom: 1px solid rgba(255,255,255,0.06);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ai-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #7c4dff, #448aff);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  flex-shrink: 0;
+}
+.ai-title { font-size: 13px; font-weight: 600; }
+.ai-sub   { font-size: 10px; color: rgba(255,255,255,0.35); }
+
+/* 聊天区域 */
+.chat-area {
+  flex: 1;
+  overflow-y: auto;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.chat-area::-webkit-scrollbar { width: 4px; }
+.chat-area::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 2px; }
+
+/* 消息气泡 */
+.msg {
+  max-width: 88%;
+  padding: 10px 14px;
+  border-radius: 12px;
+  font-size: 12px;
+  line-height: 1.55;
+  animation: msgIn 0.25s ease;
+}
+@keyframes msgIn {
+  from { opacity: 0; transform: translateY(6px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+.msg.user {
+  align-self: flex-end;
+  background: rgba(124,77,255,0.2);
+  border: 1px solid rgba(124,77,255,0.25);
+  border-bottom-right-radius: 4px;
+}
+.msg.ai {
+  align-self: flex-start;
+  background: rgba(255,255,255,0.05);
+  border: 1px solid rgba(255,255,255,0.08);
+  border-bottom-left-radius: 4px;
+}
+.msg.system {
+  align-self: center;
+  font-size: 10px;
+  color: rgba(255,255,255,0.25);
+  max-width: 100%;
+}
+.msg .action-tag {
+  display: inline-block;
+  margin-top: 6px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 10px;
+  background: rgba(124,77,255,0.15);
+  color: #b388ff;
+  border: 1px solid rgba(124,77,255,0.2);
+}
+.msg .time {
+  font-size: 9px;
+  color: rgba(255,255,255,0.2);
+  margin-top: 3px;
+}
+
+/* 快捷指令 */
+.quick-actions {
+  flex-shrink: 0;
+  padding: 8px 14px;
+  border-top: 1px solid rgba(255,255,255,0.06);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.quick-btn {
+  font-size: 10px;
+  padding: 5px 10px;
+  border-radius: 14px;
+  border: 1px solid rgba(124,77,255,0.25);
+  background: rgba(124,77,255,0.08);
+  color: #b388ff;
+  cursor: pointer;
+  transition: all 0.15s;
+  white-space: nowrap;
+}
+.quick-btn:hover {
+  background: rgba(124,77,255,0.2);
+  border-color: rgba(124,77,255,0.5);
+}
+
+/* 输入区域 */
+.input-area {
+  flex-shrink: 0;
+  padding: 10px 14px;
+  border-top: 1px solid rgba(255,255,255,0.06);
+  display: flex;
+  gap: 8px;
+}
+.input-area input {
+  flex: 1;
+  padding: 9px 14px;
+  background: rgba(255,255,255,0.05);
+  border: 1px solid rgba(255,255,255,0.1);
+  border-radius: 20px;
+  color: #e0e0e0;
+  font-size: 12px;
+  outline: none;
+  font-family: inherit;
+  transition: border-color 0.2s;
+}
+.input-area input:focus {
+  border-color: rgba(124,77,255,0.4);
+}
+.input-area input::placeholder {
+  color: rgba(255,255,255,0.2);
+}
+.send-btn {
+  padding: 9px 20px;
+  border: none;
+  border-radius: 20px;
+  background: linear-gradient(135deg, #7c4dff, #448aff);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 0.2s;
+  flex-shrink: 0;
+}
+.send-btn:hover { opacity: 0.85; }
+.send-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+/* ===== Mock 状态栏 ===== */
+.mock-bar {
+  flex-shrink: 0;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 10px;
+  color: rgba(255,179,0,0.7);
+  background: rgba(255,179,0,0.06);
+  border-top: 1px solid rgba(255,179,0,0.1);
+  letter-spacing: 1px;
+}
+.mock-bar.live {
+  color: rgba(102,187,106,0.7);
+  background: rgba(102,187,106,0.06);
+  border-top: 1px solid rgba(102,187,106,0.1);
+}
+.mock-dot {
+  width: 5px; height: 5px; border-radius: 50%;
+}
+.mock-dot.mock-dot-on { background: #66bb6a; box-shadow: 0 0 4px rgba(102,187,106,0.6); }
+.mock-dot.mock-dot-off { background: #ffb300; box-shadow: 0 0 4px rgba(255,179,0,0.6); }
+
+/* Responsive fallback */
+@media (max-width: 900px) {
+  .left-panel { width: 200px; }
+  .right-panel { width: 280px; }
+}
+</style>
+</head>
+<body>
+
+<!-- Header -->
+<div class="header">
+  <h1>AI 智能助手</h1>
+  <span class="sub">自然语言 → UE 场景控制</span>
+  <div class="header-right">
+    <span class="badge badge-ue" id="connBadge">UE 已连接</span>
+    <span class="badge badge-ai">AI 就绪</span>
+    <span class="clock" id="liveClock">00:00:00</span>
+  </div>
+</div>
+
+<!-- 三栏主体 -->
+<div class="main">
+
+  <!-- 左侧：数据报表 -->
+  <div class="left-panel">
+    <div class="panel-title">实时监控</div>
+
+    <div class="kpi-row">
+      <div class="kpi-card">
+        <div class="kpi-label">设备总数</div>
+        <div class="kpi-value blue">8<span class="kpi-unit"> 台</span></div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">运行中</div>
+        <div class="kpi-value green">6<span class="kpi-unit"> 台</span></div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">告警</div>
+        <div class="kpi-value yellow">1<span class="kpi-unit"> 条</span></div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">离线</div>
+        <div class="kpi-value red">1<span class="kpi-unit"> 台</span></div>
+      </div>
+    </div>
+
+    <div class="panel-title">设备状态</div>
+    <div class="device-list" id="deviceList"></div>
+
+    <div class="panel-title">温度趋势</div>
+    <div class="trend-bars" id="trendBars"></div>
+
+    <div class="panel-title">最近告警</div>
+    <div id="alarmList"></div>
+  </div>
+
+  <!-- 中间：UE 场景区域 -->
+  <div class="center-panel">
+    <div class="scene-placeholder"></div>
+    <div class="scene-label">UE 三维场景 · WebNativeBrowser 渲染区域</div>
+    <div class="highlight-indicator" id="highlight">
+      <div class="highlight-name" id="highlightName"></div>
+    </div>
+    <div class="scene-toast" id="sceneToast"></div>
+  </div>
+
+  <!-- 右侧：AI 对话框 -->
+  <div class="right-panel">
+    <div class="ai-header">
+      <div class="ai-avatar">🤖</div>
+      <div>
+        <div class="ai-title">WebNative AI 助手</div>
+        <div class="ai-sub">已接入 UE 场景控制能力</div>
+      </div>
+    </div>
+
+    <div class="chat-area" id="chatArea">
+      <div class="msg system">— 对话开始 · AI 已就绪 —</div>
+      <div class="msg ai">
+        你好！我是 WebNative AI 助手。你可以用自然语言控制 UE 场景：
+        <br>· 聚焦某个设备
+        <br>· 查询设备状态
+        <br>· 处理告警
+        <br>· 切换视角
+        <br><br>试试输入"聚焦注塑机A1"或点击下方快捷指令 👇
+        <div class="time">刚刚</div>
+      </div>
+    </div>
+
+    <!-- 快捷指令 -->
+    <div class="quick-actions">
+      <button class="quick-btn" data-cmd="聚焦注塑机A1">🔍 聚焦注塑机A1</button>
+      <button class="quick-btn" data-cmd="聚焦焊接机器人C1">🔍 聚焦焊接机器人C1</button>
+      <button class="quick-btn" data-cmd="查看所有告警">⚠ 查看所有告警</button>
+      <button class="quick-btn" data-cmd="显示设备概览">📊 显示设备概览</button>
+      <button class="quick-btn" data-cmd="开启夜视模式">🌙 开启夜视模式</button>
+      <button class="quick-btn" data-cmd="回到默认视角">🏠 回到默认视角</button>
+      <button class="quick-btn" data-cmd="高亮所有故障设备">🔴 高亮故障设备</button>
+      <button class="quick-btn" data-cmd="显示温度热力图">🌡 温度热力图</button>
+    </div>
+
+    <!-- 输入区域 -->
+    <div class="input-area">
+      <input type="text" id="chatInput" placeholder="输入自然语言指令，控制 UE 场景…" maxlength="200">
+      <button class="send-btn" id="sendBtn" onclick="sendMessage()">发送</button>
+    </div>
+  </div>
+
+</div>
+
+<!-- Mock 状态栏 -->
+<div class="mock-bar" id="mockBar">
+  <span class="mock-dot" id="mockDot"></span>
+  <span id="mockText">[Mock 模式] WebNative 未连接，AI 对话在本地模拟运行</span>
+</div>
+
+<script>
+// ============================================================
+//  全局状态
+// ============================================================
+var IS_UE = !!(window.WebNative && window.WebNative.send);
+var devices = [
+  { id: 'MoldA1',  name: '注塑机A1',     zone: '一号车间', temp: 185, status: 'normal',  runtime: 8760 },
+  { id: 'PressB1', name: '冲压机B1',     zone: '一号车间', temp: 92,  status: 'normal',  runtime: 12400 },
+  { id: 'WeldC1',  name: '焊接机器人C1',  zone: '一号车间', temp: 210, status: 'warning', runtime: 5600 },
+  { id: 'CNCD1',   name: 'CNC机床D1',    zone: '二号车间', temp: 78,  status: 'normal',  runtime: 32000 },
+  { id: 'AsmE1',   name: '装配机器人E1',  zone: '二号车间', temp: 45,  status: 'normal',  runtime: 15000 },
+  { id: 'PaintF1', name: '喷涂机F1',     zone: '三号车间', temp: 55,  status: 'alarm',   runtime: 8900 },
+  { id: 'PackG1',  name: '包装机G1',     zone: '三号车间', temp: 38,  status: 'normal',  runtime: 22000 },
+  { id: 'AGVH1',   name: 'AGV小车H1',    zone: '三号车间', temp: 42,  status: 'warning', runtime: 4100 }
+];
+
+var alarms = [
+  { id: 'ALM001', device: '喷涂机F1',  level: 'critical', msg: '温度传感器异常，当前读数55°C（阈值50°C）', time: '14:32:05' },
+  { id: 'ALM002', device: '焊接机器人C1', level: 'warning',  msg: '焊接电流波动，建议检查电极',               time: '14:18:22' },
+  { id: 'ALM003', device: 'AGV小车H1',   level: 'info',     msg: '电量低于30%，建议回充',                    time: '13:55:10' }
+];
+
+var selectedDevice = null;
+var chatInput = document.getElementById('chatInput');
+
+// ============================================================
+//  初始化
+// ============================================================
+function init() {
+  updateConnectionBadge();
+  renderDeviceList();
+  renderAlarms();
+  renderTrendBars();
+  updateClock();
+  setInterval(updateClock, 1000);
+  setInterval(refreshKPIs, 3000);
+  setInterval(renderTrendBars, 6000);
+
+  // 快捷指令
+  document.querySelectorAll('.quick-btn').forEach(function(btn) {
+    btn.addEventListener('click', function() {
+      handleUserMessage(this.dataset.cmd);
+    });
+  });
+
+  // 回车发送
+  chatInput.addEventListener('keydown', function(e) {
+    if (e.key === 'Enter') sendMessage();
+  });
+}
+
+function updateConnectionBadge() {
+  var badge = document.getElementById('connBadge');
+  var bar   = document.getElementById('mockBar');
+  var dot   = document.getElementById('mockDot');
+  var text  = document.getElementById('mockText');
+  if (IS_UE) {
+    badge.textContent = 'UE 已连接';
+    badge.className = 'badge badge-ue';
+    bar.className = 'mock-bar live';
+    dot.className = 'mock-dot mock-dot-on';
+    text.textContent = 'UE 已连接  |  AI 可控制场景  |  消息通道就绪';
+  } else {
+    badge.textContent = 'Mock 模式';
+    badge.className = 'badge badge-mock';
+    bar.className = 'mock-bar';
+    dot.className = 'mock-dot mock-dot-off';
+    text.textContent = '[Mock 模式] WebNative 未连接，AI 对话在本地模拟运行';
+  }
+}
+
+// ============================================================
+//  设备列表渲染
+// ============================================================
+function renderDeviceList() {
+  var container = document.getElementById('deviceList');
+  var zones = {};
+  devices.forEach(function(d) {
+    if (!zones[d.zone]) zones[d.zone] = [];
+    zones[d.zone].push(d);
+  });
+
+  var html = '';
+  Object.keys(zones).forEach(function(zone) {
+    html += '<div style="font-size:10px;color:rgba(255,255,255,0.3);padding:6px 0 2px 0;">' + zone + '</div>';
+    zones[zone].forEach(function(d) {
+      var active = selectedDevice && selectedDevice.id === d.id ? ' active' : '';
+      var dotClass = d.status === 'normal' ? 'normal' : (d.status === 'warning' ? 'warning' : 'alarm');
+      html += '<div class="device-item' + active + '" data-id="' + d.id + '" onclick="selectDevice(\'' + d.id + '\')">';
+      html += '<span class="device-dot ' + dotClass + '"></span>';
+      html += '<span class="device-name">' + d.name + '</span>';
+      html += '<span class="device-temp">' + d.temp + '°C</span>';
+      html += '</div>';
+    });
+  });
+  container.innerHTML = html;
+}
+
+function selectDevice(deviceId) {
+  var d = devices.find(function(x) { return x.id === deviceId; });
+  if (!d) return;
+  selectedDevice = d;
+  renderDeviceList();
+
+  // 通知 UE
+  sendToUE('Scene.Device.Select', { deviceId: d.id, deviceName: d.name, zone: d.zone });
+
+  // 场景高亮
+  showHighlight(d);
+}
+
+// ============================================================
+//  告警渲染
+// ============================================================
+function renderAlarms() {
+  var container = document.getElementById('alarmList');
+  var html = '';
+  alarms.forEach(function(a) {
+    var cls = a.level === 'critical' ? 'critical' : (a.level === 'warning' ? 'warning' : 'info');
+    html += '<div class="alarm-item ' + cls + '" onclick="handleUserMessage(\'处理告警: ' + a.device + '\')">';
+    html += '<span class="alarm-time">' + a.time + '</span>';
+    html += '<span>' + a.device + ': ' + a.msg.substring(0, 20) + '…</span>';
+    html += '</div>';
+  });
+  container.innerHTML = html;
+}
+
+// ============================================================
+//  趋势柱状图
+// ============================================================
+function renderTrendBars() {
+  var container = document.getElementById('trendBars');
+  var hours = ['00:00','02:00','04:00','06:00','08:00','10:00','12:00','14:00'];
+  var html = '';
+  hours.forEach(function(h) {
+    var v = 30 + Math.random() * 55;
+    html += '<div class="trend-bar" style="height:' + v + '%" title="' + h + ': ' + v.toFixed(0) + '°C"></div>';
+  });
+  container.innerHTML = html;
+}
+
+// ============================================================
+//  KPI 刷新
+// ============================================================
+function refreshKPIs() {
+  var running = devices.filter(function(d) { return d.status !== 'alarm'; }).length;
+  var alarmN  = devices.filter(function(d) { return d.status === 'alarm'; }).length;
+  var offline = devices.filter(function(d) { return d.status === 'alarm'; }).length; // use alarm as offline
+
+  document.querySelectorAll('.kpi-card')[1].querySelector('.kpi-value').innerHTML = running + '<span class="kpi-unit"> 台</span>';
+  document.querySelectorAll('.kpi-card')[2].querySelector('.kpi-value').innerHTML = alarmN  + '<span class="kpi-unit"> 条</span>';
+  document.querySelectorAll('.kpi-card')[3].querySelector('.kpi-value').innerHTML = offline + '<span class="kpi-unit"> 台</span>';
+}
+
+// ============================================================
+//  场景高亮
+// ============================================================
+function showHighlight(device) {
+  var el = document.getElementById('highlight');
+  var nameEl = document.getElementById('highlightName');
+  nameEl.textContent = device.name;
+  el.classList.add('show');
+  // 随机位置模拟设备在场景中
+  el.style.left = (35 + Math.random() * 30) + '%';
+  el.style.top  = (30 + Math.random() * 35) + '%';
+  setTimeout(function() { el.classList.remove('show'); }, 2500);
+}
+
+function showToast(msg) {
+  var el = document.getElementById('sceneToast');
+  el.textContent = msg;
+  el.classList.add('show');
+  setTimeout(function() { el.classList.remove('show'); }, 2000);
+}
+
+// ============================================================
+//  UE 消息发送
+// ============================================================
+function sendToUE(fn, body) {
+  if (IS_UE) {
+    window.WebNative.send(fn, body);
+  }
+  console.log((IS_UE ? '[UE]' : '[Mock]') + ' send: ' + fn, body);
+
+  // 更新 Mock 状态栏显示最近一次发送
+  var text = document.getElementById('mockText');
+  text.textContent = (IS_UE ? '[UE]' : '[Mock]') + ' → ' + fn + ': ' + JSON.stringify(body).substring(0, 40);
+}
+
+// ============================================================
+//  AI 模拟响应
+// ============================================================
+var aiResponses = {
+  '聚焦注塑机A1':    { reply: '正在将镜头移动到一号车间注塑机A1位置… ✅ 已聚焦。设备当前温度185°C，运行状态正常。',            action: function() { selectDevice('MoldA1'); showToast('镜头已飞至 注塑机A1'); } },
+  '聚焦冲压机B1':    { reply: '镜头已切换至冲压机B1。该设备已运行12400小时，建议安排定期维护。',                            action: function() { selectDevice('PressB1'); showToast('镜头已飞至 冲压机B1'); } },
+  '聚焦焊接机器人C1': { reply: '正在定位焊接机器人C1… ⚠ 注意：该设备焊接电流有波动，已关联告警 ALM002。',                   action: function() { selectDevice('WeldC1'); showToast('镜头已飞至 焊接机器人C1'); } },
+  '聚焦CNC机床D1':   { reply: '已将视角切换至二号车间CNC机床D1。该设备运行稳定，累计加工32000小时。',                       action: function() { selectDevice('CNCD1'); showToast('镜头已飞至 CNC机床D1'); } },
+  '聚焦装配机器人E1': { reply: '已定位装配机器人E1，当前运行参数正常，装配节拍2.3秒/件。',                                 action: function() { selectDevice('AsmE1'); showToast('镜头已飞至 装配机器人E1'); } },
+  '聚焦喷涂机F1':    { reply: '⚠ 喷涂机F1温度传感器异常！当前55°C，超过阈值50°C。已产生告警 ALM001，建议立即检查散热系统。', action: function() { selectDevice('PaintF1'); showToast('⚠ 喷涂机F1 温度异常！'); } },
+  '聚焦包装机G1':    { reply: '包装机G1运行平稳，当前包装速度120件/分钟，预计本班次可完成96000件。',                       action: function() { selectDevice('PackG1'); showToast('镜头已飞至 包装机G1'); } },
+  '聚焦AGV小车H1':   { reply: 'AGV小车H1 电量低于30%，建议回充。当前任务队列：3个待执行。',                               action: function() { selectDevice('AGVH1'); showToast('AGV小车H1 电量不足'); } },
+  '查看所有告警':     { reply: '当前共3条告警：\n· 🔴 喷涂机F1 - 温度传感器异常\n· 🟡 焊接机器人C1 - 焊接电流波动\n· 🔵 AGV小车H1 - 电量不足30%\n\n建议优先处理喷涂机F1的告警。', action: function() { showToast('已加载 3 条告警'); } },
+  '显示设备概览':     { reply: '设备概览：共8台设备，6台正常运行，1台告警，1台需关注。车间温度在正常范围，产能利用率约87%。', action: function() { showToast('设备概览已更新'); sendToUE('Scene.Overview.Show', { total: 8, running: 6, alarm: 1, warning: 1 }); } },
+  '开启夜视模式':     { reply: '🌙 夜视模式已开启。场景光照已降低，红外热成像叠加层已激活。',                                 action: function() { showToast('🌙 夜视模式已激活'); sendToUE('Scene.NightVision.On', { enabled: true }); } },
+  '回到默认视角':     { reply: '镜头已重置为默认视角，所有高亮已清除。',                                                     action: function() { selectedDevice = null; renderDeviceList(); showToast('视角已重置'); sendToUE('Scene.Camera.Reset', {}); } },
+  '高亮所有故障设备':  { reply: '🔴 已高亮所有故障和告警设备：喷涂机F1（高温）、焊接机器人C1（电流异常）、AGV小车H1（电量低）。', action: function() { showToast('🔴 3台故障设备已高亮'); sendToUE('Scene.Highlight.Faulty', { count: 3, devices: ['PaintF1','WeldC1','AGVH1'] }); } },
+  '显示温度热力图':    { reply: '🌡 车间温度热力图已生成。温度最高为焊接机器人C1区域（210°C），最低为包装机G1区域（38°C）。',   action: function() { showToast('🌡 温度热力图已显示'); sendToUE('Scene.Heatmap.Temperature', {}); } }
+};
+
+var fallbackReply = '收到指令。在 UE 环境中，我将通过 WebNative.send() 向蓝图发送对应的事件消息来控制场景。当前为 Mock 模式，对话在本地模拟。';
+
+function getAIResponse(msg) {
+  // 模糊匹配
+  var best = null;
+  var bestScore = 0;
+  Object.keys(aiResponses).forEach(function(key) {
+    if (msg.indexOf(key.replace(/[🔥]/g,'')) >= 0) { best = key; return; }
+    var score = 0;
+    for (var i = 0; i < msg.length && i < key.length; i++) {
+      if (msg[i] === key[i]) score++;
+    }
+    if (score > bestScore && score >= 2) { bestScore = score; best = key; }
+  });
+
+  if (best && aiResponses[best]) {
+    return aiResponses[best];
+  }
+
+  // 通用匹配：设备名
+  var device = null;
+  devices.forEach(function(d) {
+    if (msg.indexOf(d.name) >= 0 || msg.indexOf(d.name.substring(0,3)) >= 0) {
+      device = d;
+    }
+  });
+
+  if (device) {
+    return {
+      reply: '已定位' + device.name + '。当前温度' + device.temp + '°C，运行状态' +
+             (device.status === 'normal' ? '正常' : device.status === 'warning' ? '需关注' : '异常') + '。',
+      action: function() { selectDevice(device.id); showToast('镜头已飞至 ' + device.name); }
+    };
+  }
+
+  return { reply: fallbackReply, action: null };
+}
+
+// ============================================================
+//  消息处理
+// ============================================================
+function handleUserMessage(text) {
+  var trimmed = text.trim();
+  if (!trimmed) return;
+
+  // 添加用户消息
+  addChatMessage('user', trimmed);
+
+  // 模拟 AI 思考延迟
+  var sendBtn = document.getElementById('sendBtn');
+  sendBtn.disabled = true;
+
+  // 显示"AI 思考中"
+  var thinkingId = addThinkingIndicator();
+
+  setTimeout(function() {
+    removeThinkingIndicator(thinkingId);
+
+    var response = getAIResponse(trimmed);
+    addChatMessage('ai', response.reply);
+
+    // 执行场景动作
+    if (response.action) {
+      setTimeout(function() { response.action(); }, 300);
+    } else {
+      // 通用命令也发给 UE
+      sendToUE('Scene.AI.Command', { command: trimmed, timestamp: Date.now() });
+    }
+
+    sendBtn.disabled = false;
+  }, 600 + Math.random() * 400);
+}
+
+function addChatMessage(type, text) {
+  var area = document.getElementById('chatArea');
+  var div = document.createElement('div');
+  div.className = 'msg ' + type;
+  div.innerHTML = text.replace(/\n/g, '<br>') + '<div class="time">' + getTime() + '</div>';
+  area.appendChild(div);
+  area.scrollTop = area.scrollHeight;
+  return div.id;
+}
+
+var _thinkId = 0;
+function addThinkingIndicator() {
+  var id = 'thinking_' + (++_thinkId);
+  var area = document.getElementById('chatArea');
+  var div = document.createElement('div');
+  div.id = id;
+  div.className = 'msg ai';
+  div.innerHTML = '<span style="opacity:0.5">🤔 思考中…</span>';
+  area.appendChild(div);
+  area.scrollTop = area.scrollHeight;
+  return id;
+}
+
+function removeThinkingIndicator(id) {
+  var el = document.getElementById(id);
+  if (el) el.remove();
+}
+
+function sendMessage() {
+  var val = chatInput.value;
+  if (!val.trim()) return;
+  chatInput.value = '';
+  handleUserMessage(val);
+}
+
+// ============================================================
+//  工具函数
+// ============================================================
+function getTime() {
+  var d = new Date();
+  return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
+}
+
+function updateClock() {
+  var d = new Date();
+  document.getElementById('liveClock').textContent =
+    ('0' + d.getHours()).slice(-2) + ':' +
+    ('0' + d.getMinutes()).slice(-2) + ':' +
+    ('0' + d.getSeconds()).slice(-2);
+}
+
+// ============================================================
+//  UE 消息监听
+// ============================================================
+if (IS_UE) {
+  window.WebNative.on('Scene.Command.Result', function(body) {
+    var area = document.getElementById('chatArea');
+    var div = document.createElement('div');
+    div.className = 'msg system';
+    div.textContent = '← UE 返回: ' + body;
+    area.appendChild(div);
+    area.scrollTop = area.scrollHeight;
+  });
+}
+
+// ============================================================
+//  启动
+// ============================================================
+init();
+</script>
+</body>
+</html>

@@ -1,0 +1,541 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>文件操作演示 - EP08</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+  color: #e0e0e0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: transparent;
+  display: flex;
+  justify-content: space-between;
+  align-items: stretch;
+  user-select: none;
+  -webkit-user-select: none;
+}
+input, textarea { user-select: text; -webkit-user-select: text; }
+
+/* 面板 */
+.panel {
+  width: 400px;
+  max-width: 48vw;
+  height: 100vh;
+  background: rgba(20, 22, 28, 0.82);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  z-index: 1;
+  overflow: hidden;
+}
+.panel-left  { border-right: 1px solid rgba(255,255,255,0.06); }
+.panel-right { border-left:  1px solid rgba(255,255,255,0.06); }
+
+.panel-header {
+  padding: 14px 18px;
+  border-bottom: 1px solid rgba(255,255,255,0.06);
+  flex-shrink: 0;
+}
+.panel-header h2 {
+  font-size: 15px;
+  font-weight: 600;
+  background: linear-gradient(135deg, #5c6bc0, #7c4dff);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+.panel-right .panel-header h2 {
+  background: linear-gradient(135deg, #43a047, #66bb6a);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+.panel-header .subtitle {
+  font-size: 11px;
+  color: rgba(255,255,255,0.3);
+  margin-top: 2px;
+}
+
+.panel-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px 18px;
+}
+.panel-body::-webkit-scrollbar { width: 4px; }
+.panel-body::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 2px; }
+
+/* 表单 */
+.form-group { margin-bottom: 12px; }
+.form-group label {
+  display: block;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  color: rgba(255,255,255,0.4);
+  margin-bottom: 4px;
+}
+
+/* 文件上传 */
+.file-upload-wrapper {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.file-upload-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  border-radius: 6px;
+  background: linear-gradient(135deg, #5c6bc0, #7986cb);
+  color: #fff;
+  font-size: 13px;
+  cursor: pointer;
+  transition: all 0.15s;
+  border: none;
+  white-space: nowrap;
+  font-family: inherit;
+  user-select: none;
+}
+.file-upload-btn:hover { filter: brightness(1.12); }
+.file-upload-btn:active { transform: scale(0.97); }
+.file-upload-wrapper input[type="file"] {
+  position: absolute;
+  width: 0; height: 0; opacity: 0; overflow: hidden;
+}
+
+/* 文件信息 */
+.file-info-card {
+  background: rgba(255,255,255,0.04);
+  border: 1px solid rgba(255,255,255,0.06);
+  border-radius: 8px;
+  padding: 14px;
+  margin-top: 12px;
+}
+.file-info-card .fi-row {
+  display: flex;
+  justify-content: space-between;
+  padding: 3px 0;
+  font-size: 12px;
+}
+.file-info-card .fi-label {
+  color: rgba(255,255,255,0.35);
+}
+.file-info-card .fi-value {
+  font-family: "SF Mono", "Consolas", "Monaco", monospace;
+  color: rgba(255,255,255,0.7);
+}
+
+/* 按钮 */
+.btn {
+  padding: 8px 18px;
+  border: none;
+  border-radius: 6px;
+  font-size: 13px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: all 0.15s;
+  color: #fff;
+  font-weight: 500;
+}
+.btn:hover { filter: brightness(1.12); }
+.btn:active { transform: scale(0.97); }
+.btn:disabled { opacity: 0.4; cursor: not-allowed; filter: none; transform: none; }
+.btn-primary { background: linear-gradient(135deg, #5c6bc0, #7c4dff); }
+.btn-success { background: linear-gradient(135deg, #43a047, #66bb6a); }
+.btn-outline { background: transparent; border: 1px solid rgba(255,255,255,0.2); }
+.btn-full { width: 100%; margin-top: 8px; }
+
+/* 下载状态 */
+.download-state {
+  text-align: center;
+  padding: 20px;
+  background: rgba(255,255,255,0.04);
+  border: 1px solid rgba(255,255,255,0.06);
+  border-radius: 8px;
+  margin-top: 12px;
+}
+.download-state .ds-icon {
+  font-size: 36px;
+  margin-bottom: 8px;
+}
+.download-state .ds-text {
+  font-size: 14px;
+  font-weight: 600;
+  color: rgba(255,255,255,0.7);
+}
+.download-state .ds-msg {
+  font-size: 11px;
+  color: rgba(255,255,255,0.3);
+  margin-top: 4px;
+}
+.download-state.idle .ds-icon { opacity: 0.3; }
+.download-state.downloading .ds-text { color: #64b5f6; animation: pulse 1s infinite; }
+.download-state.complete .ds-text { color: #43a047; }
+.download-state.failed .ds-text { color: #e53935; }
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.5; }
+}
+
+/* 进度条 */
+.progress-wrap { margin-top: 12px; }
+.progress-bar {
+  width: 100%; height: 6px;
+  background: rgba(255,255,255,0.08);
+  border-radius: 3px;
+  overflow: hidden;
+  margin-bottom: 4px;
+}
+.progress-bar .fill {
+  height: 100%;
+  background: linear-gradient(90deg, #5c6bc0, #7c4dff);
+  border-radius: 3px;
+  transition: width 0.3s;
+  width: 0%;
+}
+.progress-text {
+  font-size: 10px;
+  color: rgba(255,255,255,0.3);
+  text-align: right;
+  font-family: "SF Mono", "Consolas", "Monaco", monospace;
+}
+
+/* 日志 */
+.section-title {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  color: rgba(255,255,255,0.3);
+  margin: 16px 0 6px 0;
+  padding-bottom: 6px;
+  border-bottom: 1px solid rgba(255,255,255,0.05);
+}
+
+.log-area {
+  overflow-y: auto;
+  font-family: "SF Mono", "Consolas", "Monaco", monospace;
+  font-size: 11px;
+  line-height: 1.6;
+  max-height: 180px;
+  background: rgba(0,0,0,0.2);
+  border: 1px solid rgba(255,255,255,0.04);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+.log-area::-webkit-scrollbar { width: 4px; }
+.log-area::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 2px; }
+
+.log-item {
+  padding: 2px 0;
+  border-bottom: 1px solid rgba(255,255,255,0.03);
+}
+.log-item .ts { color: rgba(255,255,255,0.25); font-size: 10px; }
+.log-item .msg { color: rgba(255,255,255,0.6); }
+.log-item.info .msg { color: #64b5f6; }
+.log-item.success .msg { color: #81c784; }
+.log-item.error .msg { color: #e57373; }
+
+/* Mock 提示 */
+.mock-hint {
+  margin-top: 10px;
+  padding: 8px 12px;
+  background: rgba(249,168,37,0.08);
+  border: 1px solid rgba(249,168,37,0.15);
+  border-radius: 6px;
+  font-size: 10px;
+  color: #f9a825;
+  text-align: center;
+  display: none;
+}
+.mock-hint.visible { display: block; }
+
+@media (max-width: 800px) {
+  body { flex-direction: column; }
+  .panel { width: 100vw; max-width: 100vw; height: 50vh; }
+  .panel-left  { border-right: none; border-bottom: 1px solid rgba(255,255,255,0.06); }
+  .panel-right { border-left:  none; }
+}
+</style>
+</head>
+<body>
+
+<!-- ===== 左侧面板：文件上传 ===== -->
+<div class="panel panel-left">
+  <div class="panel-header">
+    <h2>文件上传</h2>
+    <div class="subtitle">Upload File to UE</div>
+  </div>
+  <div class="panel-body">
+
+    <div class="form-group">
+      <label>选择文件</label>
+      <div class="file-upload-wrapper">
+        <label class="file-upload-btn" for="fileInput">
+          📁 选择文件
+        </label>
+        <input type="file" id="fileInput">
+        <span style="font-size:11px;color:rgba(255,255,255,0.3);" id="fileNameHint">未选择文件</span>
+      </div>
+    </div>
+
+    <div class="file-info-card" id="fileInfo" style="display:none;">
+      <div class="fi-row"><span class="fi-label">文件名</span><span class="fi-value" id="fiName">--</span></div>
+      <div class="fi-row"><span class="fi-label">大小</span><span class="fi-value" id="fiSize">--</span></div>
+      <div class="fi-row"><span class="fi-label">类型</span><span class="fi-value" id="fiType">--</span></div>
+      <div class="fi-row"><span class="fi-label">最后修改</span><span class="fi-value" id="fiModified">--</span></div>
+    </div>
+
+    <button class="btn btn-primary btn-full" id="btnSendFile" disabled>📤 发送文件信息到 UE</button>
+
+    <div class="mock-hint" id="mockHintUpload">
+      [Mock] 文件选择仅在本地生效，不会实际传输到 UE
+    </div>
+  </div>
+</div>
+
+<!-- ===== 右侧面板：文件下载 ===== -->
+<div class="panel panel-right">
+  <div class="panel-header">
+    <h2>文件下载</h2>
+    <div class="subtitle">Download from UE</div>
+  </div>
+  <div class="panel-body">
+
+    <button class="btn btn-success btn-full" id="btnDownload">📥 下载测试文件</button>
+
+    <!-- 状态 -->
+    <div class="download-state idle" id="downloadState">
+      <div class="ds-icon">📄</div>
+      <div class="ds-text">等待下载</div>
+      <div class="ds-msg">点击上方按钮开始下载测试文件</div>
+    </div>
+
+    <!-- 进度条 -->
+    <div class="progress-wrap">
+      <div class="progress-bar">
+        <div class="fill" id="progressFill"></div>
+      </div>
+      <div class="progress-text" id="progressText">0%</div>
+    </div>
+
+    <div class="section-title">下载日志</div>
+    <div class="log-area" id="downloadLog">
+      <div class="log-item"><span class="ts">--:--:--</span> <span class="msg">等待下载操作…</span></div>
+    </div>
+
+    <div class="mock-hint" id="mockHintDownload">
+      [Mock] 下载在浏览器中执行，UE 环境中将由 C++ 接管下载流程
+    </div>
+  </div>
+</div>
+
+<script>
+(function() {
+  var webNativeAvailable = !!(window.WebNative && window.WebNative.send);
+  var isMock = !webNativeAvailable;
+
+  var fileInput = document.getElementById('fileInput');
+  var fileNameHint = document.getElementById('fileNameHint');
+  var fileInfo = document.getElementById('fileInfo');
+  var btnSendFile = document.getElementById('btnSendFile');
+  var btnDownload = document.getElementById('btnDownload');
+  var downloadState = document.getElementById('downloadState');
+  var progressFill = document.getElementById('progressFill');
+  var progressText = document.getElementById('progressText');
+  var downloadLog = document.getElementById('downloadLog');
+  var mockHintUpload = document.getElementById('mockHintUpload');
+  var mockHintDownload = document.getElementById('mockHintDownload');
+
+  var selectedFile = null;
+
+  if (isMock) {
+    mockHintUpload.classList.add('visible');
+    mockHintDownload.classList.add('visible');
+  }
+
+  function addLog(msg, type) {
+    var now = new Date();
+    var ts = now.toLocaleTimeString('zh-CN', { hour12: false }) + '.' + String(now.getMilliseconds()).padStart(3, '0');
+
+    if (downloadLog.children.length === 1 && downloadLog.children[0].textContent.indexOf('等待下载') !== -1) {
+      downloadLog.innerHTML = '';
+    }
+
+    var div = document.createElement('div');
+    div.className = 'log-item ' + (type || '');
+    div.innerHTML = '<span class="ts">' + ts + '</span> <span class="msg">' + msg + '</span>';
+    downloadLog.appendChild(div);
+    downloadLog.scrollTop = downloadLog.scrollHeight;
+  }
+
+  // 文件选择
+  fileInput.addEventListener('change', function() {
+    var file = fileInput.files[0];
+    if (!file) return;
+
+    selectedFile = file;
+    fileNameHint.textContent = file.name;
+    fileNameHint.style.color = '#8c9eff';
+    fileInfo.style.display = 'block';
+    document.getElementById('fiName').textContent = file.name;
+
+    var sizeKB = (file.size / 1024).toFixed(1);
+    var sizeMB = (file.size / 1024 / 1024).toFixed(2);
+    document.getElementById('fiSize').textContent = file.size > 1024 * 1024 ? sizeMB + ' MB' : sizeKB + ' KB';
+    document.getElementById('fiType').textContent = file.type || '未知';
+    document.getElementById('fiModified').textContent = new Date(file.lastModified).toLocaleString('zh-CN');
+    btnSendFile.disabled = false;
+  });
+
+  // 发送文件信息
+  btnSendFile.addEventListener('click', function() {
+    if (!selectedFile) return;
+
+    var fileInfo = {
+      name: selectedFile.name,
+      size: selectedFile.size,
+      type: selectedFile.type,
+      lastModified: selectedFile.lastModified
+    };
+
+    if (webNativeAvailable) {
+      window.WebNative.send('File.Upload', fileInfo);
+      addLog('已发送文件信息: ' + selectedFile.name + ' (' + (selectedFile.size / 1024).toFixed(1) + ' KB)', 'info');
+    } else {
+      addLog('[Mock] 已发送文件信息: ' + selectedFile.name + ' (' + (selectedFile.size / 1024).toFixed(1) + ' KB)', 'info');
+    }
+  });
+
+  // 下载状态机
+  var downloadInterval = null;
+
+  function setDownloadState(state) {
+    downloadState.className = 'download-state ' + state;
+    var icon, text, msg;
+
+    switch (state) {
+      case 'idle':
+        icon = '📄'; text = '等待下载'; msg = '点击上方按钮开始下载测试文件';
+        btnDownload.disabled = false;
+        break;
+      case 'downloading':
+        icon = '⏳'; text = '下载中…'; msg = '正在从 UE 接收文件';
+        btnDownload.disabled = true;
+        break;
+      case 'complete':
+        icon = '✅'; text = '下载完成'; msg = '文件已成功保存';
+        btnDownload.disabled = false;
+        break;
+      case 'failed':
+        icon = '❌'; text = '下载失败'; msg = '请检查网络连接后重试';
+        btnDownload.disabled = false;
+        break;
+    }
+
+    downloadState.querySelector('.ds-icon').textContent = icon;
+    downloadState.querySelector('.ds-text').textContent = text;
+    downloadState.querySelector('.ds-msg').textContent = msg;
+  }
+
+  function simulateDownload() {
+    setDownloadState('downloading');
+    progressFill.style.width = '0%';
+    progressText.textContent = '0%';
+    addLog('开始下载: WebNative_Test_Download.html', 'info');
+
+    var progress = 0;
+    downloadInterval = setInterval(function() {
+      progress += Math.random() * 15 + 5;
+      if (progress >= 100) {
+        progress = 100;
+        clearInterval(downloadInterval);
+        downloadInterval = null;
+        progressFill.style.width = '100%';
+        progressText.textContent = '100%';
+        setDownloadState('complete');
+        addLog('下载完成!', 'success');
+
+        // 重置
+        setTimeout(function() {
+          setDownloadState('idle');
+          progressFill.style.width = '0%';
+          progressText.textContent = '0%';
+        }, 3000);
+      } else {
+        progressFill.style.width = progress + '%';
+        progressText.textContent = Math.round(progress) + '%';
+      }
+    }, 300);
+  }
+
+  btnDownload.addEventListener('click', function() {
+    if (downloadInterval) return; // 正在下载中
+
+    if (webNativeAvailable) {
+      // 在 UE 中触发真实下载
+      var testFileUrl = location.href.substring(0, location.href.lastIndexOf('/') + 1) + 'tutorial_ep02_quickstart.html';
+      var a = document.createElement('a');
+      a.href = testFileUrl;
+      a.download = 'WebNative_Test_Download.html';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+
+      window.WebNative.send('File.Download.Request', {
+        filename: 'WebNative_Test_Download.html',
+        time: Date.now()
+      });
+
+      simulateDownload();
+    } else {
+      simulateDownload();
+    }
+  });
+
+  // 监听 UE 下载事件
+  if (window.WebNative && window.WebNative.on) {
+    window.WebNative.on('Download.Progress', function(body) {
+      var data = typeof body === 'string' ? JSON.parse(body) : body;
+      if (data && data.percent !== undefined) {
+        progressFill.style.width = data.percent + '%';
+        progressText.textContent = data.percent + '%';
+      }
+      addLog('下载进度: ' + (data && data.percent) + '%', 'info');
+    });
+
+    window.WebNative.on('Download.Complete', function(body) {
+      var data = typeof body === 'string' ? JSON.parse(body) : body;
+      setDownloadState('complete');
+      clearInterval(downloadInterval);
+      downloadInterval = null;
+      progressFill.style.width = '100%';
+      progressText.textContent = '100%';
+      addLog('UE 下载完成: ' + JSON.stringify(data), 'success');
+    });
+
+    window.WebNative.on('Download.Failed', function(body) {
+      var data = typeof body === 'string' ? JSON.parse(body) : body;
+      setDownloadState('failed');
+      clearInterval(downloadInterval);
+      downloadInterval = null;
+      addLog('UE 下载失败: ' + JSON.stringify(data), 'error');
+    });
+  }
+
+})();
+</script>
+
+</body>
+</html>

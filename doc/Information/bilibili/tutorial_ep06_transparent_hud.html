@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>透明 HUD - EP06</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-size: 14px;
+  color: #e0e0e0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  /* 关键：背景完全透明，让 UE 场景透过来 */
+  background: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* ===== 顶部标题栏 ===== */
+.top-bar {
+  position: fixed;
+  top: 0; left: 0; right: 0; height: 44px;
+  background: rgba(20, 22, 28, 0.78);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  display: flex;
+  align-items: center;
+  padding: 0 20px;
+  border-bottom: 1px solid rgba(255,255,255,0.06);
+  z-index: 100;
+}
+.top-bar h1 {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 1px;
+  background: linear-gradient(135deg, #5c6bc0, #7c4dff);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+.top-bar .connection-status {
+  margin-left: auto;
+  font-size: 11px;
+  color: rgba(255,255,255,0.4);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.top-bar .conn-dot {
+  width: 7px; height: 7px;
+  border-radius: 50%;
+  background: #43a047;
+  box-shadow: 0 0 6px rgba(67,160,71,0.5);
+}
+
+/* ===== 透明提示 ===== */
+.transparency-note {
+  position: fixed;
+  top: 50%; left: 50%;
+  transform: translate(-50%, -50%);
+  font-size: 12px;
+  color: rgba(255,255,255,0.15);
+  letter-spacing: 1px;
+  text-align: center;
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* ===== 准星 ===== */
+.reticle {
+  position: fixed;
+  top: 50%; left: 50%;
+  transform: translate(-50%, -50%);
+  width: 32px; height: 32px;
+  pointer-events: none;
+  z-index: 10;
+}
+.reticle::before, .reticle::after {
+  content: '';
+  position: absolute;
+  background: rgba(255,255,255,0.25);
+}
+.reticle::before {
+  top: 0; left: 50%;
+  width: 1px; height: 100%;
+  transform: translateX(-50%);
+}
+.reticle::after {
+  left: 0; top: 50%;
+  width: 100%; height: 1px;
+  transform: translateY(-50%);
+}
+.reticle .center-dot {
+  position: absolute;
+  top: 50%; left: 50%;
+  transform: translate(-50%, -50%);
+  width: 3px; height: 3px;
+  background: rgba(255,255,255,0.5);
+  border-radius: 50%;
+}
+
+/* ===== 左下角：系统信息 ===== */
+.sys-panel {
+  position: fixed;
+  bottom: 20px; left: 20px;
+  z-index: 50;
+  background: rgba(20, 22, 28, 0.7);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255,255,255,0.06);
+  border-radius: 10px;
+  padding: 14px 18px;
+  min-width: 180px;
+}
+.sys-panel .sys-title {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 1.5px;
+  color: rgba(255,255,255,0.3);
+  margin-bottom: 10px;
+}
+.sys-panel .sys-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  padding: 3px 0;
+  color: rgba(255,255,255,0.7);
+}
+.sys-panel .sys-value {
+  font-family: "SF Mono", "Consolas", "Monaco", monospace;
+  font-weight: 600;
+}
+.sys-value.green  { color: #43a047; }
+.sys-value.purple { color: #8c9eff; }
+
+/* ===== 右下角：聊天组件 ===== */
+.chat-widget {
+  position: fixed;
+  bottom: 20px; right: 20px;
+  z-index: 50;
+  width: 280px;
+  background: rgba(20, 22, 28, 0.72);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(255,255,255,0.08);
+  border-radius: 12px;
+  overflow: hidden;
+}
+.chat-header {
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(255,255,255,0.05);
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(255,255,255,0.6);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.chat-header .dot {
+  width: 6px; height: 6px;
+  border-radius: 50%;
+  background: #43a047;
+}
+.chat-messages {
+  height: 140px;
+  overflow-y: auto;
+  padding: 10px 14px;
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.chat-messages::-webkit-scrollbar { width: 3px; }
+.chat-messages::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 2px; }
+
+.chat-msg {
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 1.5;
+  max-width: 85%;
+}
+.chat-msg.system {
+  background: rgba(92,107,192,0.15);
+  color: #8c9eff;
+  align-self: flex-start;
+}
+.chat-msg.outgoing {
+  background: rgba(67,160,71,0.12);
+  color: #81c784;
+  align-self: flex-end;
+}
+.chat-msg .msg-time {
+  font-size: 9px;
+  color: rgba(255,255,255,0.25);
+  margin-top: 3px;
+  display: block;
+}
+
+.chat-input-row {
+  display: flex;
+  padding: 8px 10px;
+  border-top: 1px solid rgba(255,255,255,0.05);
+  gap: 6px;
+}
+.chat-input-row input {
+  flex: 1;
+  padding: 6px 10px;
+  background: rgba(255,255,255,0.05);
+  border: 1px solid rgba(255,255,255,0.1);
+  border-radius: 6px;
+  color: #e0e0e0;
+  font-size: 12px;
+  font-family: inherit;
+  outline: none;
+}
+.chat-input-row input:focus {
+  border-color: rgba(92,107,192,0.5);
+}
+.chat-input-row button {
+  padding: 6px 14px;
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 12px;
+  font-family: inherit;
+  color: #fff;
+  background: linear-gradient(135deg, #5c6bc0, #7c4dff);
+}
+.chat-input-row button:hover { filter: brightness(1.1); }
+
+/* ===== Toast 提示 ===== */
+.toast {
+  position: fixed;
+  bottom: 120px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 200;
+  padding: 8px 20px;
+  background: rgba(0,0,0,0.6);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(255,255,255,0.1);
+  border-radius: 8px;
+  font-size: 12px;
+  color: rgba(255,255,255,0.8);
+  opacity: 0;
+  transition: opacity 0.2s;
+  pointer-events: none;
+}
+.toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+
+<!-- 透明标注 -->
+<div class="transparency-note">
+  此页面设计为叠加在 UE 场景上的透明 HUD。<br>
+  空白区域将完全透明，鼠标可穿透到 UE 场景。
+</div>
+
+<!-- 准星 -->
+<div class="reticle">
+  <div class="center-dot"></div>
+</div>
+
+<!-- 顶部栏 -->
+<div class="top-bar">
+  <h1>WebNativeBrowser HUD</h1>
+  <div class="connection-status" id="connStatus">
+    <div class="conn-dot" id="connDot"></div>
+    <span id="connText">检测中…</span>
+  </div>
+</div>
+
+<!-- 左下：系统信息 -->
+<div class="sys-panel">
+  <div class="sys-title">系统信息</div>
+  <div class="sys-row"><span>FPS</span><span class="sys-value green" id="sysFps">60</span></div>
+  <div class="sys-row"><span>内存</span><span class="sys-value purple" id="sysMem">2.4 GB</span></div>
+  <div class="sys-row"><span>延迟</span><span class="sys-value green" id="sysLatency">12 ms</span></div>
+  <div class="sys-row"><span>场景物体</span><span class="sys-value purple" id="sysObjects">3,847</span></div>
+</div>
+
+<!-- 右下：聊天 -->
+<div class="chat-widget">
+  <div class="chat-header">
+    <div class="dot"></div>
+    实时消息
+  </div>
+  <div class="chat-messages" id="chatMessages">
+    <div class="chat-msg system">
+      HUD 已就绪，等待消息…
+      <span class="msg-time">--:--</span>
+    </div>
+  </div>
+  <div class="chat-input-row">
+    <input type="text" id="chatInput" placeholder="输入消息…" maxlength="200">
+    <button id="chatSendBtn">发送</button>
+  </div>
+</div>
+
+<!-- Toast -->
+<div class="toast" id="toast"></div>
+
+<script>
+(function() {
+  var webNativeAvailable = !!(window.WebNative && window.WebNative.send);
+  var isMock = !webNativeAvailable;
+
+  // 连接状态
+  var connDot = document.getElementById('connDot');
+  var connText = document.getElementById('connText');
+  if (webNativeAvailable) {
+    connDot.style.background = '#43a047';
+    connDot.style.boxShadow = '0 0 6px rgba(67,160,71,0.5)';
+    connText.textContent = 'UE 已连接';
+  } else {
+    connDot.style.background = '#f9a825';
+    connDot.style.boxShadow = '0 0 6px rgba(249,168,37,0.4)';
+    connText.textContent = 'Mock 模式';
+  }
+
+  // 模拟系统数据更新
+  function updateSysInfo() {
+    var fps = 58 + Math.floor(Math.random() * 6);
+    var mem = (2.3 + Math.random() * 0.3).toFixed(1);
+    var latency = 8 + Math.floor(Math.random() * 15);
+    var objects = 3800 + Math.floor(Math.random() * 200);
+    document.getElementById('sysFps').textContent = fps;
+    document.getElementById('sysMem').textContent = mem + ' GB';
+    document.getElementById('sysLatency').textContent = latency + ' ms';
+    document.getElementById('sysObjects').textContent = objects.toLocaleString();
+  }
+  setInterval(updateSysInfo, 2000);
+
+  // Toast
+  var toast = document.getElementById('toast');
+  var toastTimer = null;
+  function showToast(msg) {
+    toast.textContent = msg;
+    toast.classList.add('show');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function() { toast.classList.remove('show'); }, 2000);
+  }
+
+  // 聊天
+  var chatMessages = document.getElementById('chatMessages');
+  var chatInput = document.getElementById('chatInput');
+  var chatSendBtn = document.getElementById('chatSendBtn');
+
+  function addChatMessage(text, type) {
+    var now = new Date();
+    var ts = now.getHours().toString().padStart(2, '0') + ':' + now.getMinutes().toString().padStart(2, '0');
+
+    // 移除占位
+    if (chatMessages.children.length === 1 && chatMessages.children[0].textContent.indexOf('等待消息') !== -1) {
+      chatMessages.innerHTML = '';
+    }
+
+    var msg = document.createElement('div');
+    msg.className = 'chat-msg ' + type;
+    msg.innerHTML = text + '<span class="msg-time">' + ts + '</span>';
+    chatMessages.appendChild(msg);
+    chatMessages.scrollTop = chatMessages.scrollHeight;
+  }
+
+  function sendChat() {
+    var text = chatInput.value.trim();
+    if (!text) return;
+
+    addChatMessage(text, 'outgoing');
+    chatInput.value = '';
+
+    if (webNativeAvailable) {
+      window.WebNative.send('HUD.Chat', { message: text, time: Date.now() });
+      showToast('已发送到 UE: ' + text);
+    } else {
+      showToast('[Mock] 已发送: ' + text);
+    }
+  }
+
+  chatSendBtn.addEventListener('click', sendChat);
+  chatInput.addEventListener('keydown', function(e) {
+    if (e.key === 'Enter') sendChat();
+  });
+
+  // 监听 UE 消息
+  if (window.WebNative && window.WebNative.on) {
+    window.WebNative.on('HUD.Message', function(body) {
+      var data = typeof body === 'string' ? JSON.parse(body) : body;
+      addChatMessage(data.message || body, 'system');
+    });
+  }
+
+  // 页面就绪通知
+  if (webNativeAvailable) {
+    window.WebNative.send('HUD.Ready', { time: Date.now() });
+  }
+})();
+</script>
+
+</body>
+</html>

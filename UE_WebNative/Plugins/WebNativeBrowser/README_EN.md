@@ -4,6 +4,7 @@ WebNativeBrowser is a high-performance, enterprise-grade, cross-platform Web UI 
 
 > **Project homepage & source repository**: <https://github.com/starTechnology1994/uewebbrowser>
 >
+> - Prebuilt plugin downloads: <https://github.com/starTechnology1994/uewebbrowser/releases>
 > - Documentation & Wiki: <https://github.com/starTechnology1994/uewebbrowser/wiki>
 > - Issue tracker: <https://github.com/starTechnology1994/uewebbrowser/issues>
 > - Business contact (licensing, partnership, technical support): **startechnology1994@163.com**

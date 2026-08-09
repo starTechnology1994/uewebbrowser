@@ -1,0 +1,703 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>工业设备监控面板 - EP05</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+  color: #e0e0e0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* ===== 顶部 Header ===== */
+.header {
+  flex-shrink: 0;
+  height: 52px;
+  display: flex;
+  align-items: center;
+  padding: 0 20px;
+  background: rgba(20, 22, 28, 0.85);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid rgba(255,255,255,0.06);
+  z-index: 10;
+}
+.header h1 {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: 1px;
+  background: linear-gradient(135deg, #5c6bc0, #42a5f5);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+.header .header-sub {
+  font-size: 11px;
+  color: rgba(255,255,255,0.3);
+  margin-left: 12px;
+  letter-spacing: 0.5px;
+}
+.header-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+.header-right .clock {
+  font-size: 12px;
+  font-family: "SF Mono", "Consolas", "Monaco", monospace;
+  color: rgba(255,255,255,0.4);
+}
+.header-right .conn-indicator {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+.conn-dot {
+  width: 7px; height: 7px;
+  border-radius: 50%;
+  background: #43a047;
+  box-shadow: 0 0 6px rgba(67,160,71,0.5);
+}
+.conn-dot.mock { background: #f9a825; box-shadow: 0 0 6px rgba(249,168,37,0.4); }
+
+/* ===== 主区域 ===== */
+.main-area {
+  flex: 1;
+  display: flex;
+  overflow: hidden;
+}
+
+/* ===== 左侧设备树 ===== */
+.sidebar {
+  width: 240px;
+  flex-shrink: 0;
+  background: rgba(20, 22, 28, 0.78);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-right: 1px solid rgba(255,255,255,0.06);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.sidebar-header {
+  padding: 14px 16px 10px;
+  border-bottom: 1px solid rgba(255,255,255,0.05);
+  flex-shrink: 0;
+}
+.sidebar-header h2 {
+  font-size: 13px;
+  font-weight: 600;
+  color: rgba(255,255,255,0.7);
+  letter-spacing: 1px;
+}
+.sidebar-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px 0;
+}
+.sidebar-body::-webkit-scrollbar { width: 3px; }
+.sidebar-body::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 2px; }
+
+.zone-group {
+  margin-bottom: 4px;
+}
+.zone-title {
+  padding: 8px 16px 4px;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 1.5px;
+  color: rgba(255,255,255,0.25);
+  font-weight: 600;
+}
+.device-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 16px;
+  cursor: pointer;
+  transition: all 0.12s;
+  border-left: 2px solid transparent;
+}
+.device-item:hover {
+  background: rgba(92,107,192,0.1);
+  border-left-color: rgba(92,107,192,0.4);
+}
+.device-item.active {
+  background: rgba(92,107,192,0.12);
+  border-left-color: #5c6bc0;
+}
+.device-item .device-icon {
+  width: 18px; height: 18px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 13px;
+  flex-shrink: 0;
+}
+.device-item .device-name {
+  font-size: 12px;
+  color: rgba(255,255,255,0.7);
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.device-item .status-dot {
+  width: 7px; height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.status-dot.green  { background: #43a047; box-shadow: 0 0 5px rgba(67,160,71,0.5); }
+.status-dot.yellow { background: #f9a825; box-shadow: 0 0 5px rgba(249,168,37,0.4); }
+.status-dot.red    { background: #e53935; box-shadow: 0 0 5px rgba(229,57,53,0.4); }
+
+/* ===== 中间详情面板 ===== */
+.center-panel {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.center-top {
+  flex: 1;
+  padding: 20px;
+  display: flex;
+  gap: 20px;
+  overflow: hidden;
+}
+
+/* 设备详情卡片 */
+.detail-card {
+  flex: 1;
+  background: rgba(20, 22, 28, 0.6);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(255,255,255,0.06);
+  border-radius: 12px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.detail-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.detail-header .detail-icon {
+  font-size: 32px;
+}
+.detail-header .detail-name {
+  font-size: 20px;
+  font-weight: 700;
+}
+.detail-header .detail-badge {
+  padding: 3px 10px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+}
+.detail-badge.running { background: rgba(67,160,71,0.2); color: #43a047; }
+.detail-badge.warning { background: rgba(249,168,37,0.2); color: #f9a825; }
+.detail-badge.stopped { background: rgba(229,57,53,0.2); color: #e53935; }
+
+.info-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.info-item {
+  background: rgba(255,255,255,0.03);
+  border: 1px solid rgba(255,255,255,0.04);
+  border-radius: 8px;
+  padding: 12px;
+}
+.info-item .info-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  color: rgba(255,255,255,0.3);
+  margin-bottom: 4px;
+}
+.info-item .info-value {
+  font-size: 16px;
+  font-weight: 600;
+  font-family: "SF Mono", "Consolas", "Monaco", monospace;
+}
+.info-value.green  { color: #43a047; }
+.info-value.purple { color: #8c9eff; }
+.info-value.red    { color: #e53935; }
+
+/* 温度仪表盘 (CSS) */
+.gauge-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.gauge {
+  position: relative;
+  width: 100px; height: 55px;
+  overflow: hidden;
+}
+.gauge::before {
+  content: '';
+  position: absolute;
+  bottom: 0; left: 50%;
+  width: 90px; height: 90px;
+  border-radius: 50%;
+  border: 6px solid rgba(255,255,255,0.08);
+  transform: translateX(-50%);
+}
+.gauge-fill {
+  position: absolute;
+  bottom: 0; left: 50%;
+  width: 90px; height: 90px;
+  border-radius: 50%;
+  border: 6px solid transparent;
+  border-top-color: #e53935;
+  border-right-color: #f9a825;
+  border-bottom-color: #43a047;
+  transform: translateX(-50%) rotate(0deg);
+  clip-path: inset(0 0 50% 0);
+  transition: transform 0.5s ease;
+}
+.gauge-value {
+  font-size: 24px;
+  font-weight: 700;
+  font-family: "SF Mono", "Consolas", "Monaco", monospace;
+  color: #f9a825;
+  margin-top: -8px;
+}
+
+/* 趋势图 (纯 CSS 柱状图) */
+.trend-chart {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  height: 80px;
+  padding: 4px 0;
+}
+.trend-bar {
+  flex: 1;
+  border-radius: 3px 3px 0 0;
+  background: linear-gradient(180deg, #5c6bc0, rgba(92,107,192,0.3));
+  transition: height 0.4s ease;
+  min-width: 8px;
+}
+.trend-labels {
+  display: flex;
+  gap: 4px;
+}
+.trend-labels span {
+  flex: 1;
+  font-size: 9px;
+  color: rgba(255,255,255,0.25);
+  text-align: center;
+}
+
+/* ===== 右侧告警 ===== */
+.alarm-panel {
+  width: 200px;
+  flex-shrink: 0;
+  background: rgba(20, 22, 28, 0.78);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-left: 1px solid rgba(255,255,255,0.06);
+  display: flex;
+  flex-direction: column;
+}
+.alarm-header {
+  padding: 14px 16px 10px;
+  border-bottom: 1px solid rgba(255,255,255,0.05);
+  flex-shrink: 0;
+}
+.alarm-header h2 {
+  font-size: 13px;
+  font-weight: 600;
+  color: #e53935;
+  letter-spacing: 1px;
+}
+.alarm-header .alarm-count {
+  font-size: 10px;
+  color: rgba(255,255,255,0.3);
+  margin-top: 2px;
+}
+.alarm-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px 10px;
+}
+.alarm-body::-webkit-scrollbar { width: 3px; }
+.alarm-body::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 2px; }
+
+.alarm-item {
+  padding: 8px 10px;
+  border-radius: 6px;
+  margin-bottom: 6px;
+  border-left: 3px solid transparent;
+  cursor: pointer;
+  transition: all 0.12s;
+}
+.alarm-item:hover { background: rgba(255,255,255,0.04); }
+.alarm-item.critical { border-left-color: #e53935; background: rgba(229,57,53,0.06); }
+.alarm-item.warning  { border-left-color: #f9a825; background: rgba(249,168,37,0.06); }
+.alarm-item .alarm-time {
+  font-size: 10px;
+  color: rgba(255,255,255,0.3);
+}
+.alarm-item .alarm-text {
+  font-size: 11px;
+  color: rgba(255,255,255,0.7);
+  margin-top: 2px;
+}
+
+/* ===== 底部滚动条 ===== */
+.ticker-bar {
+  flex-shrink: 0;
+  height: 32px;
+  background: rgba(20, 22, 28, 0.78);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-top: 1px solid rgba(255,255,255,0.05);
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  z-index: 10;
+}
+.ticker-label {
+  padding: 0 12px;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  color: #f9a825;
+  font-weight: 600;
+  border-right: 1px solid rgba(255,255,255,0.06);
+  height: 100%;
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  background: rgba(249,168,37,0.06);
+}
+.ticker-content {
+  overflow: hidden;
+  white-space: nowrap;
+  flex: 1;
+  position: relative;
+}
+.ticker-scroll {
+  display: inline-block;
+  white-space: nowrap;
+  animation: ticker 30s linear infinite;
+  font-size: 11px;
+  color: rgba(255,255,255,0.45);
+  padding: 0 16px;
+}
+@keyframes ticker {
+  0% { transform: translateX(0); }
+  100% { transform: translateX(-50%); }
+}
+
+/* ===== Mock 状态栏 ===== */
+.mock-status-bar {
+  flex-shrink: 0;
+  height: 26px;
+  background: rgba(249,168,37,0.08);
+  border-top: 1px solid rgba(249,168,37,0.15);
+  display: none;
+  align-items: center;
+  padding: 0 16px;
+  font-size: 11px;
+  color: #f9a825;
+  gap: 6px;
+  z-index: 10;
+}
+.mock-status-bar.visible { display: flex; }
+.mock-status-bar .mock-text {
+  font-family: "SF Mono", "Consolas", "Monaco", monospace;
+  font-size: 10px;
+  color: rgba(249,168,37,0.7);
+}
+/* 底部 Footer */
+.footer-bar {
+  flex-shrink: 0;
+  height: 22px;
+  background: rgba(20, 22, 28, 0.7);
+  border-top: 1px solid rgba(255,255,255,0.04);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  color: rgba(255,255,255,0.15);
+  letter-spacing: 1px;
+  z-index: 10;
+}
+</style>
+</head>
+<body>
+
+<!-- Header -->
+<div class="header">
+  <h1>工业设备监控面板</h1>
+  <div class="header-sub">AI Generated × WebNativeBrowser</div>
+  <div class="header-right">
+    <div class="clock" id="headerClock">--:--:--</div>
+    <div class="conn-indicator">
+      <div class="conn-dot" id="connDot"></div>
+      <span id="connText">检测中…</span>
+    </div>
+  </div>
+</div>
+
+<!-- 主区域 -->
+<div class="main-area">
+  <!-- 左侧设备树 -->
+  <div class="sidebar">
+    <div class="sidebar-header">
+      <h2>设备列表</h2>
+    </div>
+    <div class="sidebar-body" id="deviceTree">
+      <!-- 动态生成 -->
+    </div>
+  </div>
+
+  <!-- 中间详情 -->
+  <div class="center-panel">
+    <div class="center-top">
+      <!-- 详情卡片 -->
+      <div class="detail-card" id="detailCard">
+        <div class="detail-header">
+          <div class="detail-icon">🖥️</div>
+          <div>
+            <div class="detail-name" id="detailName">选择一台设备</div>
+            <div class="detail-badge running" id="detailBadge" style="display:none;">运行中</div>
+          </div>
+        </div>
+        <div class="info-grid">
+          <div class="info-item">
+            <div class="info-label">温度</div>
+            <div class="gauge-wrap">
+              <div class="gauge-value" id="infoTemp">--°C</div>
+            </div>
+          </div>
+          <div class="info-item">
+            <div class="info-label">运行时长</div>
+            <div class="info-value purple" id="infoRuntime">-- 小时</div>
+          </div>
+          <div class="info-item">
+            <div class="info-label">当前产出</div>
+            <div class="info-value green" id="infoOutput">-- 件</div>
+          </div>
+          <div class="info-item">
+            <div class="info-label">良品率</div>
+            <div class="info-value green" id="infoYield">--%</div>
+          </div>
+        </div>
+        <div style="font-size:11px;color:rgba(255,255,255,0.3);margin-top:4px;">近12小时趋势</div>
+        <div class="trend-chart" id="trendChart">
+          <div class="trend-bar" style="height:40%"></div>
+          <div class="trend-bar" style="height:55%"></div>
+          <div class="trend-bar" style="height:65%"></div>
+          <div class="trend-bar" style="height:50%"></div>
+          <div class="trend-bar" style="height:70%"></div>
+          <div class="trend-bar" style="height:80%"></div>
+          <div class="trend-bar" style="height:60%"></div>
+          <div class="trend-bar" style="height:75%"></div>
+          <div class="trend-bar" style="height:85%"></div>
+          <div class="trend-bar" style="height:70%"></div>
+          <div class="trend-bar" style="height:90%"></div>
+          <div class="trend-bar" style="height:82%"></div>
+        </div>
+        <div class="trend-labels">
+          <span>1h</span><span>2h</span><span>3h</span><span>4h</span><span>5h</span><span>6h</span><span>7h</span><span>8h</span><span>9h</span><span>10h</span><span>11h</span><span>12h</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 右侧告警 -->
+  <div class="alarm-panel">
+    <div class="alarm-header">
+      <h2>⚠ 告警列表</h2>
+      <div class="alarm-count" id="alarmCount">共 3 条告警</div>
+    </div>
+    <div class="alarm-body" id="alarmBody">
+      <div class="alarm-item critical"><div class="alarm-time">10:32</div><div class="alarm-text">焊接机器人C1 温度过高</div></div>
+      <div class="alarm-item warning"><div class="alarm-time">09:15</div><div class="alarm-text">冲压机B1 压力异常</div></div>
+      <div class="alarm-item warning"><div class="alarm-time">08:47</div><div class="alarm-text">喷涂机F1 涂料不足</div></div>
+    </div>
+  </div>
+</div>
+
+<!-- 底部滚动条 -->
+<div class="ticker-bar">
+  <div class="ticker-label">系统公告</div>
+  <div class="ticker-content">
+    <div class="ticker-scroll">
+      系统运行正常 | 一号车间产能达标率 98.5% | 二号车间正在进行例行维护 | 三号车间 AGV 小车电量充足 | WebNativeBrowser 工业面板 v1.0 已上线 |
+      系统运行正常 | 一号车间产能达标率 98.5% | 二号车间正在进行例行维护 | 三号车间 AGV 小车电量充足 | WebNativeBrowser 工业面板 v1.0 已上线 |
+    </div>
+  </div>
+</div>
+
+<!-- Mock 状态 -->
+<div class="mock-status-bar" id="mockBar">
+  ⚡ Mock Mode
+  <span class="mock-text" id="mockText"></span>
+</div>
+
+<!-- Footer -->
+<div class="footer-bar">WebNativeBrowser</div>
+
+<script>
+(function() {
+  var webNativeAvailable = !!(window.WebNative && window.WebNative.send);
+  var isMock = !webNativeAvailable;
+
+  // 设备数据
+  var devices = [
+    { id: 'A1', name: '注塑机A1',   zone: '一号车间', icon: '🏭', status: 'running', temp: 185, runtime: 8742, output: 12450, yield: 98.5 },
+    { id: 'B1', name: '冲压机B1',   zone: '一号车间', icon: '⚙️', status: 'warning', temp: 210, runtime: 6230, output: 8920,  yield: 96.2 },
+    { id: 'C1', name: '焊接机器人C1', zone: '一号车间', icon: '🤖', status: 'critical', temp: 245, runtime: 10980, output: 32100, yield: 99.1 },
+    { id: 'D1', name: 'CNC机床D1',  zone: '二号车间', icon: '🔩', status: 'running', temp: 72,  runtime: 15600, output: 5400,  yield: 97.8 },
+    { id: 'E1', name: '装配机器人E1', zone: '二号车间', icon: '🦾', status: 'running', temp: 38,  runtime: 4200,  output: 18900, yield: 99.5 },
+    { id: 'F1', name: '喷涂机F1',   zone: '三号车间', icon: '🎨', status: 'warning', temp: 55,  runtime: 3200,  output: 7800,  yield: 95.8 },
+    { id: 'G1', name: '包装机G1',   zone: '三号车间', icon: '📦', status: 'running', temp: 28,  runtime: 9800,  output: 45600, yield: 99.9 },
+    { id: 'H1', name: 'AGV小车H1',  zone: '三号车间', icon: '🚛', status: 'running', temp: 32,  runtime: 12000, output: 0,     yield: 0 }
+  ];
+
+  var selectedDeviceId = localStorage.getItem('wnb_selected_device') || 'A1';
+  var mockText = document.getElementById('mockText');
+  var mockBar = document.getElementById('mockBar');
+  var connDot = document.getElementById('connDot');
+  var connText = document.getElementById('connText');
+
+  // 连接状态
+  if (webNativeAvailable) {
+    connDot.className = 'conn-dot';
+    connText.textContent = 'UE 已连接';
+  } else {
+    connDot.className = 'conn-dot mock';
+    connText.textContent = 'Mock 模式';
+    mockBar.classList.add('visible');
+  }
+
+  // 时钟
+  function updateClock() {
+    document.getElementById('headerClock').textContent = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  }
+  updateClock();
+  setInterval(updateClock, 1000);
+
+  // 构建设备树
+  var zoneOrder = ['一号车间', '二号车间', '三号车间'];
+  var zoneDevices = {};
+  devices.forEach(function(d) {
+    if (!zoneDevices[d.zone]) zoneDevices[d.zone] = [];
+    zoneDevices[d.zone].push(d);
+  });
+
+  var treeEl = document.getElementById('deviceTree');
+  zoneOrder.forEach(function(zone) {
+    var group = document.createElement('div');
+    group.className = 'zone-group';
+    var title = document.createElement('div');
+    title.className = 'zone-title';
+    title.textContent = zone;
+    group.appendChild(title);
+
+    zoneDevices[zone].forEach(function(dev) {
+      var item = document.createElement('div');
+      item.className = 'device-item';
+      item.dataset.deviceId = dev.id;
+      if (dev.id === selectedDeviceId) item.classList.add('active');
+
+      var statusClass = dev.status === 'running' ? 'green' : (dev.status === 'warning' ? 'yellow' : 'red');
+      var statusTitle = dev.status === 'running' ? '运行中' : (dev.status === 'warning' ? '警告' : '故障');
+
+      item.innerHTML = '<span class="device-icon">' + dev.icon + '</span>' +
+                       '<span class="device-name">' + dev.name + '</span>' +
+                       '<span class="status-dot ' + statusClass + '" title="' + statusTitle + '"></span>';
+
+      item.addEventListener('click', function() { selectDevice(this.dataset.deviceId); });
+      group.appendChild(item);
+    });
+
+    treeEl.appendChild(group);
+  });
+
+  // 选择设备
+  function selectDevice(deviceId) {
+    selectedDeviceId = deviceId;
+    localStorage.setItem('wnb_selected_device', deviceId);
+
+    // 更新树选中的样式
+    treeEl.querySelectorAll('.device-item').forEach(function(el) {
+      el.classList.toggle('active', el.dataset.deviceId === deviceId);
+    });
+
+    var dev = devices.find(function(d) { return d.id === deviceId; });
+    if (!dev) return;
+
+    // 更新详情面板
+    document.getElementById('detailName').textContent = dev.name;
+    document.querySelector('.detail-icon').textContent = dev.icon;
+
+    var badge = document.getElementById('detailBadge');
+    badge.style.display = 'inline-block';
+    if (dev.status === 'running') {
+      badge.className = 'detail-badge running';
+      badge.textContent = '运行中';
+    } else if (dev.status === 'warning') {
+      badge.className = 'detail-badge warning';
+      badge.textContent = '警告';
+    } else {
+      badge.className = 'detail-badge stopped';
+      badge.textContent = '故障';
+    }
+
+    document.getElementById('infoTemp').textContent = dev.temp + '°C';
+    document.getElementById('infoRuntime').textContent = dev.runtime + ' 小时';
+    document.getElementById('infoOutput').textContent = dev.output ? dev.output.toLocaleString() + ' 件' : 'N/A';
+    document.getElementById('infoYield').textContent = dev.yield ? dev.yield + '%' : 'N/A';
+
+    // 更新趋势图
+    updateTrendChart(dev);
+
+    // 调用 WebNative
+    var msg = { deviceId: dev.id, deviceName: dev.name, zone: dev.zone, status: dev.status };
+    if (webNativeAvailable) {
+      window.WebNative.send('Scene.Device.Select', msg);
+    } else {
+      mockText.textContent = 'send: Scene.Device.Select ' + JSON.stringify(msg);
+    }
+  }
+
+  // 更新趋势图
+  function updateTrendChart(dev) {
+    var bars = document.querySelectorAll('#trendChart .trend-bar');
+    bars.forEach(function(bar) {
+      var h = 30 + Math.random() * 70;
+      bar.style.height = h + '%';
+    });
+  }
+
+  // 初始化选中设备
+  selectDevice(selectedDeviceId);
+})();
+</script>
+
+</body>
+</html>

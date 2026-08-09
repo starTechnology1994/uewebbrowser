@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>WebNativeBrowser 快速入门 - EP02</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-size: 14px;
+  color: #e0e0e0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* 主面板 */
+.main-panel {
+  width: 520px;
+  max-width: 90vw;
+  background: rgba(20, 22, 28, 0.82);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255,255,255,0.08);
+  border-radius: 16px;
+  padding: 40px 36px 32px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 24px;
+}
+
+/* 标题区域 */
+.title-area { text-align: center; }
+.title-area h1 {
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: 2px;
+  background: linear-gradient(135deg, #5c6bc0, #7c4dff, #42a5f5);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+  margin-bottom: 8px;
+}
+.title-area .subtitle {
+  font-size: 14px;
+  color: rgba(255,255,255,0.4);
+  letter-spacing: 1px;
+}
+
+/* 状态指示器 */
+.status-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 20px;
+  background: rgba(255,255,255,0.04);
+  border: 1px solid rgba(255,255,255,0.08);
+  border-radius: 10px;
+  width: 100%;
+}
+.status-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.status-dot.online {
+  background: #43a047;
+  box-shadow: 0 0 8px rgba(67,160,71,0.5);
+  animation: pulse 2s infinite;
+}
+.status-dot.offline {
+  background: #e53935;
+  box-shadow: 0 0 8px rgba(229,57,53,0.3);
+}
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
+}
+.status-text {
+  font-size: 13px;
+  color: rgba(255,255,255,0.6);
+}
+.status-text .highlight {
+  color: #43a047;
+  font-weight: 600;
+}
+
+/* 主按钮 */
+.btn-main {
+  width: 100%;
+  padding: 16px 24px;
+  border: none;
+  border-radius: 12px;
+  font-size: 18px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  color: #fff;
+  background: linear-gradient(135deg, #5c6bc0, #7c4dff);
+  transition: all 0.2s;
+  letter-spacing: 1px;
+}
+.btn-main:hover { filter: brightness(1.12); transform: translateY(-2px); box-shadow: 0 8px 24px rgba(92,107,192,0.35); }
+.btn-main:active { transform: translateY(0) scale(0.98); }
+
+/* 日志区域 */
+.log-section {
+  width: 100%;
+}
+.log-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 1.5px;
+  color: rgba(255,255,255,0.3);
+  margin-bottom: 8px;
+}
+.log-area {
+  width: 100%;
+  max-height: 160px;
+  overflow-y: auto;
+  background: rgba(0,0,0,0.25);
+  border: 1px solid rgba(255,255,255,0.06);
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-family: "SF Mono", "Consolas", "Monaco", monospace;
+  font-size: 12px;
+  line-height: 1.7;
+  color: rgba(255,255,255,0.7);
+}
+.log-area::-webkit-scrollbar { width: 4px; }
+.log-area::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 2px; }
+
+.log-entry {
+  padding: 2px 0;
+  border-bottom: 1px solid rgba(255,255,255,0.03);
+}
+.log-entry .ts { color: rgba(255,255,255,0.3); font-size: 11px; }
+.log-entry .fn  { color: #64b5f6; }
+.log-entry .mock { color: #f9a825; }
+
+/* 提示卡片 */
+.tip-card {
+  width: 100%;
+  padding: 12px 16px;
+  background: rgba(92,107,192,0.08);
+  border: 1px solid rgba(92,107,192,0.2);
+  border-radius: 8px;
+  font-size: 12px;
+  color: rgba(255,255,255,0.5);
+  line-height: 1.6;
+  text-align: center;
+}
+.tip-card code {
+  display: inline-block;
+  padding: 2px 8px;
+  background: rgba(92,107,192,0.2);
+  border-radius: 4px;
+  font-family: "SF Mono", "Consolas", "Monaco", monospace;
+  font-size: 11px;
+  color: #8c9eff;
+  margin: 0 2px;
+}
+
+/* 底部 */
+.footer {
+  font-size: 11px;
+  color: rgba(255,255,255,0.2);
+  letter-spacing: 1px;
+  text-align: center;
+  width: 100%;
+}
+</style>
+</head>
+<body>
+
+<div class="main-panel">
+  <!-- 标题 -->
+  <div class="title-area">
+    <h1>WebNativeBrowser 快速入门</h1>
+    <div class="subtitle">你的第一个 UE5 网页应用</div>
+  </div>
+
+  <!-- 状态指示器 -->
+  <div class="status-bar">
+    <div class="status-dot" id="statusDot"></div>
+    <span class="status-text" id="statusText">检测 WebNative 状态中…</span>
+  </div>
+
+  <!-- 发送按钮 -->
+  <button class="btn-main" id="btnSend" disabled>发送消息到 UE</button>
+
+  <!-- 日志 -->
+  <div class="log-section">
+    <div class="log-label">消息日志</div>
+    <div class="log-area" id="logArea">
+      <div class="log-entry"><span class="ts">--:--:--</span> 等待消息…</div>
+    </div>
+  </div>
+
+  <!-- 提示 -->
+  <div class="tip-card">
+    在 UE5 中加载此页面后，点击按钮即可通过 <code>WebNative.send</code> 向 UE 发送消息。<br>
+    当前未在 UE 环境中运行时，将自动进入 <strong>Mock 模式</strong>，所有交互均在本地生效。
+  </div>
+
+  <!-- 页脚 -->
+  <div class="footer">WebNativeBrowser</div>
+</div>
+
+<script>
+(function() {
+  var btnSend = document.getElementById('btnSend');
+  var logArea = document.getElementById('logArea');
+  var statusDot = document.getElementById('statusDot');
+  var statusText = document.getElementById('statusText');
+
+  var webNativeAvailable = !!(window.WebNative && window.WebNative.send);
+  var isMock = !webNativeAvailable;
+
+  // 初始化状态
+  function initStatus() {
+    if (webNativeAvailable) {
+      statusDot.className = 'status-dot online';
+      statusText.innerHTML = 'WebNative 已连接 <span class="highlight">● 在线</span>';
+      btnSend.disabled = false;
+    } else {
+      statusDot.className = 'status-dot offline';
+      statusText.innerHTML = 'WebNative 未检测到 — <span style="color:#f9a825;">Mock 模式</span>';
+      btnSend.disabled = false; // Mock模式下仍可操作
+    }
+  }
+
+  // 添加日志
+  function addLog(fnName, body, isMock) {
+    var now = new Date();
+    var ts = now.toLocaleTimeString('zh-CN', { hour12: false }) + '.' + String(now.getMilliseconds()).padStart(3, '0');
+
+    var bodyStr = typeof body === 'string' ? body : JSON.stringify(body);
+    var entry = document.createElement('div');
+    entry.className = 'log-entry';
+
+    if (isMock) {
+      entry.innerHTML = '<span class="ts">' + ts + '</span> <span class="mock">[Mock]</span> <span class="fn">' + fnName + '</span> ' + bodyStr;
+    } else {
+      entry.innerHTML = '<span class="ts">' + ts + '</span> <span class="fn">' + fnName + '</span> ' + bodyStr;
+    }
+
+    // 移除占位信息
+    if (logArea.children.length === 1 && logArea.children[0].textContent.indexOf('等待消息') !== -1) {
+      logArea.innerHTML = '';
+    }
+
+    logArea.appendChild(entry);
+    logArea.scrollTop = logArea.scrollHeight;
+  }
+
+  // 发送消息
+  function sendMessage() {
+    var msgBody = { value: 1, time: Date.now() };
+
+    if (webNativeAvailable) {
+      window.WebNative.send('Demo.Click', msgBody);
+      addLog('Demo.Click', msgBody, false);
+    } else {
+      addLog('Demo.Click', msgBody, true);
+    }
+  }
+
+  btnSend.addEventListener('click', sendMessage);
+
+  // 初始化
+  initStatus();
+  addLog('System', 'WebNativeBrowser EP02 快速入门已就绪', isMock);
+})();
+</script>
+
+</body>
+</html>

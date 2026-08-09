@@ -4,6 +4,7 @@ WebNativeBrowser is a high-performance, enterprise-grade, cross-platform Web UI 
 
 > **Project homepage & source repository**: <https://github.com/starTechnology1994/uewebbrowser>
 >
+> - Prebuilt plugin downloads: <https://github.com/starTechnology1994/uewebbrowser/releases>
 > - Documentation & Wiki: <https://github.com/starTechnology1994/uewebbrowser/wiki>
 > - Issue tracker: <https://github.com/starTechnology1994/uewebbrowser/issues>
 > - Business contact (licensing, partnership, technical support): **startechnology1994@163.com**
@@ -134,8 +135,8 @@ WebNativeBrowser is especially suited to digital twins: let mature web technolog
 
 The plugin uses a license file mechanism; the editor environment requires a valid license to use:
 
-| Step | Operation                                                                                                                          |
-| ---- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Step | Operation                                                                                                                                   |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | 1    | Run the editor once; the plugin automatically generates a `计算机名_用户名_machine_id.dat` machine code file in `Saved/licenses/` |
 | 2    | Send the machine code file to the licensor to obtain a `.license` file                                                             |
 | 3    | Put the `.license` file into the plugin's `Content/webnative/licenses/` directory, then restart the editor                                |

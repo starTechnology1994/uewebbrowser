@@ -1,0 +1,630 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>数字孪生监控中心 - EP07</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+  color: #e0e0e0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* ===== 顶部栏 ===== */
+.top-bar {
+  flex-shrink: 0;
+  height: 56px;
+  display: flex;
+  align-items: center;
+  padding: 0 20px;
+  background: rgba(20, 22, 28, 0.85);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid rgba(255,255,255,0.06);
+  z-index: 10;
+  gap: 20px;
+}
+.top-bar h1 {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 2px;
+  background: linear-gradient(135deg, #5c6bc0, #7c4dff);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+.top-bar .clock {
+  font-size: 14px;
+  font-family: "SF Mono", "Consolas", "Monaco", monospace;
+  color: rgba(255,255,255,0.5);
+  margin-left: auto;
+}
+
+/* ===== 主区域 ===== */
+.main-area {
+  flex: 1;
+  display: flex;
+  overflow: hidden;
+}
+
+/* ===== 左侧设备树 ===== */
+.sidebar {
+  width: 280px;
+  flex-shrink: 0;
+  background: rgba(20, 22, 28, 0.78);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-right: 1px solid rgba(255,255,255,0.06);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.sidebar-header {
+  padding: 14px 16px 10px;
+  border-bottom: 1px solid rgba(255,255,255,0.05);
+  flex-shrink: 0;
+}
+.sidebar-header h2 {
+  font-size: 13px;
+  font-weight: 600;
+  background: linear-gradient(135deg, #5c6bc0, #7c4dff);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+.sidebar-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 4px 0;
+}
+.sidebar-body::-webkit-scrollbar { width: 3px; }
+.sidebar-body::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 2px; }
+
+/* 树节点 */
+.tree-node {
+  user-select: none;
+}
+.tree-node-content {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  cursor: pointer;
+  transition: all 0.1s;
+  border-left: 2px solid transparent;
+}
+.tree-node-content:hover { background: rgba(92,107,192,0.08); }
+.tree-node-content.active { background: rgba(92,107,192,0.12); border-left-color: #5c6bc0; }
+.tree-arrow {
+  width: 14px; height: 14px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 9px; color: rgba(255,255,255,0.3);
+  transition: transform 0.15s; flex-shrink: 0;
+}
+.tree-arrow.expanded { transform: rotate(90deg); }
+.tree-arrow.hidden { visibility: hidden; }
+.tree-icon {
+  width: 16px; height: 16px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 12px; flex-shrink: 0;
+}
+.tree-label {
+  font-size: 12px; color: rgba(255,255,255,0.7);
+  flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.tree-label.area { font-weight: 600; color: rgba(255,255,255,0.5); font-size: 11px; }
+.tree-children { display: none; }
+.tree-children.expanded { display: block; }
+
+.status-dot-sm {
+  width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0;
+}
+.status-dot-sm.green  { background: #43a047; box-shadow: 0 0 4px rgba(67,160,71,0.4); }
+.status-dot-sm.yellow { background: #f9a825; box-shadow: 0 0 4px rgba(249,168,37,0.4); }
+.status-dot-sm.red    { background: #e53935; box-shadow: 0 0 4px rgba(229,57,53,0.4); }
+
+/* ===== 中间区域 ===== */
+.center-content {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.center-top {
+  flex-shrink: 0;
+  padding: 14px 20px;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 12px;
+}
+.kpi-card {
+  background: rgba(20, 22, 28, 0.6);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(255,255,255,0.06);
+  border-radius: 10px;
+  padding: 16px;
+  text-align: center;
+}
+.kpi-card .kpi-value {
+  font-size: 32px;
+  font-weight: 700;
+  font-family: "SF Mono", "Consolas", "Monaco", monospace;
+}
+.kpi-card .kpi-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  color: rgba(255,255,255,0.35);
+  margin-top: 4px;
+}
+.kpi-value.blue   { color: #5c6bc0; }
+.kpi-value.green  { color: #43a047; }
+.kpi-value.red    { color: #e53935; }
+.kpi-value.yellow { color: #f9a825; }
+
+.center-bottom {
+  flex: 1;
+  padding: 0 20px 14px;
+}
+.chart-panel {
+  height: 100%;
+  background: rgba(20, 22, 28, 0.6);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(255,255,255,0.06);
+  border-radius: 10px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+}
+.chart-panel .chart-title {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  color: rgba(255,255,255,0.3);
+  margin-bottom: 12px;
+  flex-shrink: 0;
+}
+.chart-body {
+  flex: 1;
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 8px 0;
+}
+.chart-bar-group {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  height: 100%;
+}
+.chart-bar-wrap {
+  flex: 1;
+  width: 100%;
+  display: flex;
+  align-items: flex-end;
+}
+.chart-bar {
+  width: 100%;
+  border-radius: 3px 3px 0 0;
+  transition: height 0.5s ease;
+  min-height: 4px;
+  background: linear-gradient(180deg, #5c6bc0, rgba(92,107,192,0.2));
+}
+.chart-bar.warning { background: linear-gradient(180deg, #f9a825, rgba(249,168,37,0.2)); }
+.chart-bar.danger  { background: linear-gradient(180deg, #e53935, rgba(229,57,53,0.2)); }
+.chart-bar-label {
+  font-size: 10px;
+  color: rgba(255,255,255,0.35);
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+/* ===== 右侧面板 ===== */
+.right-panel {
+  width: 300px;
+  flex-shrink: 0;
+  background: rgba(20, 22, 28, 0.78);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-left: 1px solid rgba(255,255,255,0.06);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.right-section {
+  flex-shrink: 0;
+  padding: 14px 16px 10px;
+  border-bottom: 1px solid rgba(255,255,255,0.05);
+}
+.right-section h2 {
+  font-size: 13px;
+  font-weight: 600;
+  color: #e53935;
+  letter-spacing: 1px;
+}
+.alarm-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px 10px;
+}
+.alarm-list::-webkit-scrollbar { width: 3px; }
+.alarm-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 2px; }
+
+.alarm-item {
+  padding: 8px 10px;
+  border-radius: 6px;
+  margin-bottom: 6px;
+  border-left: 3px solid transparent;
+  cursor: pointer;
+  transition: background 0.1s;
+}
+.alarm-item:hover { background: rgba(255,255,255,0.04); }
+.alarm-item.critical { border-left-color: #e53935; background: rgba(229,57,53,0.06); }
+.alarm-item.warning  { border-left-color: #f9a825; background: rgba(249,168,37,0.06); }
+.alarm-item.info     { border-left-color: #5c6bc0; background: rgba(92,107,192,0.04); }
+.alarm-item .alarm-time { font-size: 10px; color: rgba(255,255,255,0.3); }
+.alarm-item .alarm-text {
+  font-size: 11px; color: rgba(255,255,255,0.7); margin-top: 2px;
+}
+.alarm-item .alarm-device {
+  font-size: 10px; color: rgba(255,255,255,0.35); margin-top: 1px;
+}
+
+/* 消息日志 */
+.msg-log-section {
+  flex-shrink: 0;
+  border-top: 1px solid rgba(255,255,255,0.05);
+}
+.msg-log {
+  max-height: 120px;
+  overflow-y: auto;
+  padding: 4px 10px 8px;
+  font-family: "SF Mono", "Consolas", "Monaco", monospace;
+  font-size: 10px;
+  line-height: 1.6;
+}
+.msg-log::-webkit-scrollbar { width: 3px; }
+.msg-log::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 2px; }
+
+.log-entry {
+  color: rgba(255,255,255,0.4);
+  padding: 1px 0;
+  border-bottom: 1px solid rgba(255,255,255,0.02);
+}
+.log-entry .log-fn { color: #64b5f6; }
+
+/* ===== 底部状态栏 ===== */
+.status-bar-bottom {
+  flex-shrink: 0;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  padding: 0 16px;
+  border-top: 1px solid rgba(255,255,255,0.05);
+  font-size: 11px;
+  gap: 7px;
+  z-index: 10;
+}
+.status-bar-bottom .bottom-dot {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: #43a047;
+  box-shadow: 0 0 5px rgba(67,160,71,0.5);
+}
+.status-bar-bottom .bottom-dot.mock { background: #f9a825; box-shadow: 0 0 5px rgba(249,168,37,0.4); }
+</style>
+</head>
+<body>
+
+<!-- 顶部 -->
+<div class="top-bar">
+  <h1>数字孪生监控中心</h1>
+  <div class="clock" id="topClock">--:--:--</div>
+</div>
+
+<!-- 主区域 -->
+<div class="main-area">
+  <!-- 左侧设备树 -->
+  <div class="sidebar">
+    <div class="sidebar-header">
+      <h2>设备层级</h2>
+    </div>
+    <div class="sidebar-body" id="deviceTree"></div>
+  </div>
+
+  <!-- 中间 -->
+  <div class="center-content">
+    <!-- KPI 卡片 -->
+    <div class="center-top">
+      <div class="kpi-card">
+        <div class="kpi-value blue" id="kpiTotal">32</div>
+        <div class="kpi-label">设备总数</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-value green" id="kpiRunning">28</div>
+        <div class="kpi-label">运行中</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-value red" id="kpiAlarm">3</div>
+        <div class="kpi-label">告警数</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-value yellow" id="kpiOffline">1</div>
+        <div class="kpi-label">离线数</div>
+      </div>
+    </div>
+    <!-- 柱状图 -->
+    <div class="center-bottom">
+      <div class="chart-panel">
+        <div class="chart-title">设备温度监控 (°C)</div>
+        <div class="chart-body" id="tempChart"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 右侧告警 + 日志 -->
+  <div class="right-panel">
+    <div class="right-section">
+      <h2>⚠ 告警列表</h2>
+    </div>
+    <div class="alarm-list" id="alarmList">
+      <div class="alarm-item critical" data-alarm-id="ALM001">
+        <div class="alarm-time">10:32</div>
+        <div class="alarm-text">焊接机器人C1 温度超过 240°C</div>
+        <div class="alarm-device">一号车间 · 焊接线</div>
+      </div>
+      <div class="alarm-item warning" data-alarm-id="ALM002">
+        <div class="alarm-time">09:15</div>
+        <div class="alarm-text">冲压机B1 压力异常波动</div>
+        <div class="alarm-device">一号车间 · 冲压线</div>
+      </div>
+      <div class="alarm-item info" data-alarm-id="ALM003">
+        <div class="alarm-time">08:47</div>
+        <div class="alarm-text">喷涂机F1 涂料余量不足 15%</div>
+        <div class="alarm-device">三号车间 · 喷涂线</div>
+      </div>
+    </div>
+    <div class="msg-log-section">
+      <div style="padding:10px 16px 4px;font-size:11px;color:rgba(255,255,255,0.3);text-transform:uppercase;letter-spacing:1px;">消息日志</div>
+      <div class="msg-log" id="msgLog">
+        <div class="log-entry">等待消息…</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 底部状态栏 -->
+<div class="status-bar-bottom" id="bottomStatus">
+  <div class="bottom-dot" id="bottomDot"></div>
+  <span id="bottomText">检测中…</span>
+</div>
+
+<script>
+(function() {
+  var webNativeAvailable = !!(window.WebNative && window.WebNative.send);
+  var isMock = !webNativeAvailable;
+
+  // 底部状态
+  var bottomDot = document.getElementById('bottomDot');
+  var bottomText = document.getElementById('bottomText');
+  if (webNativeAvailable) {
+    bottomDot.className = 'bottom-dot';
+    bottomText.textContent = 'UE Connection: Active';
+  } else {
+    bottomDot.className = 'bottom-dot mock';
+    bottomText.textContent = '[Mock Mode]';
+  }
+
+  // 时钟
+  function updateClock() {
+    document.getElementById('topClock').textContent = new Date().toLocaleString('zh-CN', { hour12: false });
+  }
+  updateClock();
+  setInterval(updateClock, 1000);
+
+  // 清除后更新 KPI，避免在内容变化时读取旧的 innerHTML
+  function updateKPIValues() {
+    // 使用动态数据更新 KPI 值
+    document.getElementById('kpiTotal').textContent = '32';
+    document.getElementById('kpiRunning').textContent = '28';
+    document.getElementById('kpiAlarm').textContent = '3';
+    document.getElementById('kpiOffline').textContent = '1';
+  }
+
+  // 设备树数据
+  var treeData = [
+    {
+      type: 'area', label: '一号车间', icon: '🏭', children: [
+        { type: 'line', label: '冲压线', children: [
+          { type: 'device', label: '冲压机B1', id: 'B1', status: 'warning', icon: '⚙️' }
+        ]},
+        { type: 'line', label: '焊接线', children: [
+          { type: 'device', label: '焊接机器人C1', id: 'C1', status: 'critical', icon: '🤖' },
+          { type: 'device', label: '注塑机A1', id: 'A1', status: 'running', icon: '🏭' }
+        ]}
+      ]
+    },
+    {
+      type: 'area', label: '二号车间', icon: '🔩', children: [
+        { type: 'line', label: 'CNC线', children: [
+          { type: 'device', label: 'CNC机床D1', id: 'D1', status: 'running', icon: '🔩' }
+        ]},
+        { type: 'line', label: '装配线', children: [
+          { type: 'device', label: '装配机器人E1', id: 'E1', status: 'running', icon: '🦾' }
+        ]}
+      ]
+    },
+    {
+      type: 'area', label: '三号车间', icon: '📦', children: [
+        { type: 'line', label: '喷涂线', children: [
+          { type: 'device', label: '喷涂机F1', id: 'F1', status: 'warning', icon: '🎨' }
+        ]},
+        { type: 'line', label: '包装线', children: [
+          { type: 'device', label: '包装机G1', id: 'G1', status: 'running', icon: '📦' },
+          { type: 'device', label: 'AGV小车H1', id: 'H1', status: 'running', icon: '🚛' }
+        ]}
+      ]
+    }
+  ];
+
+  // 渲染树
+  var treeEl = document.getElementById('deviceTree');
+
+  function buildTree(nodes, parent) {
+    nodes.forEach(function(node) {
+      var nodeDiv = document.createElement('div');
+      nodeDiv.className = 'tree-node';
+
+      var content = document.createElement('div');
+      content.className = 'tree-node-content';
+      if (node.type === 'device') {
+        content.dataset.deviceId = node.id;
+        content.dataset.deviceName = node.label;
+      }
+
+      var arrow = document.createElement('span');
+      arrow.className = 'tree-arrow';
+      arrow.textContent = '▶';
+      if (node.type === 'device') arrow.classList.add('hidden');
+
+      if (node.children && node.children.length > 0) {
+        arrow.classList.add('expanded');
+      }
+
+      var icon = document.createElement('span');
+      icon.className = 'tree-icon';
+      icon.textContent = node.icon || '📄';
+
+      var label = document.createElement('span');
+      label.className = 'tree-label';
+      if (node.type === 'area' || node.type === 'line') label.classList.add('area');
+      label.textContent = node.label;
+
+      content.appendChild(arrow);
+      content.appendChild(icon);
+
+      if (node.type === 'device' && node.status) {
+        var dot = document.createElement('span');
+        dot.className = 'status-dot-sm ' + (node.status === 'running' ? 'green' : node.status === 'warning' ? 'yellow' : 'red');
+        dot.style.marginRight = '4px';
+        content.appendChild(dot);
+      }
+
+      content.appendChild(label);
+      nodeDiv.appendChild(content);
+
+      if (node.children && node.children.length > 0) {
+        var children = document.createElement('div');
+        children.className = 'tree-children expanded';
+        buildTree(node.children, children);
+        nodeDiv.appendChild(children);
+
+        arrow.addEventListener('click', function(e) {
+          e.stopPropagation();
+          var isOpen = children.classList.contains('expanded');
+          children.classList.toggle('expanded');
+          arrow.classList.toggle('expanded');
+        });
+      }
+
+      if (node.type === 'device') {
+        content.addEventListener('click', function() {
+          selectDevice(node.id, node.label);
+        });
+      }
+
+      parent.appendChild(nodeDiv);
+    });
+  }
+
+  buildTree(treeData, treeEl);
+
+  // 选择设备
+  function selectDevice(deviceId, deviceName) {
+    treeEl.querySelectorAll('.tree-node-content').forEach(function(el) {
+      el.classList.remove('active');
+    });
+    var active = treeEl.querySelector('[data-device-id="' + deviceId + '"]');
+    if (active) active.classList.add('active');
+
+    var msg = { deviceId: deviceId, deviceName: deviceName };
+    if (webNativeAvailable) {
+      window.WebNative.send('Scene.Device.Focus', msg);
+    }
+    addLog('Scene.Device.Focus', msg);
+  }
+
+  // 告警点击
+  document.querySelectorAll('.alarm-item').forEach(function(item) {
+    item.addEventListener('click', function() {
+      var alarmId = this.dataset.alarmId;
+      var alarmText = this.querySelector('.alarm-text').textContent;
+      var msg = { alarmId: alarmId, text: alarmText };
+      if (webNativeAvailable) {
+        window.WebNative.send('Scene.Alarm.Ack', msg);
+      }
+      addLog('Scene.Alarm.Ack', msg);
+    });
+  });
+
+  // 消息日志
+  function addLog(fn, body) {
+    var log = document.getElementById('msgLog');
+    if (log.children.length === 1 && log.children[0].textContent.indexOf('等待消息') !== -1) {
+      log.innerHTML = '';
+    }
+    var entry = document.createElement('div');
+    entry.className = 'log-entry';
+    var tag = isMock ? '[Mock] ' : '';
+    entry.innerHTML = '<span class="log-fn">' + tag + fn + '</span> ' + JSON.stringify(body);
+    log.appendChild(entry);
+    log.scrollTop = log.scrollHeight;
+  }
+
+  // 温度柱状图
+  var devices = ['注塑机A1','冲压机B1','焊接机器人C1','CNC机床D1','装配机器人E1','喷涂机F1','包装机G1','AGV小车H1'];
+  var tempChart = document.getElementById('tempChart');
+  devices.forEach(function(name, i) {
+    var group = document.createElement('div');
+    group.className = 'chart-bar-group';
+
+    var wrap = document.createElement('div');
+    wrap.className = 'chart-bar-wrap';
+    var bar = document.createElement('div');
+    bar.className = 'chart-bar';
+    var height = 20 + Math.random() * 75;
+    if (i === 2) bar.classList.add('danger');
+    else if (i === 1 || i === 5) bar.classList.add('warning');
+    bar.style.height = height + '%';
+    wrap.appendChild(bar);
+    group.appendChild(wrap);
+
+    var label = document.createElement('div');
+    label.className = 'chart-bar-label';
+    label.textContent = name;
+    group.appendChild(label);
+
+    tempChart.appendChild(group);
+  });
+})();
+</script>
+
+</body>
+</html>

@@ -1,0 +1,584 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>实时数据监控大屏 - EP10</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+  color: #e0e0e0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: #0a0c14;
+  display: flex;
+  flex-direction: column;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* 顶部标题 */
+.top-bar {
+  flex-shrink: 0;
+  height: 60px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(20, 22, 28, 0.9);
+  border-bottom: 1px solid rgba(92,107,192,0.15);
+  position: relative;
+  z-index: 10;
+}
+.top-bar h1 {
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: 4px;
+  background: linear-gradient(135deg, #5c6bc0, #7c4dff, #42a5f5);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+.top-bar .live-clock {
+  position: absolute;
+  right: 24px;
+  font-size: 16px;
+  font-family: "SF Mono", "Consolas", "Monaco", monospace;
+  color: rgba(255,255,255,0.5);
+}
+.top-bar .live-dot {
+  position: absolute;
+  left: 24px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: #43a047;
+}
+.top-bar .live-dot .dot {
+  width: 8px; height: 8px;
+  border-radius: 50%;
+  background: #43a047;
+  animation: pulse 2s infinite;
+}
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+
+/* ===== 主网格 ===== */
+.main-grid {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 280px 1fr 280px;
+  grid-template-rows: 1fr 1fr 1fr;
+  gap: 10px;
+  padding: 10px;
+  min-height: 0;
+}
+
+.panel {
+  background: rgba(20, 22, 28, 0.78);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(255,255,255,0.06);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.panel-header {
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(255,255,255,0.05);
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(255,255,255,0.5);
+  letter-spacing: 1px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.panel-body {
+  flex: 1;
+  padding: 10px 14px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+/* 左上：仪表卡片 (2x2) */
+.gauge-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr 1fr;
+  gap: 8px;
+  flex: 1;
+}
+.gauge-card {
+  background: rgba(255,255,255,0.03);
+  border: 1px solid rgba(255,255,255,0.04);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.gauge-ring {
+  position: relative;
+  width: 64px; height: 64px;
+}
+.gauge-ring svg { width: 100%; height: 100%; transform: rotate(-90deg); }
+.gauge-ring .ring-bg {
+  fill: none;
+  stroke: rgba(255,255,255,0.06);
+  stroke-width: 6;
+}
+.gauge-ring .ring-fill {
+  fill: none;
+  stroke-width: 6;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 1s ease;
+}
+.gauge-ring .ring-value {
+  position: absolute;
+  top: 50%; left: 50%;
+  transform: translate(-50%, -50%);
+  font-size: 14px;
+  font-weight: 700;
+  font-family: "SF Mono", "Consolas", "Monaco", monospace;
+  color: #e0e0e0;
+}
+.gauge-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  color: rgba(255,255,255,0.3);
+}
+
+/* 左上格子跨越 2 rows */
+.panel-gauges {
+  grid-row: 1 / 3;
+}
+
+/* 中间：UE 场景占位 */
+.panel-center {
+  grid-column: 2;
+  grid-row: 1 / 3;
+  background: rgba(10, 12, 20, 0.6);
+  border: 1px solid rgba(255,255,255,0.04);
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  overflow: hidden;
+}
+.panel-center::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(rgba(255,255,255,0.02) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255,255,255,0.02) 1px, transparent 1px);
+  background-size: 40px 40px;
+  pointer-events: none;
+}
+.center-placeholder {
+  text-align: center;
+  z-index: 1;
+}
+.center-placeholder .big-icon {
+  font-size: 64px;
+  margin-bottom: 12px;
+  opacity: 0.3;
+}
+.center-placeholder .big-text {
+  font-size: 18px;
+  font-weight: 600;
+  color: rgba(255,255,255,0.25);
+  letter-spacing: 2px;
+}
+.center-placeholder .big-sub {
+  font-size: 11px;
+  color: rgba(255,255,255,0.12);
+  margin-top: 6px;
+  letter-spacing: 1px;
+}
+
+/* 右上：柱状图 */
+.panel-bars {
+  grid-row: 1;
+}
+
+.bar-chart {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  flex: 1;
+}
+.bar-col {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  height: 100%;
+}
+.bar-val {
+  font-size: 9px;
+  color: rgba(255,255,255,0.3);
+  margin-bottom: 3px;
+  font-family: "SF Mono", "Consolas", "Monaco", monospace;
+}
+.bar {
+  flex: 1;
+  width: 70%;
+  max-width: 36px;
+  border-radius: 3px 3px 0 0;
+  transition: height 0.6s ease;
+}
+.bar-label {
+  font-size: 9px;
+  color: rgba(255,255,255,0.3);
+  margin-top: 4px;
+  white-space: nowrap;
+}
+
+/* 左下：折线图 (SVG) */
+.panel-line {
+  grid-row: 3;
+}
+
+/* 右下：事件日志 */
+.panel-log {
+  grid-row: 3;
+}
+
+.log-scroll {
+  flex: 1;
+  overflow-y: auto;
+  font-family: "SF Mono", "Consolas", "Monaco", monospace;
+  font-size: 10px;
+  line-height: 1.7;
+}
+.log-scroll::-webkit-scrollbar { width: 3px; }
+.log-scroll::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 2px; }
+
+.log-item {
+  padding: 2px 6px;
+  border-radius: 2px;
+  border-left: 2px solid transparent;
+  margin-bottom: 1px;
+}
+.log-item.ts  { color: rgba(255,255,255,0.2); }
+.log-item.info { border-left-color: #5c6bc0; }
+.log-item.warn { border-left-color: #f9a825; color: #f9a825; }
+.log-item.err  { border-left-color: #e53935; color: #e57373; }
+
+/* 底中部：连接状态 */
+.panel-status {
+  grid-column: 2;
+  grid-row: 3;
+}
+
+.status-center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  flex: 1;
+  font-size: 14px;
+}
+.status-center .s-dot {
+  width: 10px; height: 10px;
+  border-radius: 50%;
+  background: #43a047;
+  box-shadow: 0 0 8px rgba(67,160,71,0.5);
+}
+.status-center .s-dot.mock {
+  background: #f9a825;
+  box-shadow: 0 0 8px rgba(249,168,37,0.4);
+}
+.status-center .s-text {
+  color: rgba(255,255,255,0.5);
+  font-weight: 600;
+}
+.status-center .s-text small {
+  font-size: 11px;
+  color: rgba(255,255,255,0.25);
+  font-weight: 400;
+  margin-left: 8px;
+}
+</style>
+</head>
+<body>
+
+<!-- 顶部 -->
+<div class="top-bar">
+  <div class="live-dot"><div class="dot"></div>LIVE</div>
+  <h1>实时数据监控大屏</h1>
+  <div class="live-clock" id="liveClock">--:--:--</div>
+</div>
+
+<!-- 主网格 -->
+<div class="main-grid">
+  <!-- 左上：仪表卡片 -->
+  <div class="panel panel-gauges">
+    <div class="panel-header">系统指标</div>
+    <div class="panel-body">
+      <div class="gauge-grid">
+        <div class="gauge-card">
+          <div class="gauge-ring">
+            <svg viewBox="0 0 80 80">
+              <circle class="ring-bg" cx="40" cy="40" r="30"/>
+              <circle class="ring-fill" id="ringCpu" cx="40" cy="40" r="30" stroke="#5c6bc0"
+                stroke-dasharray="188.5" stroke-dashoffset="56"/>
+            </svg>
+            <div class="ring-value" id="valCpu">70%</div>
+          </div>
+          <div class="gauge-label">CPU</div>
+        </div>
+        <div class="gauge-card">
+          <div class="gauge-ring">
+            <svg viewBox="0 0 80 80">
+              <circle class="ring-bg" cx="40" cy="40" r="30"/>
+              <circle class="ring-fill" id="ringMem" cx="40" cy="40" r="30" stroke="#43a047"
+                stroke-dasharray="188.5" stroke-dashoffset="75"/>
+            </svg>
+            <div class="ring-value" id="valMem">60%</div>
+          </div>
+          <div class="gauge-label">Memory</div>
+        </div>
+        <div class="gauge-card">
+          <div class="gauge-ring">
+            <svg viewBox="0 0 80 80">
+              <circle class="ring-bg" cx="40" cy="40" r="30"/>
+              <circle class="ring-fill" id="ringFps" cx="40" cy="40" r="30" stroke="#42a5f5"
+                stroke-dasharray="188.5" stroke-dashoffset="38"/>
+            </svg>
+            <div class="ring-value" id="valFps">80</div>
+          </div>
+          <div class="gauge-label">FPS</div>
+        </div>
+        <div class="gauge-card">
+          <div class="gauge-ring">
+            <svg viewBox="0 0 80 80">
+              <circle class="ring-bg" cx="40" cy="40" r="30"/>
+              <circle class="ring-fill" id="ringNet" cx="40" cy="40" r="30" stroke="#f9a825"
+                stroke-dasharray="188.5" stroke-dashoffset="94"/>
+            </svg>
+            <div class="ring-value" id="valNet">50%</div>
+          </div>
+          <div class="gauge-label">Network</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 中间：UE 场景占位 -->
+  <div class="panel-center">
+    <div class="center-placeholder">
+      <div class="big-icon">🎮</div>
+      <div class="big-text">WebNativeBrowser 渲染区域</div>
+      <div class="big-sub">UE 三维场景将在此区域渲染</div>
+    </div>
+  </div>
+
+  <!-- 右上：柱状图 -->
+  <div class="panel panel-bars">
+    <div class="panel-header">产线产量 (今日)</div>
+    <div class="panel-body">
+      <div class="bar-chart" id="barChart">
+        <!-- 动态生成 -->
+      </div>
+    </div>
+  </div>
+
+  <!-- 左下：折线图 -->
+  <div class="panel panel-line">
+    <div class="panel-header">CPU 使用趋势</div>
+    <div class="panel-body" style="justify-content:center;">
+      <svg viewBox="0 0 260 90" style="width:100%;height:100%;" id="lineChart">
+        <polyline fill="none" stroke="#5c6bc0" stroke-width="2" points="" id="linePoly"/>
+        <polygon fill="url(#lineGrad)" points="" id="lineArea" opacity="0.15"/>
+        <defs>
+          <linearGradient id="lineGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#5c6bc0" stop-opacity="1"/>
+            <stop offset="100%" stop-color="#5c6bc0" stop-opacity="0"/>
+          </linearGradient>
+        </defs>
+      </svg>
+    </div>
+  </div>
+
+  <!-- 底中部：连接状态 -->
+  <div class="panel panel-status">
+    <div class="panel-body">
+      <div class="status-center">
+        <div class="s-dot" id="statusDot"></div>
+        <div class="s-text" id="statusText">
+          UE Connection: Active
+          <small id="statusSmall">WebNativeBrowser v1.0</small>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 右下：事件日志 -->
+  <div class="panel panel-log">
+    <div class="panel-header">事件日志</div>
+    <div class="panel-body">
+      <div class="log-scroll" id="eventLog">
+        <div class="log-item ts">--:--:-- 系统初始化…</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function() {
+  var webNativeAvailable = !!(window.WebNative && window.WebNative.send);
+  var isMock = !webNativeAvailable;
+
+  var circumference = 2 * Math.PI * 30; // ~188.5
+
+  // 状态指示器
+  var statusDot = document.getElementById('statusDot');
+  var statusText = document.getElementById('statusText');
+  var statusSmall = document.getElementById('statusSmall');
+  if (isMock) {
+    statusDot.className = 's-dot mock';
+    statusText.innerHTML = 'UE Connection: Mock Mode<small id="statusSmall">WebNativeBrowser v1.0</small>';
+  }
+
+  // 时钟
+  function updateClock() {
+    document.getElementById('liveClock').textContent = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  }
+  updateClock();
+  setInterval(updateClock, 1000);
+
+  // 更新环形仪表
+  function setRing(el, value, max) {
+    var pct = Math.min(value / max, 1);
+    var offset = circumference * (1 - pct);
+    el.setAttribute('stroke-dashoffset', offset);
+  }
+
+  // 柱状图
+  var barLabels = ['L1','L2','L3','L4','L5','L6','L7','L8'];
+  var barColors = ['#5c6bc0','#5c6bc0','#7c4dff','#5c6bc0','#42a5f5','#5c6bc0','#7c4dff','#5c6bc0'];
+  var barChart = document.getElementById('barChart');
+  barLabels.forEach(function(name, i) {
+    var col = document.createElement('div');
+    col.className = 'bar-col';
+    var val = document.createElement('div');
+    val.className = 'bar-val';
+    val.textContent = '--';
+    val.id = 'barVal' + i;
+    var bar = document.createElement('div');
+    bar.className = 'bar';
+    bar.style.background = barColors[i];
+    bar.id = 'bar' + i;
+    var label = document.createElement('div');
+    label.className = 'bar-label';
+    label.textContent = name;
+    col.appendChild(val);
+    col.appendChild(bar);
+    col.appendChild(label);
+    barChart.appendChild(col);
+  });
+
+  // 日志
+  var evtLog = document.getElementById('eventLog');
+  function addEvent(msg, type) {
+    if (evtLog.children.length === 1 && evtLog.children[0].textContent.indexOf('初始化') !== -1) {
+      evtLog.innerHTML = '';
+    }
+    var now = new Date();
+    var ts = now.toLocaleTimeString('zh-CN', { hour12: false });
+    var div = document.createElement('div');
+    div.className = 'log-item ' + (type || 'ts');
+    div.textContent = ts + ' ' + msg;
+    evtLog.appendChild(div);
+    evtLog.scrollTop = evtLog.scrollHeight;
+
+    // 限制日志数量
+    while (evtLog.children.length > 50) {
+      evtLog.removeChild(evtLog.firstChild);
+    }
+  }
+
+  // 折线图数据
+  var linePoints = [];
+  for (var i = 0; i < 20; i++) linePoints.push(40 + Math.random() * 30);
+
+  function updateLineChart() {
+    linePoints.push(linePoints[linePoints.length - 1] + (Math.random() - 0.5) * 15);
+    linePoints = linePoints.slice(-20);
+    linePoints = linePoints.map(function(v) { return Math.max(5, Math.min(95, v)); });
+
+    var w = 260, h = 90, padding = 4;
+    var points = linePoints.map(function(v, i) {
+      var x = padding + (i / (linePoints.length - 1)) * (w - padding * 2);
+      var y = h - padding - (v / 100) * (h - padding * 2);
+      return x + ',' + y;
+    });
+
+    document.getElementById('linePoly').setAttribute('points', points.join(' '));
+    document.getElementById('lineArea').setAttribute('points',
+      (w - padding) + ',' + (h - padding) + ' ' + points.join(' ') + ' ' + padding + ',' + (h - padding)
+    );
+  }
+  updateLineChart();
+
+  // 全局模拟数据
+  function updateAllData() {
+    var cpu = 30 + Math.random() * 55; // 30-85
+    var mem = 40 + Math.random() * 30; // 40-70
+    var fps = 55 + Math.floor(Math.random() * 35);
+    var net = 20 + Math.random() * 60;
+
+    document.getElementById('valCpu').textContent = Math.round(cpu) + '%';
+    document.getElementById('valMem').textContent = Math.round(mem) + '%';
+    document.getElementById('valFps').textContent = fps;
+    document.getElementById('valNet').textContent = Math.round(net) + '%';
+
+    setRing(document.getElementById('ringCpu'), cpu, 100);
+    setRing(document.getElementById('ringMem'), mem, 100);
+    setRing(document.getElementById('ringFps'), fps, 120);
+    setRing(document.getElementById('ringNet'), net, 100);
+
+    // 更新柱状图
+    for (var i = 0; i < 8; i++) {
+      var h = 30 + Math.random() * 65;
+      document.getElementById('bar' + i).style.height = h + '%';
+      document.getElementById('barVal' + i).textContent = Math.round(h * 1.5);
+    }
+
+    updateLineChart();
+
+    // 日志
+    if (cpu > 80) {
+      addEvent('CPU 使用率超过 80%: ' + Math.round(cpu) + '%', 'warn');
+      if (webNativeAvailable) {
+        window.WebNative.send('Scene.Alarm', { metric: 'cpu', value: Math.round(cpu) });
+      }
+    }
+    if (fps < 65) {
+      addEvent('FPS 低于 65: ' + fps, 'info');
+    }
+    if (Math.random() > 0.7) {
+      addEvent('数据采集周期完成', 'info');
+    }
+  }
+
+  updateAllData();
+  setInterval(updateAllData, 2000);
+
+})();
+</script>
+
+</body>
+</html>

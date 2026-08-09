@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>消息通道演示 - EP03</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+  color: #e0e0e0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: transparent;
+  display: flex;
+  justify-content: space-between;
+  align-items: stretch;
+  user-select: none;
+  -webkit-user-select: none;
+}
+input, textarea { user-select: text; -webkit-user-select: text; }
+
+/* 面板 */
+.panel {
+  width: 420px;
+  max-width: 48vw;
+  height: 100vh;
+  background: rgba(20, 22, 28, 0.82);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  z-index: 1;
+  overflow: hidden;
+}
+.panel-left  { border-right: 1px solid rgba(255,255,255,0.06); }
+.panel-right { border-left:  1px solid rgba(255,255,255,0.06); }
+
+.panel-header {
+  padding: 14px 18px;
+  border-bottom: 1px solid rgba(255,255,255,0.06);
+  flex-shrink: 0;
+}
+.panel-header h2 {
+  font-size: 15px;
+  font-weight: 600;
+  background: linear-gradient(135deg, #5c6bc0, #7c4dff);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+.panel-right .panel-header h2 {
+  background: linear-gradient(135deg, #43a047, #66bb6a);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+.panel-header .subtitle {
+  font-size: 11px;
+  color: rgba(255,255,255,0.3);
+  margin-top: 2px;
+}
+.panel-header .badge {
+  display: inline-block;
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 3px;
+  margin-left: 6px;
+  vertical-align: 2px;
+}
+.badge-send { background: rgba(92,107,192,0.25); color: #8c9eff; }
+.badge-recv { background: rgba(67,160,71,0.25); color: #81c784; }
+
+.panel-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px 18px;
+}
+.panel-body::-webkit-scrollbar { width: 4px; }
+.panel-body::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 2px; }
+
+/* 表单 */
+.form-group { margin-bottom: 10px; }
+.form-group label {
+  display: block;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  color: rgba(255,255,255,0.4);
+  margin-bottom: 4px;
+}
+.form-group input,
+.form-group textarea {
+  width: 100%;
+  padding: 8px 10px;
+  background: rgba(255,255,255,0.05);
+  border: 1px solid rgba(255,255,255,0.1);
+  border-radius: 6px;
+  color: #e0e0e0;
+  font-size: 13px;
+  font-family: "SF Mono", "Consolas", "Monaco", monospace;
+  outline: none;
+  transition: border-color 0.15s;
+}
+.form-group input:focus,
+.form-group textarea:focus { border-color: rgba(100, 180, 255, 0.45); }
+.form-group textarea { resize: vertical; min-height: 60px; font-size: 12px; line-height: 1.5; }
+
+/* 类型测试按钮行 */
+.test-btn-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr 1fr;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.btn {
+  padding: 8px 12px;
+  border: none;
+  border-radius: 6px;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: all 0.15s;
+  color: #fff;
+  font-weight: 500;
+}
+.btn:hover { filter: brightness(1.12); }
+.btn:active { transform: scale(0.97); }
+.btn-send { background: linear-gradient(135deg, #5c6bc0, #7c4dff); }
+.btn-type { background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.1); }
+.btn-type:hover { background: rgba(92,107,192,0.2); border-color: rgba(92,107,192,0.4); }
+.btn-clear { background: rgba(255,255,255,0.08); font-size: 11px; padding: 4px 10px; }
+.btn-send-main {
+  background: linear-gradient(135deg, #5c6bc0, #7c4dff);
+  width: 100%;
+  margin-top: 6px;
+}
+
+/* 发送批量 */
+.send-bulk-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.send-bulk-row input {
+  flex: 1;
+  padding: 7px 10px;
+  background: rgba(255,255,255,0.05);
+  border: 1px solid rgba(255,255,255,0.1);
+  border-radius: 6px;
+  color: #e0e0e0;
+  font-size: 13px;
+  font-family: "SF Mono", "Consolas", "Monaco", monospace;
+  outline: none;
+  max-width: 80px;
+}
+.send-bulk-row input:focus { border-color: rgba(100, 180, 255, 0.45); }
+.send-bulk-row button { flex: 1; }
+
+/* 统计 */
+.stats {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 8px;
+  margin-top: 14px;
+}
+.stat-card {
+  background: rgba(255,255,255,0.04);
+  border: 1px solid rgba(255,255,255,0.06);
+  border-radius: 8px;
+  padding: 10px;
+  text-align: center;
+}
+.stat-card .stat-value {
+  font-size: 20px;
+  font-weight: 700;
+  font-family: "SF Mono", "Consolas", "Monaco", monospace;
+  background: linear-gradient(135deg, #64b5f6, #7c4dff);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+.stat-card .stat-label {
+  font-size: 10px;
+  color: rgba(255,255,255,0.35);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  margin-top: 2px;
+}
+
+/* 日志 */
+.section-title {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  color: rgba(255,255,255,0.3);
+  margin: 14px 0 6px 0;
+  padding-bottom: 6px;
+  border-bottom: 1px solid rgba(255,255,255,0.05);
+}
+
+.log-area {
+  overflow-y: auto;
+  font-family: "SF Mono", "Consolas", "Monaco", monospace;
+  font-size: 11px;
+  line-height: 1.6;
+  flex: 1;
+  max-height: 220px;
+}
+.log-area::-webkit-scrollbar { width: 4px; }
+.log-area::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 2px; }
+
+.log-item {
+  padding: 3px 8px;
+  border-radius: 3px;
+  margin-bottom: 2px;
+  border-left: 2px solid transparent;
+}
+.log-item.send { border-left-color: #5c6bc0; background: rgba(92,107,192,0.08); }
+.log-item.recv { border-left-color: #43a047; background: rgba(67,160,71,0.08); }
+.log-item.info { border-left-color: rgba(255,255,255,0.2); background: rgba(255,255,255,0.03); }
+.log-item .fn { color: #64b5f6; }
+.log-item .ts  { color: rgba(255,255,255,0.3); font-size: 10px; float: right; }
+
+/* 右侧面板 */
+.panel-right .panel-body {
+  display: flex;
+  flex-direction: column;
+}
+
+/* 预设场景按钮区 */
+.presets-area {
+  margin-top: 12px;
+  flex-shrink: 0;
+}
+.preset-btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.preset-btn {
+  font-size: 10px;
+  padding: 5px 10px;
+  border-radius: 4px;
+  border: 1px solid rgba(255,255,255,0.1);
+  background: rgba(255,255,255,0.04);
+  color: rgba(255,255,255,0.7);
+  cursor: pointer;
+  font-family: inherit;
+  transition: all 0.15s;
+  white-space: nowrap;
+}
+.preset-btn:hover { background: rgba(92,107,192,0.2); border-color: rgba(92,107,192,0.4); color: #fff; }
+
+/* 响应式 */
+@media (max-width: 800px) {
+  body { flex-direction: column; }
+  .panel { width: 100vw; max-width: 100vw; height: 50vh; }
+  .panel-left  { border-right: none; border-bottom: 1px solid rgba(255,255,255,0.06); }
+  .panel-right { border-left:  none; }
+}
+</style>
+</head>
+<body>
+
+<!-- ===== 左侧面板：JS → UE ===== -->
+<div class="panel panel-left">
+  <div class="panel-header">
+    <h2>JS → UE <span class="badge badge-send">发送</span></h2>
+    <div class="subtitle">WebNative.send(FunctionName, MessageBody)</div>
+  </div>
+  <div class="panel-body">
+
+    <div class="form-group">
+      <label>Function Name 函数名</label>
+      <input type="text" id="fnName" value="Demo.Test" placeholder="e.g. Demo.Test">
+    </div>
+
+    <div class="form-group">
+      <label>Message Body 消息体 (JSON)</label>
+      <textarea id="msgBody" placeholder='{"key": "value"}'>{"message": "你好世界 🌍"}</textarea>
+    </div>
+
+    <button class="btn btn-send-main" id="btnSend">📤 发送消息到 UE</button>
+
+    <div class="section-title">类型测试</div>
+    <div class="test-btn-row">
+      <button class="btn btn-type" data-type="string">Send String</button>
+      <button class="btn btn-type" data-type="object">Send Object</button>
+      <button class="btn btn-type" data-type="number">Send Number</button>
+      <button class="btn btn-type" data-type="boolean">Send Boolean</button>
+    </div>
+
+    <div class="section-title">批量发送</div>
+    <div class="send-bulk-row">
+      <label style="font-size:12px;color:rgba(255,255,255,0.5);display:flex;align-items:center;">数量</label>
+      <input type="number" id="sendCount" value="100" min="1" max="10000" step="1">
+      <button class="btn btn-send" id="btnBulkSend">批量发送</button>
+    </div>
+
+    <div class="stats" id="statsArea">
+      <div class="stat-card">
+        <div class="stat-value" id="statSent">0</div>
+        <div class="stat-label">已发送</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-value" id="statElapsed">0ms</div>
+        <div class="stat-label">耗时</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-value" id="statRate">0</div>
+        <div class="stat-label">Msg/s</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ===== 右侧面板：UE → JS ===== -->
+<div class="panel panel-right">
+  <div class="panel-header">
+    <h2>UE → JS <span class="badge badge-recv">接收</span></h2>
+    <div class="subtitle">WebNative.on("FunctionName", callback)</div>
+  </div>
+  <div class="panel-body">
+
+    <div class="form-group">
+      <label>监听函数名</label>
+      <input type="text" id="recvFnName" value="Demo.Response" placeholder="e.g. Demo.Response">
+    </div>
+
+    <div class="section-title">接收日志</div>
+    <div class="log-area" id="recvLogArea">
+      <div class="log-item info"><span class="fn">等待 UE 发来消息…</span></div>
+    </div>
+    <div style="margin-top:6px;">
+      <button class="btn btn-clear" id="btnClearRecv">Clear 清空</button>
+    </div>
+
+    <!-- 预设场景 -->
+    <div class="presets-area">
+      <div class="section-title">7 种消息场景预设</div>
+      <div class="preset-btn-row">
+        <button class="preset-btn" data-preset="scene1">场景1：登录验证</button>
+        <button class="preset-btn" data-preset="scene2">场景2：数据查询</button>
+        <button class="preset-btn" data-preset="scene3">场景3：场景切换</button>
+        <button class="preset-btn" data-preset="scene4">场景4：实时状态</button>
+        <button class="preset-btn" data-preset="scene5">场景5：文件操作</button>
+        <button class="preset-btn" data-preset="scene6">场景6：AI 对话</button>
+        <button class="preset-btn" data-preset="scene7">场景7：批量配置</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function() {
+  var fnNameEl = document.getElementById('fnName');
+  var msgBodyEl = document.getElementById('msgBody');
+  var btnSend = document.getElementById('btnSend');
+  var btnBulkSend = document.getElementById('btnBulkSend');
+  var sendCountEl = document.getElementById('sendCount');
+  var recvLogArea = document.getElementById('recvLogArea');
+  var btnClearRecv = document.getElementById('btnClearRecv');
+
+  var webNativeAvailable = !!(window.WebNative && window.WebNative.send);
+  var isMock = !webNativeAvailable;
+
+  var totalSent = 0;
+
+  // 预设场景
+  var presets = {
+    scene1: { fn: 'Auth.Login', body: { username: 'admin', password: '***', timestamp: Date.now() } },
+    scene2: { fn: 'Data.Query', body: { table: 'device_status', filter: { zone: 'A区' }, limit: 100 } },
+    scene3: { fn: 'Scene.Switch', body: { from: 'MainMenu', to: 'IndustrialPark', mode: 'fly' } },
+    scene4: { fn: 'Status.Update', body: { deviceId: 'D001', status: 'running', cpu: 78.5, memory: 64.2 } },
+    scene5: { fn: 'File.Operation', body: { action: 'upload', filename: 'report_2026.pdf', size: 2048576 } },
+    scene6: { fn: 'AI.Chat', body: { role: 'user', content: '请分析当前产线效率', model: 'gpt-4' } },
+    scene7: { fn: 'Config.Batch', body: { devices: ['D001','D002','D003'], config: { interval: 5000, threshold: 85 } } }
+  };
+
+  function parseBody(raw) {
+    if (!raw.trim()) return '';
+    try { return JSON.parse(raw); } catch (_) { return raw; }
+  }
+
+  function escapeHtml(str) {
+    var div = document.createElement('div');
+    div.textContent = String(str);
+    return div.innerHTML;
+  }
+
+  function addRecvLog(fn, body, type) {
+    var now = new Date();
+    var ts = now.toLocaleTimeString('zh-CN', { hour12: false }) + '.' + String(now.getMilliseconds()).padStart(3, '0');
+
+    var bodyStr = '';
+    if (body) {
+      var s = typeof body === 'string' ? body : JSON.stringify(body);
+      bodyStr = s.length > 60 ? s.substring(0, 60) + '...' : s;
+    }
+
+    var div = document.createElement('div');
+    div.className = 'log-item ' + type;
+    div.innerHTML = '<span class="fn">' + escapeHtml(fn) + '</span> ' + escapeHtml(bodyStr) + '<span class="ts">' + ts + '</span>';
+
+    // 去掉占位
+    if (recvLogArea.children.length === 1 && recvLogArea.children[0].textContent.indexOf('等待') !== -1) {
+      recvLogArea.innerHTML = '';
+    }
+
+    recvLogArea.insertBefore(div, recvLogArea.firstChild);
+  }
+
+  function sendMessage(fn, body) {
+    var fnName = fn || fnNameEl.value.trim() || 'Demo.Test';
+    var bodyParsed = body || parseBody(msgBodyEl.value);
+    var mockLabel = '';
+
+    if (webNativeAvailable) {
+      window.WebNative.send(fnName, bodyParsed);
+      mockLabel = '';
+    } else {
+      mockLabel = '[Mock] ';
+    }
+
+    addRecvLog(mockLabel + fnName, bodyParsed, 'send');
+    totalSent++;
+    updateStats();
+  }
+
+  function updateStats() {
+    document.getElementById('statSent').textContent = totalSent;
+    document.getElementById('statElapsed').textContent = '0ms';
+    document.getElementById('statRate').textContent = totalSent;
+  }
+
+  // 发送单个消息
+  btnSend.addEventListener('click', function() { sendMessage(); });
+
+  // 批量发送
+  btnBulkSend.addEventListener('click', function() {
+    var count = parseInt(sendCountEl.value, 10) || 100;
+    var fnName = fnNameEl.value.trim() || 'Demo.Test';
+    var bodyParsed = parseBody(msgBodyEl.value);
+
+    var startTime = performance.now();
+    for (var i = 0; i < count; i++) {
+      var body = typeof bodyParsed === 'object' ? Object.assign({}, bodyParsed, { index: i }) : bodyParsed + ' #' + i;
+      if (webNativeAvailable) {
+        window.WebNative.send(fnName, body);
+      }
+    }
+    var elapsed = (performance.now() - startTime).toFixed(1);
+
+    if (isMock) {
+      addRecvLog('[Mock] 批量发送: ' + fnName, 'x' + count + ' 条, 耗时 ' + elapsed + 'ms', 'send');
+    } else {
+      addRecvLog('批量发送: ' + fnName, 'x' + count + ' 条, 耗时 ' + elapsed + 'ms', 'send');
+    }
+
+    totalSent += count;
+    document.getElementById('statElapsed').textContent = elapsed + 'ms';
+    document.getElementById('statRate').textContent = Math.round(count / (elapsed / 1000));
+    document.getElementById('statSent').textContent = totalSent;
+  });
+
+  // 类型测试按钮
+  document.querySelectorAll('.btn-type').forEach(function(btn) {
+    btn.addEventListener('click', function() {
+      var type = this.dataset.type;
+      var fnName = fnNameEl.value.trim() || 'Demo.Test';
+      var body;
+
+      switch (type) {
+        case 'string':  body = 'Hello from WebNative! 🌍'; break;
+        case 'object':  body = { type: 'object', values: [1, 2, 3], nested: { key: 'value' } }; break;
+        case 'number':  body = 42; break;
+        case 'boolean': body = true; break;
+      }
+
+      sendMessage(fnName, body);
+    });
+  });
+
+  // 预设场景按钮
+  document.querySelectorAll('.preset-btn').forEach(function(btn) {
+    btn.addEventListener('click', function() {
+      var preset = presets[this.dataset.preset];
+      if (!preset) return;
+      fnNameEl.value = preset.fn;
+      msgBodyEl.value = JSON.stringify(preset.body, null, 2);
+      addRecvLog('预设: ' + preset.fn, JSON.stringify(preset.body), 'info');
+    });
+  });
+
+  // 清空日志
+  btnClearRecv.addEventListener('click', function() {
+    recvLogArea.innerHTML = '<div class="log-item info"><span class="fn">日志已清空</span></div>';
+  });
+
+  // 监听 UE → JS 消息
+  if (window.WebNative && window.WebNative.on) {
+    var listenFn = document.getElementById('recvFnName').value.trim() || 'Demo.Response';
+    window.WebNative.on(listenFn, function(body) {
+      addRecvLog(listenFn + ' (UE→JS)', body, 'recv');
+    });
+  }
+
+  // 初始化
+  addRecvLog('系统', '消息通道已就绪' + (isMock ? ' (Mock模式)' : ''), 'info');
+})();
+</script>
+
+</body>
+</html>
