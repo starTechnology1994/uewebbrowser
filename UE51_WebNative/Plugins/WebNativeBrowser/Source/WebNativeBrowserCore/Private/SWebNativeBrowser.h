@@ -39,6 +39,7 @@ public:
 		, _AllowCpuRenderFallback(true)
 		, _AcceptsInput(true)
 		, _AutoFocusOnMouseDown(true)
+		, _Use3DWidgetComponentMode(false)
 		, _EnableMouseTransparency(false)
 		, _MouseTransparencyAlphaThreshold(0)
 		, _MouseTransparencyMaskBlockSize(1)
@@ -56,6 +57,7 @@ public:
 		SLATE_ARGUMENT(bool, AllowCpuRenderFallback)
 		SLATE_ARGUMENT(bool, AcceptsInput)
 		SLATE_ARGUMENT(bool, AutoFocusOnMouseDown)
+		SLATE_ARGUMENT(bool, Use3DWidgetComponentMode)
 		SLATE_ARGUMENT(bool, EnableMouseTransparency)
 		SLATE_ARGUMENT(int32, MouseTransparencyAlphaThreshold)
 		SLATE_ARGUMENT(int32, MouseTransparencyMaskBlockSize)
@@ -94,6 +96,7 @@ public:
 	virtual void SetAcceptsInput(bool bInAcceptsInput) override;
 	void SetSuspendPaint(bool bInSuspendPaint);
 	virtual void SetAutoFocusOnMouseDown(bool bInAutoFocusOnMouseDown) override;
+	virtual void SetUse3DWidgetComponentMode(bool bEnabled) override;
 	virtual void SetMouseTransparency(bool bInEnableMouseTransparency, int32 InAlphaThreshold, int32 InMaskBlockSize = 1) override;
 	virtual void SetAutoResizeToWidget(bool bInAutoResizeToWidget) override;
 	void SetKeyboardShortcuts(bool bInKeyboardF5, bool bInCtrlScale);
@@ -108,6 +111,7 @@ public:
 	bool ForwardKeyUpFromInputPreProcessor(const FKeyEvent& InKeyEvent);
 	bool ForwardMouseButtonDownFromInputPreProcessor(const FPointerEvent& MouseEvent);
 	bool ForwardMouseButtonUpFromInputPreProcessor(const FPointerEvent& MouseEvent);
+	bool OwnsMouseButtonSequence(const FKey& Button) const;
 	bool ContainsScreenPosition(const FVector2D& ScreenPosition) const;
 	void RequestCpuRenderingFallback();
 
@@ -153,6 +157,9 @@ public:
 
 	bool ShouldMouseEventPassThrough(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent, bool bRequireAccurateAlpha = false) const;
 
+	/** True when the owner explicitly configured this browser for a world-space UWidgetComponent. */
+	bool IsWidgetComponentMode() const { return bUse3DWidgetComponentMode; }
+
 private:
 #if PLATFORM_LINUX
 	// Allow the single-process bridge function to access FImpl.
@@ -182,6 +189,9 @@ private:
 	bool CopyAcceleratedFrame(const FWebNativeLinuxDmaBufFrame& Frame, int32 InWidth, int32 InHeight, TArray<FIntRect>&& DirtyRects, bool& bOutRetryLater);
 #endif
 	FIntPoint GetBrowserPoint(const FGeometry& MyGeometry, const FVector2D& ScreenPosition) const;
+	bool IsInputSequenceActive() const;
+	void ApplyPending3DWidgetComponentMode();
+	void Release3DWidgetPressedButtons();
 	void ResetHitTestAlphaCache();
 	void ResetHitTestAlphaCacheLocked();
 	void InvalidateAcceleratedHitTestAlpha(const TArray<FIntRect>& DirtyRects, const FIntPoint& SourceSize) const;
@@ -271,6 +281,12 @@ private:
 	mutable uint64 GpuAlphaUseSerial = 0;
 	mutable double LastGpuAlphaReadbackAttemptSeconds = 0.0;
 	bool bAcceptsInput = true;
+
+	// Explicit per-browser input mode. In 3D, FWidget3DHitTester owns pointer
+	// routing and the 2D fullscreen alpha pass-through path is disabled.
+	bool bUse3DWidgetComponentMode = false;
+	TOptional<bool> PendingUse3DWidgetComponentMode;
+	bool bOwns2DMousePassThroughVisibility = false;
 
 	// These flags are read by CEF paint callbacks and written by the game
 	// thread (or by SetSuspendPaint), so they must never be plain bools.

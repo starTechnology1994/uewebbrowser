@@ -152,6 +152,15 @@ void UWebNativeBrowserWidget::SetForwardUEKeyEvents(bool bEnabled)
 	}
 }
 
+void UWebNativeBrowserWidget::SetUse3DWidgetComponentMode(bool bEnabled)
+{
+	bUse3DWidgetComponentMode = bEnabled;
+	if (WebView.IsValid())
+	{
+		WebView->SetUse3DWidgetComponentMode(bEnabled);
+	}
+}
+
 bool UWebNativeBrowserWidget::GetRawPlatformCursorPos(FVector2D& OutScreenPos) const
 {
 	// Slate 层直接读取平台光标,绕过 CEF 事件管道
@@ -212,6 +221,7 @@ void UWebNativeBrowserWidget::SynchronizeProperties()
 		WebView->SetRenderOptions(bUseGpuAcceleratedRendering && !RuntimeOptions.bOffGpu, bAllowCpuRenderFallback);
 		WebView->SetAcceptsInput(bAcceptsInput);
 		WebView->SetAutoFocusOnMouseDown(bAutoFocusOnMouseDown);
+		WebView->SetUse3DWidgetComponentMode(bUse3DWidgetComponentMode);
 		WebView->SetMouseTransparency(bEnableMouseTransparency, MouseTransparencyAlphaThreshold, MouseTransparencyMaskBlockSize);
 		WebView->SetAutoResizeToWidget(bAutoResizeToWidget);
 		WebView->SetMessageDispatchBudgetPerFrame(MessageDispatchBudgetPerFrame);
@@ -248,6 +258,7 @@ TSharedRef<SWidget> UWebNativeBrowserWidget::RebuildWidget()
 	Args.bShowDownloadNotification = RuntimeOptions.bShowDownloadNotification;
 	Args.bAcceptsInput = bAcceptsInput;
 	Args.bAutoFocusOnMouseDown = bAutoFocusOnMouseDown;
+	Args.bUse3DWidgetComponentMode = bUse3DWidgetComponentMode;
 	Args.bEnableMouseTransparency = bEnableMouseTransparency;
 	Args.MouseTransparencyAlphaThreshold = MouseTransparencyAlphaThreshold;
 	Args.MouseTransparencyMaskBlockSize = MouseTransparencyMaskBlockSize;

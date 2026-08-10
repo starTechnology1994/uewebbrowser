@@ -2318,6 +2318,16 @@ public:
 		}
 	}
 
+	static bool IsWebViewInPointerPath(FSlateApplication& SlateApp, const TSharedRef<SWebNativeBrowser>& WebView, const FPointerEvent& MouseEvent)
+	{
+		const FWidgetPath WidgetsUnderPointer = SlateApp.LocateWindowUnderMouse(
+			MouseEvent.GetScreenSpacePosition(),
+			SlateApp.GetInteractiveTopLevelWindows(),
+			false,
+			MouseEvent.GetUserIndex());
+		return WidgetsUnderPointer.ContainsWidget(&WebView.Get());
+	}
+
 	virtual bool HandleKeyDownEvent(FSlateApplication& SlateApp, const FKeyEvent& InKeyEvent) override
 	{
 		TSharedPtr<SWebNativeBrowser> WebView = GActiveWebView.Pin();
@@ -2340,6 +2350,24 @@ public:
 		TSharedPtr<SWebNativeBrowser> WebView = GActiveWebView.Pin();
 		if (WebView.IsValid())
 		{
+			if (WebView->IsWidgetComponentMode())
+			{
+				// FWidget3DHitTester owns the virtual pointer path. Let Slate
+				// route clicks that still hit this browser (or belong to its
+				// active capture) without applying any 2D screen-rectangle test.
+				if (WebView->HasMouseCaptureByUser(MouseEvent.GetUserIndex(), MouseEvent.GetPointerIndex()) ||
+					IsWebViewInPointerPath(SlateApp, WebView.ToSharedRef(), MouseEvent))
+				{
+					return false;
+				}
+
+				// An outer click must still release browser keyboard ownership;
+				// otherwise GActiveWebView would keep forwarding keys to CEF.
+				GActiveWebView.Reset();
+				TryFocusGameViewport(SlateApp, MouseEvent);
+				return false;
+			}
+
 			const bool bInside = WebView->ContainsScreenPosition(MouseEvent.GetScreenSpacePosition());
 			if (bInside)
 			{
@@ -2381,6 +2409,26 @@ public:
 		TSharedPtr<SWebNativeBrowser> WebView = GActiveWebView.Pin();
 		if (WebView.IsValid())
 		{
+			if (WebView->IsWidgetComponentMode())
+			{
+				if (WebView->HasMouseCaptureByUser(MouseEvent.GetUserIndex(), MouseEvent.GetPointerIndex()) ||
+					IsWebViewInPointerPath(SlateApp, WebView.ToSharedRef(), MouseEvent))
+				{
+					// The 3D mouse-down captures immediately, so normal Slate
+					// routing delivers the matching mouse-up even outside the quad.
+					return false;
+				}
+
+				// Defensive fallback for capture loss between Down and Up. CEF
+				// must receive the release, while Slate still continues normal
+				// processing to finish its platform-level button state.
+				if (WebView->OwnsMouseButtonSequence(MouseEvent.GetEffectingButton()))
+				{
+					WebView->ForwardMouseButtonUpFromInputPreProcessor(MouseEvent);
+				}
+				return false;
+			}
+
 			if (WebView->ContainsScreenPosition(MouseEvent.GetScreenSpacePosition()))
 			{
 				if (HasOverlayWidgetAtPosition(WebView.ToSharedRef(), MouseEvent.GetScreenSpacePosition()))
@@ -3962,6 +4010,12 @@ struct SWebNativeBrowser::FImpl final
 
 		const CefMouseEvent Event = MakeCefMouseEvent(Position, Modifiers);
 		Browser->GetHost()->SendMouseMoveEvent(Event, bLeaving);
+	}
+
+	FIntPoint GetLastMousePosition() const
+	{
+		FScopeLock Lock(&DragStateLock);
+		return LastMousePosition;
 	}
 
 	void SendMouseClick(const FIntPoint& Position, const FKey& Button, int32 Modifiers, bool bMouseUp, int32 ClickCount)
@@ -5789,6 +5843,7 @@ void SWebNativeBrowser::Construct(const FArguments& InArgs)
 	LastResizeRequestTime = 0.0;
 	bAcceptsInput = InArgs._AcceptsInput;
 	bAutoFocusOnMouseDown = InArgs._AutoFocusOnMouseDown;
+	bUse3DWidgetComponentMode = InArgs._Use3DWidgetComponentMode;
 	bEnableMouseTransparency = InArgs._EnableMouseTransparency;
 	bAutoResizeToWidget = InArgs._AutoResizeToWidget;
 	bKeyboardF5 = InArgs._KeyboardF5;
@@ -6151,7 +6206,6 @@ void SWebNativeBrowser::RecreateBrowserInstance(bool bInUseGpuAcceleratedRenderi
 	{
 		return;
 	}
-
 	// This is a browser replacement, not permanent widget shutdown. Detach the
 	// old FImpl without setting bBrowserClosing so the new instance can attach.
 	CloseBrowserInstance();
@@ -6225,9 +6279,116 @@ void SWebNativeBrowser::SetAutoFocusOnMouseDown(bool bInAutoFocusOnMouseDown)
 	bAutoFocusOnMouseDown = bInAutoFocusOnMouseDown;
 }
 
+bool SWebNativeBrowser::IsInputSequenceActive() const
+{
+	if (CapturedMouseButtonMask != 0 || HasMouseCapture())
+	{
+		return true;
+	}
+#if WITH_WN
+	return Impl && Impl->IsDragging();
+#else
+	return false;
+#endif
+}
+
+void SWebNativeBrowser::SetUse3DWidgetComponentMode(bool bEnabled)
+{
+	if (bUse3DWidgetComponentMode == bEnabled)
+	{
+		PendingUse3DWidgetComponentMode.Reset();
+		return;
+	}
+
+	// Never move a Down/Move/Up sequence between the 2D and 3D routers.
+	// SynchronizeProperties or Blueprint may request a runtime change while a
+	// drag is active; apply only after Slate/CEF have completed that sequence.
+	if (IsInputSequenceActive())
+	{
+		PendingUse3DWidgetComponentMode = bEnabled;
+		return;
+	}
+
+	PendingUse3DWidgetComponentMode.Reset();
+	bUse3DWidgetComponentMode = bEnabled;
+	if (bEnabled && bOwns2DMousePassThroughVisibility)
+	{
+		if (GetVisibility() == EVisibility::SelfHitTestInvisible)
+		{
+			SetVisibility(EVisibility::Visible);
+		}
+		bOwns2DMousePassThroughVisibility = false;
+	}
+	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: 3D WidgetComponent input mode %s."), bEnabled ? TEXT("enabled") : TEXT("disabled"));
+}
+
+void SWebNativeBrowser::ApplyPending3DWidgetComponentMode()
+{
+	if (!PendingUse3DWidgetComponentMode.IsSet() || IsInputSequenceActive())
+	{
+		return;
+	}
+
+	const bool bEnabled = PendingUse3DWidgetComponentMode.GetValue();
+	PendingUse3DWidgetComponentMode.Reset();
+	if (bUse3DWidgetComponentMode != bEnabled)
+	{
+		bUse3DWidgetComponentMode = bEnabled;
+		if (bEnabled && bOwns2DMousePassThroughVisibility)
+		{
+			if (GetVisibility() == EVisibility::SelfHitTestInvisible)
+			{
+				SetVisibility(EVisibility::Visible);
+			}
+			bOwns2DMousePassThroughVisibility = false;
+		}
+		UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: deferred 3D WidgetComponent input mode %s."), bEnabled ? TEXT("enabled") : TEXT("disabled"));
+	}
+}
+
+void SWebNativeBrowser::Release3DWidgetPressedButtons()
+{
+	const uint8 ButtonsToRelease = CapturedMouseButtonMask;
+	if (ButtonsToRelease == 0)
+	{
+		return;
+	}
+
+#if WITH_WN
+	if (Impl)
+	{
+		// Capture loss must cancel a drag, never synthesize a drop.
+		Impl->CancelDragging(true);
+		const FIntPoint Position = Impl->GetLastMousePosition();
+		if ((ButtonsToRelease & GetMouseButtonCaptureMask(EKeys::LeftMouseButton)) != 0)
+		{
+			Impl->SendMouseClick(Position, EKeys::LeftMouseButton, 0, true, 1);
+		}
+		if ((ButtonsToRelease & GetMouseButtonCaptureMask(EKeys::RightMouseButton)) != 0)
+		{
+			Impl->SendMouseClick(Position, EKeys::RightMouseButton, 0, true, 1);
+		}
+		if ((ButtonsToRelease & GetMouseButtonCaptureMask(EKeys::MiddleMouseButton)) != 0)
+		{
+			Impl->SendMouseClick(Position, EKeys::MiddleMouseButton, 0, true, 1);
+		}
+	}
+#endif
+
+	CapturedMouseButtonMask = 0;
+}
+
 void SWebNativeBrowser::SetMouseTransparency(bool bInEnableMouseTransparency, int32 InAlphaThreshold, int32 InMaskBlockSize)
 {
 	bEnableMouseTransparency = bInEnableMouseTransparency;
+	if (!bEnableMouseTransparency && bOwns2DMousePassThroughVisibility)
+	{
+		if (GetVisibility() == EVisibility::SelfHitTestInvisible)
+		{
+			SetVisibility(EVisibility::Visible);
+		}
+		bOwns2DMousePassThroughVisibility = false;
+	}
 	MouseTransparencyAlphaThreshold = FMath::Clamp(InAlphaThreshold, 0, 255);
 	HitTestAlphaBlockSize = FMath::Clamp(InMaskBlockSize, 1, 16);
 	ResetHitTestAlphaCache();
@@ -6410,6 +6571,12 @@ bool SWebNativeBrowser::ForwardMouseButtonUpFromInputPreProcessor(const FPointer
 	// Call the standard Slate mouse-button-up handler directly.
 	FReply Reply = OnMouseButtonUp(WidgetGeometry, MouseEvent);
 	return Reply.IsEventHandled();
+}
+
+bool SWebNativeBrowser::OwnsMouseButtonSequence(const FKey& Button) const
+{
+	const uint8 ButtonMask = GetMouseButtonCaptureMask(Button);
+	return ButtonMask != 0 && (CapturedMouseButtonMask & ButtonMask) != 0;
 }
 
 void SWebNativeBrowser::DrawPerformanceOverlay(const FGeometry& AllottedGeometry, FSlateWindowElementList& OutDrawElements, int32& LayerId) const
@@ -6757,6 +6924,7 @@ void SWebNativeBrowser::Tick(const FGeometry& AllottedGeometry, const double InC
 	{
 		return;
 	}
+	ApplyPending3DWidgetComponentMode();
 
 	// Detect minimization before resize handling, texture allocation, frame
 	// consumption, or alpha readback. CEF callbacks observe the atomic state.
@@ -6940,13 +7108,29 @@ void SWebNativeBrowser::Tick(const FGeometry& AllottedGeometry, const double InC
 #endif
 #endif
 
-	if (!ShouldDropPaintCallbacks() && bEnableMouseTransparency && bHasAcceleratedFrame && FSlateApplication::IsInitialized())
+	// The dynamic visibility flip is a 2D-fullscreen pass-through feature. In
+	// a 3D UWidgetComponent the widget geometry lives in the virtual window,
+	// so the real cursor must not drive this state.
+	if (!IsWidgetComponentMode() && !ShouldDropPaintCallbacks() && bEnableMouseTransparency && bHasAcceleratedFrame && FSlateApplication::IsInitialized())
 	{
 		const FVector2D CursorPosition = FSlateApplication::Get().GetCursorPos();
 		if (AllottedGeometry.IsUnderLocation(CursorPosition))
 		{
 			uint8 PrefetchedAlpha = 255;
-			ReadAcceleratedHitTestAlpha(GetBrowserPoint(AllottedGeometry, CursorPosition), PrefetchedAlpha, true);
+			const bool bAlphaRead = ReadAcceleratedHitTestAlpha(GetBrowserPoint(AllottedGeometry, CursorPosition), PrefetchedAlpha, true);
+			const bool bIsTransparent = bAlphaRead && PrefetchedAlpha <= MouseTransparencyAlphaThreshold;
+			const EVisibility TargetVisibility = bIsTransparent
+				? EVisibility::SelfHitTestInvisible
+				: EVisibility::Visible;
+			if (GetVisibility() != TargetVisibility)
+			{
+				SetVisibility(TargetVisibility);
+				bOwns2DMousePassThroughVisibility = TargetVisibility == EVisibility::SelfHitTestInvisible;
+			}
+			else if (TargetVisibility == EVisibility::Visible)
+			{
+				bOwns2DMousePassThroughVisibility = false;
+			}
 		}
 	}
 
@@ -6985,7 +7169,14 @@ void SWebNativeBrowser::OnFocusLost(const FFocusEvent& InFocusEvent)
 	{
 		GActiveWebView.Reset();
 	}
-	CapturedMouseButtonMask = 0;
+	if (bUse3DWidgetComponentMode)
+	{
+		Release3DWidgetPressedButtons();
+	}
+	else
+	{
+		CapturedMouseButtonMask = 0;
+	}
 
 #if WITH_WN
 	if (Impl)
@@ -7047,6 +7238,15 @@ FReply SWebNativeBrowser::OnMouseButtonDown(const FGeometry& MyGeometry, const F
 
 	CapturedMouseButtonMask |= GetMouseButtonCaptureMask(MouseEvent.GetEffectingButton());
 	SendMouseClick(MyGeometry, MouseEvent, false, 1);
+	if (bUse3DWidgetComponentMode)
+	{
+		FReply Reply = FReply::Handled().CaptureMouse(AsShared());
+		if (bAutoFocusOnMouseDown)
+		{
+			Reply.SetUserFocus(AsShared(), EFocusCause::Mouse);
+		}
+		return Reply;
+	}
 	return MakeInputHandledReply();
 }
 
@@ -7075,22 +7275,33 @@ FReply SWebNativeBrowser::OnMouseButtonDoubleClick(const FGeometry& MyGeometry, 
 
 	CapturedMouseButtonMask |= GetMouseButtonCaptureMask(MouseEvent.GetEffectingButton());
 	SendMouseClick(MyGeometry, MouseEvent, false, 2);
+	if (bUse3DWidgetComponentMode)
+	{
+		FReply Reply = FReply::Handled().CaptureMouse(AsShared());
+		if (bAutoFocusOnMouseDown)
+		{
+			Reply.SetUserFocus(AsShared(), EFocusCause::Mouse);
+		}
+		return Reply;
+	}
 	return MakeInputHandledReply();
 }
 
 FReply SWebNativeBrowser::OnMouseButtonUp(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent)
 {
-	if (!bAcceptsInput)
-	{
-		return FReply::Unhandled();
-	}
-
 	const uint8 ButtonMask = GetMouseButtonCaptureMask(MouseEvent.GetEffectingButton());
 	const bool bWasCapturedByWebView = ButtonMask != 0 && (CapturedMouseButtonMask & ButtonMask) != 0;
 	bool bIsCompletingDrag = false;
 #if WITH_WN
 	bIsCompletingDrag = MouseEvent.GetEffectingButton() == EKeys::LeftMouseButton && Impl && Impl->IsDragging();
 #endif
+	// Disabling input during an active press must not strand Slate capture or
+	// leave CEF's button state pressed. Always complete a sequence we own.
+	if (!bAcceptsInput && !bWasCapturedByWebView && !bIsCompletingDrag)
+	{
+		return FReply::Unhandled();
+	}
+
 	if (!bWasCapturedByWebView && !bIsCompletingDrag && ShouldMouseEventPassThrough(MyGeometry, MouseEvent, true))
 	{
 		if (GEngine && GEngine->GameViewport)
@@ -7165,13 +7376,21 @@ void SWebNativeBrowser::OnMouseLeave(const FPointerEvent& MouseEvent)
 
 void SWebNativeBrowser::OnMouseCaptureLost(const FCaptureLostEvent& CaptureLostEvent)
 {
-	CapturedMouseButtonMask = 0;
+	if (bUse3DWidgetComponentMode)
+	{
+		Release3DWidgetPressedButtons();
+	}
+	else
+	{
+		CapturedMouseButtonMask = 0;
+	}
 #if WITH_WN
 	if (Impl)
 	{
 		Impl->CancelDragging(true);
 	}
 #endif
+	ApplyPending3DWidgetComponentMode();
 }
 
 FReply SWebNativeBrowser::OnMouseWheel(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent)
@@ -8705,6 +8924,16 @@ bool SWebNativeBrowser::ReadAcceleratedHitTestAlpha(
 
 bool SWebNativeBrowser::ShouldMouseEventPassThrough(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent, bool bRequireAccurateAlpha) const
 {
+	if (bUse3DWidgetComponentMode)
+	{
+		// 3D UWidgetComponent: scene-level hit testing is already handled by
+		// the engine's FWidget3DHitTester, and alpha pass-through is a
+		// 2D-fullscreen overlay feature. Skipping it avoids the blocking GPU
+		// alpha readback (up to 0.5s) on every 3D click and prevents clicks
+		// being misrouted to the game viewport with virtual coordinates.
+		return false;
+	}
+
 	if (!bEnableMouseTransparency || HasMouseCapture())
 	{
 		return false;

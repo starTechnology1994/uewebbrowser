@@ -1224,6 +1224,7 @@ TSharedRef<IWebNativeBrowserView> FWebNativeBrowserCoreModule::CreateBrowserView
 		.ShowDownloadNotification(Args.bShowDownloadNotification)
 		.AcceptsInput(Args.bAcceptsInput)
 		.AutoFocusOnMouseDown(Args.bAutoFocusOnMouseDown)
+		.Use3DWidgetComponentMode(Args.bUse3DWidgetComponentMode)
 		.EnableMouseTransparency(Args.bEnableMouseTransparency)
 		.MouseTransparencyAlphaThreshold(Args.MouseTransparencyAlphaThreshold)
 		.MouseTransparencyMaskBlockSize(Args.MouseTransparencyMaskBlockSize)
