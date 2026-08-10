@@ -19,6 +19,9 @@ Hyperwallet帐号
 startechnology1994@163.com
 Xiaorui19950401.
 
+Bilibili 视频教程：https://space.bilibili.com/3546688536971381
+
+
 git仓库地址:
 https://github.com/starTechnology1994/uewebbrowser
 
@@ -60,3 +63,15 @@ WebNativeBrowser
 Link method: Dynamic Linking. The CEF runtime is stored as an independent dll/so file in the Source/EarthParty/CEF/directory of the plugin, and is loaded as needed during runtime. This method avoids the inability of Chromium source code (15GB+) to compile on Epic infrastructure; Support cross platform binary publishing; Future Chromium security updates can be independently upgraded.
 
 Data transmission: No. CEF defaults to not sending data, diagnostic information, or using statistics to any remote servers. This plugin has disabled all Google related services (including crash reporting, URL completion, spell checking, translation, etc.) when using CEF, which is explicitly disabled in the configuration file. All web browsing behavior takes place entirely locally and only communicates with external servers when the user's business code actively calls the web API.
+
+拉取大仓库
+git clone --branch UE51_WebNative --single-branch 
+cd uewebbrowser
+git lfs checkout
+
+技术版（开发者社区）：
+ 推荐一个 UE5 高性能 Web UI 方案：WebNativeBrowser。基于 Chromium 内核，GPU 加速渲染，支持 Win/Linux/ARM64 三平台。JS ↔ 蓝图双向消息通道，前端能用 Vue、React 甚至 AI 生成的页面直接嵌入 UE。对数字孪生和游戏工具类项目来说，Web 侧做业务、UE 侧做场景，开发效率提升很明显。仓库： https://github.com/starTechnology1994/uewebbrowser
+
+短版（B站/知乎）：
+ 安利一个 UE5 插件 WebNativeBrowser，Web 页面直接当 UE 界面用，跨平台、高性能、JS 蓝图互通，数字孪生神器。 https://github.com/starTechnology1994/uewebbrowser
+
