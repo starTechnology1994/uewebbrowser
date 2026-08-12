@@ -59,9 +59,7 @@ WebNativeBrowser
 软件 #1 的名称与版本：Chromium Embedded Framework (CEF) 144.0.28+ga64d412 (Chromium 144.0.7559.255)
 软件网址：https://bitbucket.org/chromiumembedded/cef/
 问题回答：CEF (Chromium Embedded Framework) is an embedded framework based on the open-source browser Chromium 144.0.7559.255, which allows this plugin to provide enterprise level web browser controls in Unreal Engine 5. It supports modern browser capabilities such as HTML5, CSS3, JavaScript ES2020+, WebGL 2.0, WebRTC, hardware accelerated rendering, GPU compositing, PDF viewing, and text input. The plugin requires CEF because the UE's built-in Web Browser control has performance limitations in production environments, does not support Linux/ARM64, and cannot meet the needs of enterprise level data large screens and digital twins. CEF is the only mature and production level validated multi platform embedded browser solution.
-
 Link method: Dynamic Linking. The CEF runtime is stored as an independent dll/so file in the Source/EarthParty/CEF/directory of the plugin, and is loaded as needed during runtime. This method avoids the inability of Chromium source code (15GB+) to compile on Epic infrastructure; Support cross platform binary publishing; Future Chromium security updates can be independently upgraded.
-
 Data transmission: No. CEF defaults to not sending data, diagnostic information, or using statistics to any remote servers. This plugin has disabled all Google related services (including crash reporting, URL completion, spell checking, translation, etc.) when using CEF, which is explicitly disabled in the configuration file. All web browsing behavior takes place entirely locally and only communicates with external servers when the user's business code actively calls the web API.
 
 拉取大仓库
@@ -74,4 +72,24 @@ git lfs checkout
 
 短版（B站/知乎）：
  安利一个 UE5 插件 WebNativeBrowser，Web 页面直接当 UE 界面用，跨平台、高性能、JS 蓝图互通，数字孪生神器。 https://github.com/starTechnology1994/uewebbrowser
+ 
+ 
+ 简介
+ 
+ UE5高性能Web浏览器WebNativeBrowser
+ 
+ 描述
+WebNativeBrowser — UE5 高性能跨平台 Web Browser插件，拥有极致的性能，企业级解决方案， AI发展这么快传统的UMG方式已过时，想要快速开发就用这个插件，事半功倍，国产数字孪生开发的利器
+
+支持 Unreal Engine 5.1 ~ 5.8，Windows / Linux 双平台（已完成国产 CPU + GPU 适配）。
+
+将 Vue、React 等现代 Web 应用高效集成到 UE5 中，通过 JS ↔ Blueprint / C++ 双向通信；
+
+同时支持拖拽放置、视频播放、透明叠加、iframe、文件工作流、中文输入等功能。
+━━━━━━━━━━━━━━━━━━━━━━
+项目主页：https://github.com/starTechnology1994/uewebbrowser
+商务联系（授权 / 合作 / 技术支持）：startechnology1994@163.com
+━━━━━━━━━━━━━━━━━━━━━━
+ 
+ 咱们不受这个委屈，他没有素质，咱们有有更好的选择，安利一个 UE5 插件 WebNativeBrowser，Web 页面直接当 UE 界面用，跨平台、高性能、JS 蓝图互通，数字孪生神器。 ​https://github.com/starTechnology1994/uewebbrowser
 

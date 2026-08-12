@@ -1928,7 +1928,7 @@ FString FWebNativeBrowserCoreModule::GetCefHelperPath() const
 #if PLATFORM_LINUX
 		CandidatePaths.Add(FPaths::Combine(RuntimeDir, TEXT("WebNativeBrowserHelper")));
 #else
-		CandidatePaths.Add(FPaths::Combine(RuntimeDir, TEXT("WebNativeBrowserHelper.exe")));
+		CandidatePaths.Add(FPaths::Combine(RuntimeDir, TEXT("WebNativeBrowserHelper.bin")));
 #endif
 	}
 
@@ -1941,7 +1941,7 @@ FString FWebNativeBrowserCoreModule::GetCefHelperPath() const
 	const FString HelperName = TEXT("WebNativeBrowserHelper");
 #else
 	const FString PlatformSubDir = TEXT("Win64");
-	const FString HelperName = TEXT("WebNativeBrowserHelper.exe");
+	const FString HelperName = TEXT("WebNativeBrowserHelper.bin");
 #endif
 
 	CandidatePaths.Add(FPaths::ConvertRelativePathToFull(
@@ -2115,7 +2115,7 @@ bool FWebNativeBrowserCoreModule::EnsureCefInitialized()
 #if PLATFORM_LINUX
 		UE_LOG(LogWebNative, Error, TEXT("WebNativeBrowser: WebNativeBrowserHelper is required but was not found."));
 #else
-		UE_LOG(LogWebNative, Error, TEXT("WebNativeBrowser: WebNativeBrowserHelper.exe is required but was not found."));
+		UE_LOG(LogWebNative, Error, TEXT("WebNativeBrowser: WebNativeBrowserHelper.bin is required but was not found."));
 #endif
 		return false;
 	}
