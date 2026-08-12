@@ -72,8 +72,12 @@ function Invoke-GitPush {
     $maxRetry = 3
     for ($i = 1; $i -le $maxRetry; $i++) {
         Write-Host "  Push attempt $i / $maxRetry ..." -ForegroundColor Gray
+        $prevEAP = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
         $out = git push origin $Branch 2>&1
-        if ($LASTEXITCODE -eq 0) {
+        $pushExit = $LASTEXITCODE
+        $ErrorActionPreference = $prevEAP
+        if ($pushExit -eq 0) {
             Write-OK "Pushed: $Branch"
             return $true
         }
@@ -109,16 +113,26 @@ function Sync-OneVersion {
         Push-Location $GitHubDir
         try {
             # stash any local changes before switching
+            $prevEAP = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
             git stash --quiet 2>$null
+            $ErrorActionPreference = $prevEAP
             $env:GIT_LFS_SKIP_SMUDGE = "1"
+            $prevEAP = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
             git checkout -f $branch 2>&1 | Out-Null
-            if ($LASTEXITCODE -ne 0) {
+            $exit = $LASTEXITCODE
+            $ErrorActionPreference = $prevEAP
+            if ($exit -ne 0) {
                 Write-Err "Failed to checkout $branch"
                 return $false
             }
             # clean any unstaged / untracked leftovers (robocopy /MIR handles everything else)
+            $prevEAP = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
             git clean -fd 2>$null
             git reset --hard HEAD 2>$null
+            $ErrorActionPreference = $prevEAP
             Write-OK "Checked out: $branch (commit $(git rev-parse --short HEAD))"
         } finally {
             Pop-Location
@@ -149,8 +163,12 @@ function Sync-OneVersion {
 
             git add -A
             $commitMsg = "$Key`: $CommitPrefix"
+            $prevEAP = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
             git commit -m $commitMsg 2>&1 | Out-Null
-            if ($LASTEXITCODE -ne 0) {
+            $commitExit = $LASTEXITCODE
+            $ErrorActionPreference = $prevEAP
+            if ($commitExit -ne 0) {
                 Write-Err "Commit failed"
                 return $false
             }
