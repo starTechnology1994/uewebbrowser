@@ -6924,7 +6924,7 @@ bool SWebNativeBrowser::HandleTransparentScenePrimitiveButtonDown(
 	}
 
 	const FScenePrimitivePointerKey Key{
-		MouseEvent.GetUserIndex(),
+		static_cast<int32>(MouseEvent.GetUserIndex()),
 		static_cast<int32>(MouseEvent.GetPointerIndex()),
 		Button
 	};
@@ -6978,7 +6978,7 @@ bool SWebNativeBrowser::HandleTransparentScenePrimitiveButtonDown(
 void SWebNativeBrowser::HandleTransparentScenePrimitiveButtonUp(const FPointerEvent& MouseEvent)
 {
 	const FScenePrimitivePointerKey Key{
-		MouseEvent.GetUserIndex(),
+		static_cast<int32>(MouseEvent.GetUserIndex()),
 		static_cast<int32>(MouseEvent.GetPointerIndex()),
 		MouseEvent.GetEffectingButton()
 	};
@@ -7001,7 +7001,7 @@ void SWebNativeBrowser::HandleTransparentScenePrimitiveButtonUp(const FPointerEv
 void SWebNativeBrowser::ReleaseStaleTransparentSceneButtonBeforeDown(const FPointerEvent& MouseEvent)
 {
 	const FScenePrimitivePointerKey Key{
-		MouseEvent.GetUserIndex(),
+		static_cast<int32>(MouseEvent.GetUserIndex()),
 		static_cast<int32>(MouseEvent.GetPointerIndex()),
 		MouseEvent.GetEffectingButton()
 	};
@@ -7039,7 +7039,7 @@ bool SWebNativeBrowser::OwnsTransparentScenePrimitivePointer(const FPointerEvent
 bool SWebNativeBrowser::OwnsTransparentScenePrimitiveButton(const FPointerEvent& MouseEvent) const
 {
 	return TransparentSceneViewportRoutes.Contains(FScenePrimitivePointerKey{
-		MouseEvent.GetUserIndex(),
+		static_cast<int32>(MouseEvent.GetUserIndex()),
 		static_cast<int32>(MouseEvent.GetPointerIndex()),
 		MouseEvent.GetEffectingButton()
 	});
@@ -7048,7 +7048,7 @@ bool SWebNativeBrowser::OwnsTransparentScenePrimitiveButton(const FPointerEvent&
 bool SWebNativeBrowser::AddTransparentSceneViewportRoute(const FPointerEvent& MouseEvent)
 {
 	const FScenePrimitivePointerKey Key{
-		MouseEvent.GetUserIndex(),
+		static_cast<int32>(MouseEvent.GetUserIndex()),
 		static_cast<int32>(MouseEvent.GetPointerIndex()),
 		MouseEvent.GetEffectingButton()
 	};
@@ -8214,7 +8214,7 @@ FReply SWebNativeBrowser::OnMouseButtonUp(const FGeometry& MyGeometry, const FPo
 		BridgeKeepAlive = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
 	}
 	const FScenePrimitivePointerKey SceneRouteKey{
-		MouseEvent.GetUserIndex(),
+		static_cast<int32>(MouseEvent.GetUserIndex()),
 		static_cast<int32>(MouseEvent.GetPointerIndex()),
 		MouseEvent.GetEffectingButton()
 	};
