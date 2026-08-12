@@ -333,7 +333,7 @@ private:
 			const uint32 PointerHash = HashCombine(
 				::GetTypeHash(Key.UserIndex),
 				::GetTypeHash(Key.PointerIndex));
-			return HashCombine(PointerHash, ::GetTypeHash(Key.Button.GetFName()));
+			return HashCombine(PointerHash, GetTypeHash(Key.Button));
 		}
 	};
 
