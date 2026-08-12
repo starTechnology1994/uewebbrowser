@@ -99,13 +99,18 @@ set /a STEP+=1
 echo [%STEP%/%TOTAL%] Packaging Win64 ...
 echo.
 
+:: UAT Additional Cooker Options (e.g. DDC fallback for UE5.4+)
+set "COOKER_OPTS="
+if "%VER%" geq "54" set "COOKER_OPTS=-AdditionalCookerOptions=-ddc=InstalledNoZenLocalFallback"
+
 call "%UAT%" BuildCookRun ^
     -project="%PROJ%" ^
     -platform=Win64 ^
     -clientconfig=Development ^
     -build -cook -stage -pak -archive ^
     -archivedirectory="%ARCHIVE%" ^
-    -utf8output
+    -utf8output ^
+    %COOKER_OPTS%
 
 if %errorlevel% neq 0 (
     echo.
@@ -147,7 +152,8 @@ call "%UAT%" BuildCookRun ^
     -clientconfig=Development ^
     -build -cook -stage -pak -archive ^
     -archivedirectory="%ARCHIVE%" ^
-    -utf8output
+    -utf8output ^
+    %COOKER_OPTS%
 
 if %errorlevel% neq 0 (
     echo.
