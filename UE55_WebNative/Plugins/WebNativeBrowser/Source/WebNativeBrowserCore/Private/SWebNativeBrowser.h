@@ -15,6 +15,8 @@
 
 class FWebNativeBrowserRHIHelper;
 class FSlateTexture2DRHIRef;
+class APlayerController;
+class UPrimitiveComponent;
 struct FWebNativeAlphaTileResult;
 
 #if PLATFORM_LINUX
@@ -39,6 +41,7 @@ public:
 		, _AllowCpuRenderFallback(true)
 		, _AcceptsInput(true)
 		, _AutoFocusOnMouseDown(true)
+		, _Use3DWidgetComponentMode(false)
 		, _EnableMouseTransparency(false)
 		, _MouseTransparencyAlphaThreshold(0)
 		, _MouseTransparencyMaskBlockSize(1)
@@ -56,6 +59,7 @@ public:
 		SLATE_ARGUMENT(bool, AllowCpuRenderFallback)
 		SLATE_ARGUMENT(bool, AcceptsInput)
 		SLATE_ARGUMENT(bool, AutoFocusOnMouseDown)
+		SLATE_ARGUMENT(bool, Use3DWidgetComponentMode)
 		SLATE_ARGUMENT(bool, EnableMouseTransparency)
 		SLATE_ARGUMENT(int32, MouseTransparencyAlphaThreshold)
 		SLATE_ARGUMENT(int32, MouseTransparencyMaskBlockSize)
@@ -94,6 +98,8 @@ public:
 	virtual void SetAcceptsInput(bool bInAcceptsInput) override;
 	void SetSuspendPaint(bool bInSuspendPaint);
 	virtual void SetAutoFocusOnMouseDown(bool bInAutoFocusOnMouseDown) override;
+	virtual void SetUse3DWidgetComponentMode(bool bEnabled) override;
+	virtual void SetTransparentScenePrimitiveEvents(bool bEnabled, APlayerController* OwningPlayer) override;
 	virtual void SetMouseTransparency(bool bInEnableMouseTransparency, int32 InAlphaThreshold, int32 InMaskBlockSize = 1) override;
 	virtual void SetAutoResizeToWidget(bool bInAutoResizeToWidget) override;
 	void SetKeyboardShortcuts(bool bInKeyboardF5, bool bInCtrlScale);
@@ -108,8 +114,11 @@ public:
 	bool ForwardKeyUpFromInputPreProcessor(const FKeyEvent& InKeyEvent);
 	bool ForwardMouseButtonDownFromInputPreProcessor(const FPointerEvent& MouseEvent);
 	bool ForwardMouseButtonUpFromInputPreProcessor(const FPointerEvent& MouseEvent);
+	bool OwnsMouseButtonSequence(const FKey& Button) const;
 	bool ContainsScreenPosition(const FVector2D& ScreenPosition) const;
 	void RequestCpuRenderingFallback();
+	/** Internal input-preprocessor hook: restore a deferred PlayerController flag lease after all physical mouse buttons are up. */
+	void FlushDeferredTransparentScenePrimitivePlayerFlags();
 
 	/** UE应用失去焦点时(Alt+Tab等), 向活动浏览器实例注入清理事件释放所有按键状态 */
 	static void InjectInputResetToActiveBrowser();
@@ -153,6 +162,9 @@ public:
 
 	bool ShouldMouseEventPassThrough(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent, bool bRequireAccurateAlpha = false) const;
 
+	/** True when the owner explicitly configured this browser for a world-space UWidgetComponent. */
+	bool IsWidgetComponentMode() const { return bUse3DWidgetComponentMode; }
+
 private:
 #if PLATFORM_LINUX
 	// Allow the single-process bridge function to access FImpl.
@@ -182,6 +194,31 @@ private:
 	bool CopyAcceleratedFrame(const FWebNativeLinuxDmaBufFrame& Frame, int32 InWidth, int32 InHeight, TArray<FIntRect>&& DirtyRects, bool& bOutRetryLater);
 #endif
 	FIntPoint GetBrowserPoint(const FGeometry& MyGeometry, const FVector2D& ScreenPosition) const;
+	bool ShouldMousePositionPassThrough(const FGeometry& MyGeometry, const FVector2D& ScreenPosition, bool bRequireAccurateAlpha = false) const;
+	bool IsInputSequenceActive() const;
+	void ApplyPending3DWidgetComponentMode();
+	void Release3DWidgetPressedButtons();
+	bool CanDispatchTransparentScenePrimitiveEvents() const;
+	void TryActivateTransparentScenePrimitiveEventBridge();
+	void RestoreTransparentScenePrimitivePlayerFlags();
+	bool TryTraceScenePrimitive(const FVector2D& ScreenPosition, UPrimitiveComponent*& OutComponent) const;
+	void UpdateTransparentScenePrimitiveHover(const FGeometry& MyGeometry, const FVector2D& ScreenPosition, bool bTransparencyAlreadyConfirmed = false);
+	void TransitionTransparentScenePrimitiveHover(UPrimitiveComponent* NewComponent);
+	bool HandleTransparentScenePrimitiveButtonDown(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent);
+	void HandleTransparentScenePrimitiveButtonUp(const FPointerEvent& MouseEvent);
+	void ReleaseStaleTransparentSceneButtonBeforeDown(const FPointerEvent& MouseEvent);
+	bool OwnsTransparentScenePrimitivePointer(const FPointerEvent& MouseEvent) const;
+	bool OwnsTransparentScenePrimitiveButton(const FPointerEvent& MouseEvent) const;
+	bool AddTransparentSceneViewportRoute(const FPointerEvent& MouseEvent);
+	void ReleaseCompletedTransparentSceneViewportRoutes();
+	void BeginTransparentScenePrimitiveViewportRoute();
+	void EndTransparentScenePrimitiveViewportRoute();
+	void ReleaseCompletedTransparentScenePrimitiveButtons();
+	void ClearTransparentScenePrimitiveEventState(bool bDispatchBalancedEvents);
+	void DispatchTransparentScenePrimitiveHover(UPrimitiveComponent* PreviousComponent, UPrimitiveComponent* NewComponent);
+	void DispatchTransparentScenePrimitiveClicked(UPrimitiveComponent* Component, const FKey& Button);
+	void DispatchTransparentScenePrimitiveReleased(UPrimitiveComponent* Component, const FKey& Button);
+	void FlushDeferredTransparentScenePrimitiveClear();
 	void ResetHitTestAlphaCache();
 	void ResetHitTestAlphaCacheLocked();
 	void InvalidateAcceleratedHitTestAlpha(const TArray<FIntRect>& DirtyRects, const FIntPoint& SourceSize) const;
@@ -272,6 +309,53 @@ private:
 	mutable double LastGpuAlphaReadbackAttemptSeconds = 0.0;
 	bool bAcceptsInput = true;
 
+	// Explicit per-browser input mode. In 3D, FWidget3DHitTester owns pointer
+	// routing and the 2D fullscreen alpha pass-through path is disabled.
+	bool bUse3DWidgetComponentMode = false;
+	TOptional<bool> PendingUse3DWidgetComponentMode;
+	uint64 Use3DWidgetComponentModeConfigurationSerial = 0;
+
+	struct FScenePrimitivePointerKey
+	{
+		int32 UserIndex = 0;
+		int32 PointerIndex = 0;
+		FKey Button;
+
+		bool operator==(const FScenePrimitivePointerKey& Other) const
+		{
+			return UserIndex == Other.UserIndex
+				&& PointerIndex == Other.PointerIndex
+				&& Button == Other.Button;
+		}
+
+		friend uint32 GetTypeHash(const FScenePrimitivePointerKey& Key)
+		{
+			const uint32 PointerHash = HashCombine(
+				::GetTypeHash(Key.UserIndex),
+				::GetTypeHash(Key.PointerIndex));
+			return HashCombine(PointerHash, ::GetTypeHash(Key.Button.GetFName()));
+		}
+	};
+
+	bool bEnableTransparentScenePrimitiveEvents = false;
+	TWeakObjectPtr<APlayerController> TransparentScenePrimitivePlayer;
+	TWeakObjectPtr<APlayerController> TransparentScenePrimitiveLeasePlayer;
+	TWeakObjectPtr<UPrimitiveComponent> HoveredTransparentScenePrimitive;
+	TMap<FScenePrimitivePointerKey, TWeakObjectPtr<UPrimitiveComponent>> PressedTransparentScenePrimitives;
+	TSet<FScenePrimitivePointerKey> TransparentSceneViewportRoutes;
+	bool bOwnsTransparentScenePrimitivePlayerFlags = false;
+	bool bTransparentScenePrimitivePlayerFlagsRestorePending = false;
+	bool bTransparentScenePrimitiveConflictLogged = false;
+	bool bTransparentScenePrimitiveRouteLimitLogged = false;
+	bool bSavedEnableMouseOverEvents = false;
+	bool bSavedEnableClickEvents = false;
+	uint64 TransparentScenePrimitiveActivationFrame = 0;
+	uint64 TransparentScenePrimitiveConfigurationSerial = 0;
+	int32 TransparentScenePrimitiveDispatchDepth = 0;
+	int32 TransparentScenePrimitiveViewportRouteDepth = 0;
+	bool bTransparentScenePrimitiveClearPending = false;
+	bool bTransparentScenePrimitiveBalancedClearPending = false;
+
 	// These flags are read by CEF paint callbacks and written by the game
 	// thread (or by SetSuspendPaint), so they must never be plain bools.
 	// A missing Slate window deliberately means "active" for headless Linux
@@ -281,9 +365,12 @@ private:
 	TAtomic<bool> bWindowMinimized{ false };
 	TAtomic<bool> bBrowserClosing{ false };
 	bool bAppliedPaintSuspended = false; // Game-thread transition cache.
+	bool bSlateWidgetDestructing = false;
 
 	bool bAutoFocusOnMouseDown = true;
 	bool bEnableMouseTransparency = true;
+	uint64 AcceptsInputConfigurationSerial = 0;
+	uint64 MouseTransparencyConfigurationSerial = 0;
 	bool bAutoResizeToWidget = true;
 	bool bUseGpuAcceleratedRendering = true;
 	bool bAllowCpuRenderFallback = true;

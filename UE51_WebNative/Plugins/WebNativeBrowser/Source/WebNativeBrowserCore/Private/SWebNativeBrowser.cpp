@@ -15,12 +15,17 @@
 #include "WebNativeLog.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
+#include "Components/PrimitiveComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/GameViewportClient.h"
+#include "Engine/LocalPlayer.h"
 #include "Engine/Texture2D.h"
+#include "Engine/World.h"
+#include "GameFramework/PlayerController.h"
 #include "Framework/Application/IInputProcessor.h"
 #include "Framework/Application/SlateApplication.h"
 #include "GenericPlatform/GenericPlatformInput.h"
+#include "Misc/ScopeExit.h"
 #include "GenericPlatform/ITextInputMethodSystem.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
@@ -465,6 +470,14 @@ static bool WNBBuildLinuxBatchScriptChunks(
 }
 TWeakPtr<SWebNativeBrowser> GActiveWebView;
 TSharedPtr<IInputProcessor> GInputPreProcessor;
+// The bridge temporarily owns PlayerController-wide Primitive event flags.
+// Only one WebView may own that global policy at a time; a second opt-in view
+// waits until the active owner releases it instead of corrupting saved flags.
+static TWeakPtr<SWebNativeBrowser> GTransparentScenePrimitiveBridgeOwner;
+// A close/disable issued from an Actor Clicked callback must keep the click
+// suppression lease alive through the matching physical ButtonUp. Otherwise
+// PlayerController would dispatch a duplicate native Released event.
+static TSharedPtr<SWebNativeBrowser> GTransparentScenePrimitiveBridgeDrainOwner;
 
 // 追踪所有存活的 WebView 实例,用于窗口失焦时批量停止/恢复 CEF 渲染
 static TArray<TWeakPtr<SWebNativeBrowser>> GAllWebViews;
@@ -2302,6 +2315,11 @@ class FWebNativeBrowserInputPreProcessor final : public IInputProcessor
 public:
 	virtual void Tick(const float DeltaTime, FSlateApplication& SlateApp, TSharedRef<ICursor> Cursor) override
 	{
+		TSharedPtr<SWebNativeBrowser> DrainOwner = GTransparentScenePrimitiveBridgeDrainOwner;
+		if (DrainOwner.IsValid())
+		{
+			DrainOwner->FlushDeferredTransparentScenePrimitivePlayerFlags();
+		}
 	}
 
 	// Helper: transfer keyboard focus to the game viewport so WASD and other
@@ -2427,6 +2445,19 @@ public:
 					WebView->ForwardMouseButtonUpFromInputPreProcessor(MouseEvent);
 				}
 				return false;
+			}
+
+			// A web-owned Down must always receive its matching Up, even if the
+			// cursor moved onto a transparent pixel/overlay before Slate established
+			// capture. Re-evaluating alpha first can strand CEF's pressed state and
+			// break HTML sliders or drag operations.
+			if (WebView->OwnsMouseButtonSequence(MouseEvent.GetEffectingButton()))
+			{
+				if (WebView->ForwardMouseButtonUpFromInputPreProcessor(MouseEvent))
+				{
+					SlateApp.ReleaseAllPointerCapture();
+					return true;
+				}
 			}
 
 			if (WebView->ContainsScreenPosition(MouseEvent.GetScreenSpacePosition()))
@@ -2798,7 +2829,15 @@ struct SWebNativeBrowser::FImpl final
 	{
 		FString FinalURL = NormalizeURL(URL);
 		UE_LOG(LogWebNative, Log, TEXT("CEF LoadURL: %s"), *FinalURL);
-		SetCurrentPageURL(FinalURL);
+		{
+			FScopeLock Lock(&URLLock);
+			// InitialURL is the desired/pending URL. It is also consumed by
+			// OnAfterCreated when the browser finishes asynchronous creation.
+			// Keep it distinct from CurrentPageURL so a late OnAddressChange
+			// (e.g. the initial page still loading) cannot overwrite it.
+			InitialURL = FinalURL;
+			CurrentPageURL = FinalURL;
+		}
 		if (Browser && Browser->GetMainFrame())
 		{
 			Browser->GetMainFrame()->LoadURL(std::string(TCHAR_TO_UTF8(*FinalURL)));
@@ -2809,8 +2848,10 @@ struct SWebNativeBrowser::FImpl final
 
 	void SetCurrentPageURL(const FString& URL)
 	{
+		// Address change notifications (OnAddressChange) only track the actual
+		// page URL. They must NOT touch InitialURL, which remains the desired
+		// pending URL until OnAfterCreated consumes it.
 		FScopeLock Lock(&URLLock);
-		InitialURL = URL;
 		CurrentPageURL = URL;
 	}
 
@@ -4873,17 +4914,18 @@ if(f)f.style.width=d.percent+'%%';
 		// browser doesn't stay on the original URL passed to CreateBrowser.
 		{
 			FScopeLock Lock(&URLLock);
+			// Always apply the latest LoadURL request (if any). InitialURL is
+			// only written by LoadURL and never by OnAddressChange, so a
+			// non-empty value is the user's most recent desired URL. Do NOT
+			// skip navigation when it equals the current URL: during async
+			// creation the browser pointer and InitialURL can be observed in
+			// mismatched states, and re-applying the same URL is idempotent.
 			if (!InitialURL.IsEmpty() && Browser && Browser->GetMainFrame())
 			{
-				const std::string CurrentBrowserUrl = Browser->GetMainFrame()->GetURL();
 				const std::string DesiredUrl(TCHAR_TO_UTF8(*InitialURL));
-				if (CurrentBrowserUrl != DesiredUrl)
-				{
-					UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: OnAfterCreated navigating to queued URL='%s' (current='%s')"),
-						*InitialURL,
-						UTF8_TO_TCHAR(CurrentBrowserUrl.c_str()));
-					Browser->GetMainFrame()->LoadURL(DesiredUrl);
-				}
+				UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: OnAfterCreated applying desired URL='%s'"),
+					*InitialURL);
+				Browser->GetMainFrame()->LoadURL(DesiredUrl);
 			}
 		}
 
@@ -5890,6 +5932,8 @@ void SWebNativeBrowser::Construct(const FArguments& InArgs)
 
 SWebNativeBrowser::~SWebNativeBrowser()
 {
+	bSlateWidgetDestructing = true;
+	ClearTransparentScenePrimitiveEventState(false);
 	if (GActiveWebView.Pin().Get() == this)
 	{
 		GActiveWebView.Reset();
@@ -6022,11 +6066,18 @@ void SWebNativeBrowser::ToggleDevTools()
 
 void SWebNativeBrowser::CloseBrowser()
 {
-	// Flip the callback-visible state before waiting on DetachOwner. A paint
-	// callback that starts concurrently will return before touching a shared
-	// handle, CPU frame buffer, or widget-owned RHI resource.
+	TSharedPtr<SWebNativeBrowser> KeepAlive;
+	if (!bSlateWidgetDestructing)
+	{
+		KeepAlive = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
+	}
+	// Publish shutdown before balanced gameplay callbacks. Those callbacks may
+	// re-enter CloseBrowser; no nested dispatch is allowed to reactivate the
+	// PlayerController flag lease after this point.
 	bBrowserClosing.Store(true);
 	bSuspendPaint.Store(true);
+	ClearTransparentScenePrimitiveEventState(!bSlateWidgetDestructing && !IsEngineExitRequested());
+	RestoreTransparentScenePrimitivePlayerFlags();
 	CloseBrowserInstance();
 	// Explicit Close may leave the Slate widget alive. Drop stale alpha state
 	// and release a retained dense CPU mask after DetachOwner has waited out any
@@ -6260,7 +6311,25 @@ void SWebNativeBrowser::SetRenderOptions(bool bInUseGpuAcceleratedRendering, boo
 
 void SWebNativeBrowser::SetAcceptsInput(bool bInAcceptsInput)
 {
+	const uint64 RequestSerial = ++AcceptsInputConfigurationSerial;
+	TSharedPtr<SWebNativeBrowser> KeepAlive;
+	if (bAcceptsInput && !bInAcceptsInput)
+	{
+		KeepAlive = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
+		ClearTransparentScenePrimitiveEventState(!IsEngineExitRequested());
+		// A balanced Actor/Component callback may synchronously issue a newer
+		// input request. The latest request must own the final state.
+		if (RequestSerial != AcceptsInputConfigurationSerial)
+		{
+			return;
+		}
+		RestoreTransparentScenePrimitivePlayerFlags();
+	}
 	bAcceptsInput = bInAcceptsInput;
+	if (bAcceptsInput && bEnableTransparentScenePrimitiveEvents)
+	{
+		TransparentScenePrimitiveActivationFrame = GFrameCounter;
+	}
 #if WITH_WN
 	if (!bAcceptsInput && Impl)
 	{
@@ -6281,7 +6350,10 @@ void SWebNativeBrowser::SetAutoFocusOnMouseDown(bool bInAutoFocusOnMouseDown)
 
 bool SWebNativeBrowser::IsInputSequenceActive() const
 {
-	if (CapturedMouseButtonMask != 0 || HasMouseCapture())
+	if (CapturedMouseButtonMask != 0
+		|| PressedTransparentScenePrimitives.Num() != 0
+		|| TransparentSceneViewportRoutes.Num() != 0
+		|| HasMouseCapture())
 	{
 		return true;
 	}
@@ -6294,6 +6366,8 @@ bool SWebNativeBrowser::IsInputSequenceActive() const
 
 void SWebNativeBrowser::SetUse3DWidgetComponentMode(bool bEnabled)
 {
+	const uint64 RequestSerial = ++Use3DWidgetComponentModeConfigurationSerial;
+	TSharedPtr<SWebNativeBrowser> KeepAlive;
 	if (bUse3DWidgetComponentMode == bEnabled)
 	{
 		PendingUse3DWidgetComponentMode.Reset();
@@ -6310,14 +6384,20 @@ void SWebNativeBrowser::SetUse3DWidgetComponentMode(bool bEnabled)
 	}
 
 	PendingUse3DWidgetComponentMode.Reset();
-	bUse3DWidgetComponentMode = bEnabled;
-	if (bEnabled && bOwns2DMousePassThroughVisibility)
+	if (bEnabled)
 	{
-		if (GetVisibility() == EVisibility::SelfHitTestInvisible)
+		KeepAlive = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
+		ClearTransparentScenePrimitiveEventState(!IsEngineExitRequested());
+		if (RequestSerial != Use3DWidgetComponentModeConfigurationSerial)
 		{
-			SetVisibility(EVisibility::Visible);
+			return;
 		}
-		bOwns2DMousePassThroughVisibility = false;
+		RestoreTransparentScenePrimitivePlayerFlags();
+	}
+	bUse3DWidgetComponentMode = bEnabled;
+	if (!bEnabled && bEnableTransparentScenePrimitiveEvents)
+	{
+		TransparentScenePrimitiveActivationFrame = GFrameCounter;
 	}
 	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: 3D WidgetComponent input mode %s."), bEnabled ? TEXT("enabled") : TEXT("disabled"));
 }
@@ -6329,21 +6409,62 @@ void SWebNativeBrowser::ApplyPending3DWidgetComponentMode()
 		return;
 	}
 
+	const uint64 RequestSerial = Use3DWidgetComponentModeConfigurationSerial;
 	const bool bEnabled = PendingUse3DWidgetComponentMode.GetValue();
 	PendingUse3DWidgetComponentMode.Reset();
 	if (bUse3DWidgetComponentMode != bEnabled)
 	{
-		bUse3DWidgetComponentMode = bEnabled;
-		if (bEnabled && bOwns2DMousePassThroughVisibility)
+		if (bEnabled)
 		{
-			if (GetVisibility() == EVisibility::SelfHitTestInvisible)
+			ClearTransparentScenePrimitiveEventState(!IsEngineExitRequested());
+			if (RequestSerial != Use3DWidgetComponentModeConfigurationSerial)
 			{
-				SetVisibility(EVisibility::Visible);
+				return;
 			}
-			bOwns2DMousePassThroughVisibility = false;
+			RestoreTransparentScenePrimitivePlayerFlags();
+		}
+		bUse3DWidgetComponentMode = bEnabled;
+		if (!bEnabled && bEnableTransparentScenePrimitiveEvents)
+		{
+			TransparentScenePrimitiveActivationFrame = GFrameCounter;
 		}
 		UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: deferred 3D WidgetComponent input mode %s."), bEnabled ? TEXT("enabled") : TEXT("disabled"));
 	}
+}
+
+void SWebNativeBrowser::SetTransparentScenePrimitiveEvents(bool bEnabled, APlayerController* OwningPlayer)
+{
+	TSharedRef<SWebNativeBrowser> KeepAlive = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
+	const uint64 RequestSerial = ++TransparentScenePrimitiveConfigurationSerial;
+	APlayerController* EffectivePlayer = bEnabled ? OwningPlayer : nullptr;
+	const bool bPlayerChanged = TransparentScenePrimitivePlayer.Get() != EffectivePlayer;
+	if (bEnableTransparentScenePrimitiveEvents == bEnabled && !bPlayerChanged)
+	{
+		return;
+	}
+
+	// The previous PlayerController owns the balanced Begin/End and
+	// Clicked/Released pairs. Clear those pairs before changing owners.
+	ClearTransparentScenePrimitiveEventState(!IsEngineExitRequested());
+	// A gameplay callback can synchronously issue a newer enable/disable
+	// request. The newest request owns the final state.
+	if (RequestSerial != TransparentScenePrimitiveConfigurationSerial)
+	{
+		return;
+	}
+	RestoreTransparentScenePrimitivePlayerFlags();
+	bEnableTransparentScenePrimitiveEvents = bEnabled;
+	TransparentScenePrimitivePlayer = EffectivePlayer;
+	TransparentScenePrimitiveActivationFrame = GFrameCounter;
+	bTransparentScenePrimitiveConflictLogged = false;
+
+	// The bridge deliberately keeps the WebView in Slate's hit path. The
+	// existing transparent mouse handlers still forward input to SViewport,
+	// while this bridge supplies only the scene Primitive callbacks.
+	UE_LOG(LogWebNative, Display,
+		TEXT("WebNativeBrowser: transparent scene Primitive event bridge %s (player=%s)."),
+		bEnabled ? TEXT("enabled") : TEXT("disabled"),
+		*GetNameSafe(EffectivePlayer));
 }
 
 void SWebNativeBrowser::Release3DWidgetPressedButtons()
@@ -6378,16 +6499,720 @@ void SWebNativeBrowser::Release3DWidgetPressedButtons()
 	CapturedMouseButtonMask = 0;
 }
 
+bool SWebNativeBrowser::CanDispatchTransparentScenePrimitiveEvents() const
+{
+	APlayerController* PlayerController = TransparentScenePrimitivePlayer.Get();
+	UWorld* World = PlayerController ? PlayerController->GetWorld() : nullptr;
+	const TSharedPtr<SWebNativeBrowser> LeaseOwner = GTransparentScenePrimitiveBridgeOwner.Pin();
+	return bEnableTransparentScenePrimitiveEvents
+		&& bOwnsTransparentScenePrimitivePlayerFlags
+		&& LeaseOwner.Get() == this
+		&& TransparentScenePrimitiveLeasePlayer.Get() == PlayerController
+		&& bEnableMouseTransparency
+		&& bAcceptsInput
+		&& !bUse3DWidgetComponentMode
+		&& !bBrowserClosing.Load()
+		&& !ShouldDropPaintCallbacks()
+		&& IsValid(PlayerController)
+		&& PlayerController->IsLocalController()
+		&& World
+		&& !World->bIsTearingDown
+		&& !IsEngineExitRequested();
+}
+
+void SWebNativeBrowser::TryActivateTransparentScenePrimitiveEventBridge()
+{
+	APlayerController* PlayerController = TransparentScenePrimitivePlayer.Get();
+	UWorld* World = PlayerController ? PlayerController->GetWorld() : nullptr;
+	const bool bCanOwnPlayerFlags = bEnableTransparentScenePrimitiveEvents
+		&& bEnableMouseTransparency
+		&& bAcceptsInput
+		&& !bUse3DWidgetComponentMode
+		&& !bSlateWidgetDestructing
+		&& !bBrowserClosing.Load()
+		&& !ShouldDropPaintCallbacks()
+		&& !IsEngineExitRequested()
+		&& IsValid(PlayerController)
+		&& PlayerController->IsLocalController()
+		&& World
+		&& !World->bIsTearingDown;
+	if (!bCanOwnPlayerFlags)
+	{
+		if (bEnableTransparentScenePrimitiveEvents && !bTransparentScenePrimitiveConflictLogged)
+		{
+			// One-shot activation diagnosis. If the Blueprint switch appears
+			// to do nothing, this log names the exact gate that blocks the
+			// bridge (usually an invalid OwningPlayer or a stale "Use 3D
+			// Widget Component Mode" checkbox).
+			bTransparentScenePrimitiveConflictLogged = true;
+			UE_LOG(LogWebNative, Warning,
+				TEXT("WebNativeBrowser: transparent scene Primitive bridge cannot activate: mouseTransparency=%d acceptsInput=%d use3DWidgetComponent=%d destructing=%d closing=%d dropPaintCallbacks=%d engineExit=%d validOwningPlayer=%d localPlayer=%d worldOk=%d (player=%s)"),
+				bEnableMouseTransparency ? 1 : 0,
+				bAcceptsInput ? 1 : 0,
+				bUse3DWidgetComponentMode ? 1 : 0,
+				bSlateWidgetDestructing ? 1 : 0,
+				bBrowserClosing.Load() ? 1 : 0,
+				ShouldDropPaintCallbacks() ? 1 : 0,
+				IsEngineExitRequested() ? 1 : 0,
+				IsValid(PlayerController) ? 1 : 0,
+				(PlayerController && PlayerController->IsLocalController()) ? 1 : 0,
+				(World && !World->bIsTearingDown) ? 1 : 0,
+				*GetNameSafe(PlayerController));
+		}
+		if (bOwnsTransparentScenePrimitivePlayerFlags)
+		{
+			RestoreTransparentScenePrimitivePlayerFlags();
+			TransparentScenePrimitiveActivationFrame = GFrameCounter;
+		}
+		return;
+	}
+
+	if (bOwnsTransparentScenePrimitivePlayerFlags
+		&& TransparentScenePrimitiveLeasePlayer.Get() != PlayerController)
+	{
+		// A player change cannot reuse the previous controller's flag snapshot.
+		// Drain/restore that lease first, then a later Tick may activate the new one.
+		RestoreTransparentScenePrimitivePlayerFlags();
+		return;
+	}
+
+	if (bOwnsTransparentScenePrimitivePlayerFlags)
+	{
+		bTransparentScenePrimitivePlayerFlagsRestorePending = false;
+		if (GTransparentScenePrimitiveBridgeDrainOwner.Get() == this)
+		{
+			GTransparentScenePrimitiveBridgeDrainOwner.Reset();
+		}
+		// The bridge is the sole Primitive-event dispatcher while active.
+		// PlayerInput/Enhanced Input still run through SViewport; only the
+		// PlayerController's duplicate Primitive/HUD dispatch is suppressed.
+		PlayerController->bEnableMouseOverEvents = false;
+		PlayerController->bEnableClickEvents = false;
+		return;
+	}
+
+	if (GFrameCounter <= TransparentScenePrimitiveActivationFrame)
+	{
+		return;
+	}
+	// Never take ownership halfway through an existing mouse sequence. Doing so
+	// could suppress the native Up for a Down that PlayerController already saw.
+	if (!FSlateApplication::IsInitialized()
+		|| !FSlateApplication::Get().IsActive()
+		|| FSlateApplication::Get().GetPressedMouseButtons().Num() > 0
+		|| IsInputSequenceActive())
+	{
+		return;
+	}
+
+	const TSharedPtr<SWebNativeBrowser> ExistingOwner = GTransparentScenePrimitiveBridgeOwner.Pin();
+	if (ExistingOwner.IsValid() && ExistingOwner.Get() != this)
+	{
+		if (!bTransparentScenePrimitiveConflictLogged)
+		{
+			bTransparentScenePrimitiveConflictLogged = true;
+			UE_LOG(LogWebNative, Warning,
+				TEXT("WebNativeBrowser: transparent scene Primitive bridge is already owned by another WebView; this instance will wait."));
+		}
+		return;
+	}
+
+	// Wait at least one full frame after enabling. With the WebView restored to
+	// Visible, this gives PlayerController an opportunity to retire a stale
+	// native CurrentClickablePrimitive before the bridge becomes authoritative.
+	bSavedEnableMouseOverEvents = PlayerController->bEnableMouseOverEvents;
+	bSavedEnableClickEvents = PlayerController->bEnableClickEvents;
+	PlayerController->bEnableMouseOverEvents = false;
+	PlayerController->bEnableClickEvents = false;
+	bOwnsTransparentScenePrimitivePlayerFlags = true;
+	TransparentScenePrimitiveLeasePlayer = PlayerController;
+	bTransparentScenePrimitivePlayerFlagsRestorePending = false;
+	bTransparentScenePrimitiveConflictLogged = false;
+	GTransparentScenePrimitiveBridgeOwner = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
+}
+
+void SWebNativeBrowser::RestoreTransparentScenePrimitivePlayerFlags()
+{
+	if (!bOwnsTransparentScenePrimitivePlayerFlags)
+	{
+		bTransparentScenePrimitivePlayerFlagsRestorePending = false;
+		if (!bSlateWidgetDestructing && GTransparentScenePrimitiveBridgeDrainOwner.Get() == this)
+		{
+			GTransparentScenePrimitiveBridgeDrainOwner.Reset();
+		}
+		return;
+	}
+
+	// When disable/close is requested from a Clicked callback, Slate has already
+	// registered the physical Down but SViewport has not processed it yet. Keep
+	// native click dispatch suppressed through the matching ButtonUp to prevent
+	// a duplicate Clicked/Released pair. The always-on input preprocessor drains
+	// this lease even if the UMG widget becomes Hidden or is removed.
+	const bool bPhysicalButtonStillDown = FSlateApplication::IsInitialized()
+		&& FSlateApplication::Get().IsActive()
+		&& FSlateApplication::Get().GetPressedMouseButtons().Num() > 0;
+	if (!bSlateWidgetDestructing
+		&& !IsEngineExitRequested()
+		&& (TransparentScenePrimitiveViewportRouteDepth > 0
+			|| bPhysicalButtonStillDown
+			|| TransparentSceneViewportRoutes.Num() > 0))
+	{
+		bTransparentScenePrimitivePlayerFlagsRestorePending = true;
+		GTransparentScenePrimitiveBridgeDrainOwner = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
+		return;
+	}
+
+	if (APlayerController* PlayerController = TransparentScenePrimitiveLeasePlayer.Get())
+	{
+		PlayerController->bEnableMouseOverEvents = bSavedEnableMouseOverEvents;
+		PlayerController->bEnableClickEvents = bSavedEnableClickEvents;
+	}
+
+	bOwnsTransparentScenePrimitivePlayerFlags = false;
+	bTransparentScenePrimitivePlayerFlagsRestorePending = false;
+	TransparentScenePrimitiveLeasePlayer.Reset();
+	bSavedEnableMouseOverEvents = false;
+	bSavedEnableClickEvents = false;
+
+	const TSharedPtr<SWebNativeBrowser> LeaseOwner = GTransparentScenePrimitiveBridgeOwner.Pin();
+	if (LeaseOwner.Get() == this)
+	{
+		GTransparentScenePrimitiveBridgeOwner.Reset();
+	}
+	// During static shutdown this object's destructor may itself be running as
+	// the global strong drain owner releases its last reference. Do not reset
+	// that same TSharedPtr re-entrantly; its destructor will finish the release.
+	if (!bSlateWidgetDestructing && GTransparentScenePrimitiveBridgeDrainOwner.Get() == this)
+	{
+		GTransparentScenePrimitiveBridgeDrainOwner.Reset();
+	}
+}
+
+void SWebNativeBrowser::FlushDeferredTransparentScenePrimitivePlayerFlags()
+{
+	if (TransparentScenePrimitiveViewportRouteDepth > 0)
+	{
+		return;
+	}
+
+	// This function is also driven by the always-on input preprocessor after
+	// Slate input. It must retire route/callback owners even when the widget was
+	// removed or hidden and therefore no longer receives Tick or ButtonUp.
+	ReleaseCompletedTransparentSceneViewportRoutes();
+	ReleaseCompletedTransparentScenePrimitiveButtons();
+	if (!bTransparentScenePrimitivePlayerFlagsRestorePending)
+	{
+		return;
+	}
+
+	const bool bPhysicalButtonStillDown = FSlateApplication::IsInitialized()
+		&& FSlateApplication::Get().IsActive()
+		&& FSlateApplication::Get().GetPressedMouseButtons().Num() > 0;
+	if (!bPhysicalButtonStillDown && TransparentSceneViewportRoutes.Num() == 0)
+	{
+		RestoreTransparentScenePrimitivePlayerFlags();
+	}
+}
+
+bool SWebNativeBrowser::TryTraceScenePrimitive(const FVector2D& ScreenPosition, UPrimitiveComponent*& OutComponent) const
+{
+	OutComponent = nullptr;
+	APlayerController* PlayerController = TransparentScenePrimitivePlayer.Get();
+	if (!CanDispatchTransparentScenePrimitiveEvents() || !PlayerController)
+	{
+		return false;
+	}
+
+	ULocalPlayer* LocalPlayer = PlayerController->GetLocalPlayer();
+	UGameViewportClient* ViewportClient = LocalPlayer ? LocalPlayer->ViewportClient : nullptr;
+	TSharedPtr<SViewport> ViewportWidget = ViewportClient ? ViewportClient->GetGameViewportWidget() : nullptr;
+	if (!ViewportWidget.IsValid())
+	{
+		return false;
+	}
+
+	const FGeometry& ViewportGeometry = ViewportWidget->GetCachedGeometry();
+	if (!ViewportGeometry.IsUnderLocation(ScreenPosition))
+	{
+		return false;
+	}
+
+	const FVector2D ViewportLocalSize = ViewportGeometry.GetLocalSize();
+	const FIntPoint ViewportPixelSize = ViewportClient->Viewport
+		? ViewportClient->Viewport->GetSizeXY()
+		: FIntPoint::ZeroValue;
+	if (ViewportLocalSize.X <= 0.0f
+		|| ViewportLocalSize.Y <= 0.0f
+		|| ViewportPixelSize.X <= 0
+		|| ViewportPixelSize.Y <= 0)
+	{
+		return false;
+	}
+
+	// GetHitResultAtScreenPosition expects physical pixels relative to the
+	// game viewport. Deriving the non-uniform scale from the real FViewport
+	// size matches UE5.8's GetViewportLocalToPixelScale and remains correct on
+	// UE5.1-5.7, PIE scaled viewports and non-1:1 render resolutions.
+	const FVector2D LocalPosition = ViewportGeometry.AbsoluteToLocal(ScreenPosition);
+	const FVector2D ViewportPosition(
+		LocalPosition.X * static_cast<double>(ViewportPixelSize.X) / ViewportLocalSize.X,
+		LocalPosition.Y * static_cast<double>(ViewportPixelSize.Y) / ViewportLocalSize.Y);
+	FHitResult HitResult;
+	if (!PlayerController->GetHitResultAtScreenPosition(
+		ViewportPosition,
+		PlayerController->CurrentClickTraceChannel,
+		true,
+		HitResult))
+	{
+		return false;
+	}
+
+	OutComponent = HitResult.Component.Get();
+	return IsValid(OutComponent);
+}
+
+void SWebNativeBrowser::FlushDeferredTransparentScenePrimitiveClear()
+{
+	if (TransparentScenePrimitiveDispatchDepth != 0 || !bTransparentScenePrimitiveClearPending)
+	{
+		return;
+	}
+
+	const bool bDispatchBalancedEvents = bTransparentScenePrimitiveBalancedClearPending;
+	bTransparentScenePrimitiveClearPending = false;
+	bTransparentScenePrimitiveBalancedClearPending = false;
+	ClearTransparentScenePrimitiveEventState(bDispatchBalancedEvents);
+}
+
+void SWebNativeBrowser::DispatchTransparentScenePrimitiveHover(
+	UPrimitiveComponent* PreviousComponent,
+	UPrimitiveComponent* NewComponent)
+{
+	TSharedRef<SWebNativeBrowser> KeepAlive = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
+	++TransparentScenePrimitiveDispatchDepth;
+	UPrimitiveComponent::DispatchMouseOverEvents(PreviousComponent, NewComponent);
+	--TransparentScenePrimitiveDispatchDepth;
+	TryActivateTransparentScenePrimitiveEventBridge();
+	FlushDeferredTransparentScenePrimitiveClear();
+}
+
+void SWebNativeBrowser::DispatchTransparentScenePrimitiveClicked(UPrimitiveComponent* Component, const FKey& Button)
+{
+	if (!IsValid(Component))
+	{
+		return;
+	}
+
+	TSharedRef<SWebNativeBrowser> KeepAlive = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
+	++TransparentScenePrimitiveDispatchDepth;
+	Component->DispatchOnClicked(Button);
+	--TransparentScenePrimitiveDispatchDepth;
+	TryActivateTransparentScenePrimitiveEventBridge();
+	FlushDeferredTransparentScenePrimitiveClear();
+}
+
+void SWebNativeBrowser::DispatchTransparentScenePrimitiveReleased(UPrimitiveComponent* Component, const FKey& Button)
+{
+	if (!IsValid(Component))
+	{
+		return;
+	}
+
+	TSharedRef<SWebNativeBrowser> KeepAlive = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
+	++TransparentScenePrimitiveDispatchDepth;
+	Component->DispatchOnReleased(Button);
+	--TransparentScenePrimitiveDispatchDepth;
+	TryActivateTransparentScenePrimitiveEventBridge();
+	FlushDeferredTransparentScenePrimitiveClear();
+}
+
+void SWebNativeBrowser::TransitionTransparentScenePrimitiveHover(UPrimitiveComponent* NewComponent)
+{
+	UPrimitiveComponent* PreviousComponent = HoveredTransparentScenePrimitive.Get();
+	if (PreviousComponent == NewComponent)
+	{
+		return;
+	}
+
+	// Store the new state before invoking gameplay callbacks. A Blueprint
+	// callback may synchronously disable/remove/close this WebView.
+	HoveredTransparentScenePrimitive = NewComponent;
+	APlayerController* PlayerController = TransparentScenePrimitivePlayer.Get();
+	UWorld* World = PlayerController ? PlayerController->GetWorld() : nullptr;
+	if (IsValid(PlayerController) && World && !World->bIsTearingDown && !IsEngineExitRequested())
+	{
+		DispatchTransparentScenePrimitiveHover(PreviousComponent, NewComponent);
+	}
+}
+
+void SWebNativeBrowser::UpdateTransparentScenePrimitiveHover(
+	const FGeometry& MyGeometry,
+	const FVector2D& ScreenPosition,
+	bool bTransparencyAlreadyConfirmed)
+{
+	APlayerController* PlayerController = TransparentScenePrimitivePlayer.Get();
+	if (!CanDispatchTransparentScenePrimitiveEvents()
+		|| !PlayerController
+		|| !MyGeometry.IsUnderLocation(ScreenPosition)
+		|| HasOverlayWidgetAtPosition(StaticCastSharedRef<SWebNativeBrowser>(AsShared()), ScreenPosition))
+	{
+		TransitionTransparentScenePrimitiveHover(nullptr);
+		return;
+	}
+
+	if (!bTransparencyAlreadyConfirmed)
+	{
+		// Alpha-confirmation path (per-Tick). Treat the alpha as a three-state
+		// signal: transparent, opaque or unknown. A GPU tile miss means the
+		// async prefetch is still filling the tile, so the alpha is unknown.
+		// Unknown must keep the previous hover state instead of ending it,
+		// otherwise fast cursor motion across tile boundaries inside a Cube
+		// would ping-pong End/Begin Cursor Over on every tile miss.
+		const FIntPoint BrowserPoint = GetBrowserPoint(MyGeometry, ScreenPosition);
+		uint8 AcceleratedAlpha = 255;
+		if (ReadAcceleratedHitTestAlpha(BrowserPoint, AcceleratedAlpha, true, false))
+		{
+			if (AcceleratedAlpha > MouseTransparencyAlphaThreshold)
+			{
+				TransitionTransparentScenePrimitiveHover(nullptr);
+				return;
+			}
+		}
+		else
+		{
+			// The dense CPU mask remains authoritative only before the first
+			// GPU tile readback completes. Only a confirmed opaque pixel may
+			// end the hover; anything unknown sticks to the previous state.
+			FScopeLock Lock(&HitTestAlphaLock);
+			if (bHitTestAlphaUsesGpu
+				|| HitTestAlpha.Num() == 0
+				|| HitTestAlphaSize.X <= 0
+				|| HitTestAlphaSize.Y <= 0)
+			{
+				return;
+			}
+			const int32 BlockSize = FMath::Max(1, CachedHitTestAlphaBlockSize);
+			const int32 X = FMath::Clamp(BrowserPoint.X / BlockSize, 0, HitTestAlphaSize.X - 1);
+			const int32 Y = FMath::Clamp(BrowserPoint.Y / BlockSize, 0, HitTestAlphaSize.Y - 1);
+			const uint8 CpuAlpha = HitTestAlpha[Y * HitTestAlphaSize.X + X];
+			if (CpuAlpha > MouseTransparencyAlphaThreshold)
+			{
+				TransitionTransparentScenePrimitiveHover(nullptr);
+				return;
+			}
+		}
+	}
+
+	UPrimitiveComponent* NewComponent = nullptr;
+	TryTraceScenePrimitive(ScreenPosition, NewComponent);
+	TransitionTransparentScenePrimitiveHover(NewComponent);
+}
+
+bool SWebNativeBrowser::HandleTransparentScenePrimitiveButtonDown(
+	const FGeometry& MyGeometry,
+	const FPointerEvent& MouseEvent)
+{
+	APlayerController* PlayerController = TransparentScenePrimitivePlayer.Get();
+	const FKey Button = MouseEvent.GetEffectingButton();
+	if (MouseEvent.IsTouchEvent()
+		|| !CanDispatchTransparentScenePrimitiveEvents()
+		|| !PlayerController
+		|| (!PlayerController->ClickEventKeys.Contains(Button)
+			&& !PlayerController->ClickEventKeys.Contains(EKeys::AnyKey)))
+	{
+		return false;
+	}
+
+	const FScenePrimitivePointerKey Key{
+		MouseEvent.GetUserIndex(),
+		static_cast<int32>(MouseEvent.GetPointerIndex()),
+		Button
+	};
+	TWeakObjectPtr<UPrimitiveComponent> PreviousPressOwner;
+	if (PressedTransparentScenePrimitives.RemoveAndCopyValue(Key, PreviousPressOwner))
+	{
+		// A Viewport capture may consume the physical Up before SWeb sees it.
+		// Complete that stale cycle before accepting a DoubleClick/next Down in
+		// the same Slate input batch.
+		DispatchTransparentScenePrimitiveReleased(PreviousPressOwner.Get(), Button);
+		PlayerController = TransparentScenePrimitivePlayer.Get();
+		if (!CanDispatchTransparentScenePrimitiveEvents()
+			|| !PlayerController
+			|| (!PlayerController->ClickEventKeys.Contains(Button)
+				&& !PlayerController->ClickEventKeys.Contains(EKeys::AnyKey)))
+		{
+			return false;
+		}
+	}
+
+	// The caller has already confirmed the current Web pixel is transparent.
+	// Refresh synchronously so the first click does not depend on a previous
+	// PlayerController hover tick.
+	UpdateTransparentScenePrimitiveHover(MyGeometry, MouseEvent.GetScreenSpacePosition(), true);
+	UPrimitiveComponent* ClickedComponent = HoveredTransparentScenePrimitive.Get();
+	if (!IsValid(ClickedComponent))
+	{
+		return false;
+	}
+	constexpr int32 MaxTransparentScenePrimitiveRoutes = 64;
+	if (PressedTransparentScenePrimitives.Num() >= MaxTransparentScenePrimitiveRoutes)
+	{
+		if (!bTransparentScenePrimitiveRouteLimitLogged)
+		{
+			bTransparentScenePrimitiveRouteLimitLogged = true;
+			UE_LOG(LogWebNative, Warning,
+				TEXT("WebNativeBrowser: transparent scene Primitive route limit (%d) reached; ignoring additional pointer Down."),
+				MaxTransparentScenePrimitiveRoutes);
+		}
+		return false;
+	}
+	bTransparentScenePrimitiveRouteLimitLogged = false;
+
+	// Save the Down owner before dispatch. Released is paired with this exact
+	// component even if the cursor moves to another object before ButtonUp.
+	PressedTransparentScenePrimitives.Add(Key, ClickedComponent);
+	DispatchTransparentScenePrimitiveClicked(ClickedComponent, Button);
+	return true;
+}
+
+void SWebNativeBrowser::HandleTransparentScenePrimitiveButtonUp(const FPointerEvent& MouseEvent)
+{
+	const FScenePrimitivePointerKey Key{
+		MouseEvent.GetUserIndex(),
+		static_cast<int32>(MouseEvent.GetPointerIndex()),
+		MouseEvent.GetEffectingButton()
+	};
+	TWeakObjectPtr<UPrimitiveComponent> ReleasedComponent;
+	if (!PressedTransparentScenePrimitives.RemoveAndCopyValue(Key, ReleasedComponent))
+	{
+		return;
+	}
+
+	// Remove the owner before broadcasting to make re-entrant disable/close
+	// calls idempotent.
+	UPrimitiveComponent* Component = ReleasedComponent.Get();
+	UWorld* World = Component ? Component->GetWorld() : nullptr;
+	if (IsValid(Component) && World && !World->bIsTearingDown && !IsEngineExitRequested())
+	{
+		DispatchTransparentScenePrimitiveReleased(Component, Key.Button);
+	}
+}
+
+void SWebNativeBrowser::ReleaseStaleTransparentSceneButtonBeforeDown(const FPointerEvent& MouseEvent)
+{
+	const FScenePrimitivePointerKey Key{
+		MouseEvent.GetUserIndex(),
+		static_cast<int32>(MouseEvent.GetPointerIndex()),
+		MouseEvent.GetEffectingButton()
+	};
+	// A captured SViewport can consume Up without calling this SWidget. If a
+	// second Down/DoubleClick for the same key arrives before the next Tick,
+	// retire the previous physical and Primitive owners before classifying the
+	// new pixel. Otherwise a stale transparent route could force an opaque HTML
+	// control into the scene and swallow its new Down.
+	TransparentSceneViewportRoutes.Remove(Key);
+	TWeakObjectPtr<UPrimitiveComponent> PreviousPressOwner;
+	if (PressedTransparentScenePrimitives.RemoveAndCopyValue(Key, PreviousPressOwner))
+	{
+		UPrimitiveComponent* Component = PreviousPressOwner.Get();
+		UWorld* World = Component ? Component->GetWorld() : nullptr;
+		if (IsValid(Component) && World && !World->bIsTearingDown && !IsEngineExitRequested())
+		{
+			DispatchTransparentScenePrimitiveReleased(Component, Key.Button);
+		}
+	}
+}
+
+bool SWebNativeBrowser::OwnsTransparentScenePrimitivePointer(const FPointerEvent& MouseEvent) const
+{
+	for (const FScenePrimitivePointerKey& Route : TransparentSceneViewportRoutes)
+	{
+		if (Route.UserIndex == MouseEvent.GetUserIndex()
+			&& Route.PointerIndex == static_cast<int32>(MouseEvent.GetPointerIndex()))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+bool SWebNativeBrowser::OwnsTransparentScenePrimitiveButton(const FPointerEvent& MouseEvent) const
+{
+	return TransparentSceneViewportRoutes.Contains(FScenePrimitivePointerKey{
+		MouseEvent.GetUserIndex(),
+		static_cast<int32>(MouseEvent.GetPointerIndex()),
+		MouseEvent.GetEffectingButton()
+	});
+}
+
+bool SWebNativeBrowser::AddTransparentSceneViewportRoute(const FPointerEvent& MouseEvent)
+{
+	const FScenePrimitivePointerKey Key{
+		MouseEvent.GetUserIndex(),
+		static_cast<int32>(MouseEvent.GetPointerIndex()),
+		MouseEvent.GetEffectingButton()
+	};
+	if (TransparentSceneViewportRoutes.Contains(Key))
+	{
+		return true;
+	}
+
+	constexpr int32 MaxTransparentSceneViewportRoutes = 64;
+	if (TransparentSceneViewportRoutes.Num() >= MaxTransparentSceneViewportRoutes)
+	{
+		if (!bTransparentScenePrimitiveRouteLimitLogged)
+		{
+			bTransparentScenePrimitiveRouteLimitLogged = true;
+			UE_LOG(LogWebNative, Warning,
+				TEXT("WebNativeBrowser: transparent scene viewport route limit (%d) reached; ignoring additional pointer Down."),
+				MaxTransparentSceneViewportRoutes);
+		}
+		return false;
+	}
+
+	TransparentSceneViewportRoutes.Add(Key);
+	bTransparentScenePrimitiveRouteLimitLogged = false;
+	return true;
+}
+
+void SWebNativeBrowser::ReleaseCompletedTransparentSceneViewportRoutes()
+{
+	if (TransparentSceneViewportRoutes.Num() == 0 || !FSlateApplication::IsInitialized())
+	{
+		return;
+	}
+
+	const TSet<FKey>& PressedButtons = FSlateApplication::Get().GetPressedMouseButtons();
+	for (auto It = TransparentSceneViewportRoutes.CreateIterator(); It; ++It)
+	{
+		if (!PressedButtons.Contains(It->Button))
+		{
+			It.RemoveCurrent();
+		}
+	}
+}
+
+void SWebNativeBrowser::BeginTransparentScenePrimitiveViewportRoute()
+{
+	++TransparentScenePrimitiveViewportRouteDepth;
+}
+
+void SWebNativeBrowser::EndTransparentScenePrimitiveViewportRoute()
+{
+	check(TransparentScenePrimitiveViewportRouteDepth > 0);
+	--TransparentScenePrimitiveViewportRouteDepth;
+	FlushDeferredTransparentScenePrimitivePlayerFlags();
+}
+
+void SWebNativeBrowser::ReleaseCompletedTransparentScenePrimitiveButtons()
+{
+	if (PressedTransparentScenePrimitives.Num() == 0 || !FSlateApplication::IsInitialized())
+	{
+		return;
+	}
+
+	const TSet<FKey>& PressedButtons = FSlateApplication::Get().GetPressedMouseButtons();
+	TArray<TPair<FKey, TWeakObjectPtr<UPrimitiveComponent>>> Completed;
+	for (auto It = PressedTransparentScenePrimitives.CreateIterator(); It; ++It)
+	{
+		if (!PressedButtons.Contains(It.Key().Button))
+		{
+			Completed.Emplace(It.Key().Button, It.Value());
+			It.RemoveCurrent();
+		}
+	}
+
+	// All member state has been updated before the first callback. This keeps
+	// the loop safe if a callback removes the owning UMG widget.
+	for (const TPair<FKey, TWeakObjectPtr<UPrimitiveComponent>>& Entry : Completed)
+	{
+		UPrimitiveComponent* Component = Entry.Value.Get();
+		UWorld* World = Component ? Component->GetWorld() : nullptr;
+		if (IsValid(Component) && World && !World->bIsTearingDown && !IsEngineExitRequested())
+		{
+			DispatchTransparentScenePrimitiveReleased(Component, Entry.Key);
+		}
+	}
+}
+
+void SWebNativeBrowser::ClearTransparentScenePrimitiveEventState(bool bDispatchBalancedEvents)
+{
+	if (TransparentScenePrimitiveDispatchDepth > 0)
+	{
+		bTransparentScenePrimitiveClearPending = true;
+		bTransparentScenePrimitiveBalancedClearPending |= bDispatchBalancedEvents;
+		return;
+	}
+
+	TSharedPtr<SWebNativeBrowser> KeepAlive;
+	if (bDispatchBalancedEvents)
+	{
+		KeepAlive = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
+	}
+
+	TWeakObjectPtr<UPrimitiveComponent> PreviousHover = HoveredTransparentScenePrimitive;
+	TArray<TPair<FKey, TWeakObjectPtr<UPrimitiveComponent>>> PressedComponents;
+	PressedComponents.Reserve(PressedTransparentScenePrimitives.Num());
+	for (const TPair<FScenePrimitivePointerKey, TWeakObjectPtr<UPrimitiveComponent>>& Entry : PressedTransparentScenePrimitives)
+	{
+		PressedComponents.Emplace(Entry.Key.Button, Entry.Value);
+	}
+
+	// Clear first: all following engine/Blueprint callbacks may re-enter this
+	// object or remove its UWidget owner.
+	HoveredTransparentScenePrimitive.Reset();
+	PressedTransparentScenePrimitives.Reset();
+	// A live disable/close keeps physical viewport routes until ButtonUp so the
+	// SViewport/PlayerInput sequence stays paired. During final teardown there
+	// is no future input event to drain, so release the bounded route set now.
+	if (bSlateWidgetDestructing || IsEngineExitRequested())
+	{
+		TransparentSceneViewportRoutes.Reset();
+	}
+
+	if (!bDispatchBalancedEvents || IsEngineExitRequested())
+	{
+		return;
+	}
+
+	if (UPrimitiveComponent* PreviousComponent = PreviousHover.Get())
+	{
+		UWorld* World = PreviousComponent->GetWorld();
+		if (World && !World->bIsTearingDown)
+		{
+			DispatchTransparentScenePrimitiveHover(PreviousComponent, nullptr);
+		}
+	}
+
+	for (const TPair<FKey, TWeakObjectPtr<UPrimitiveComponent>>& Entry : PressedComponents)
+	{
+		UPrimitiveComponent* Component = Entry.Value.Get();
+		UWorld* World = Component ? Component->GetWorld() : nullptr;
+		if (IsValid(Component) && World && !World->bIsTearingDown && !IsEngineExitRequested())
+		{
+			DispatchTransparentScenePrimitiveReleased(Component, Entry.Key);
+		}
+	}
+}
+
 void SWebNativeBrowser::SetMouseTransparency(bool bInEnableMouseTransparency, int32 InAlphaThreshold, int32 InMaskBlockSize)
 {
-	bEnableMouseTransparency = bInEnableMouseTransparency;
-	if (!bEnableMouseTransparency && bOwns2DMousePassThroughVisibility)
+	const uint64 RequestSerial = ++MouseTransparencyConfigurationSerial;
+	TSharedPtr<SWebNativeBrowser> KeepAlive;
+	if (bEnableMouseTransparency && !bInEnableMouseTransparency)
 	{
-		if (GetVisibility() == EVisibility::SelfHitTestInvisible)
+		KeepAlive = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
+		ClearTransparentScenePrimitiveEventState(!IsEngineExitRequested());
+		if (RequestSerial != MouseTransparencyConfigurationSerial)
 		{
-			SetVisibility(EVisibility::Visible);
+			return;
 		}
-		bOwns2DMousePassThroughVisibility = false;
+		RestoreTransparentScenePrimitivePlayerFlags();
+	}
+	bEnableMouseTransparency = bInEnableMouseTransparency;
+	if (bEnableMouseTransparency && bEnableTransparentScenePrimitiveEvents)
+	{
+		TransparentScenePrimitiveActivationFrame = GFrameCounter;
 	}
 	MouseTransparencyAlphaThreshold = FMath::Clamp(InAlphaThreshold, 0, 255);
 	HitTestAlphaBlockSize = FMath::Clamp(InMaskBlockSize, 1, 16);
@@ -6919,6 +7744,13 @@ void SWebNativeBrowser::UpdatePaintLifecycleState()
 
 void SWebNativeBrowser::Tick(const FGeometry& AllottedGeometry, const double InCurrentTime, const float InDeltaTime)
 {
+	TSharedPtr<SWebNativeBrowser> BridgeTickKeepAlive;
+	if (bEnableTransparentScenePrimitiveEvents
+		|| HoveredTransparentScenePrimitive.IsValid()
+		|| PressedTransparentScenePrimitives.Num() > 0)
+	{
+		BridgeTickKeepAlive = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
+	}
 	SLeafWidget::Tick(AllottedGeometry, InCurrentTime, InDeltaTime);
 	if (bBrowserClosing.Load())
 	{
@@ -7108,32 +7940,6 @@ void SWebNativeBrowser::Tick(const FGeometry& AllottedGeometry, const double InC
 #endif
 #endif
 
-	// The dynamic visibility flip is a 2D-fullscreen pass-through feature. In
-	// a 3D UWidgetComponent the widget geometry lives in the virtual window,
-	// so the real cursor must not drive this state.
-	if (!IsWidgetComponentMode() && !ShouldDropPaintCallbacks() && bEnableMouseTransparency && bHasAcceleratedFrame && FSlateApplication::IsInitialized())
-	{
-		const FVector2D CursorPosition = FSlateApplication::Get().GetCursorPos();
-		if (AllottedGeometry.IsUnderLocation(CursorPosition))
-		{
-			uint8 PrefetchedAlpha = 255;
-			const bool bAlphaRead = ReadAcceleratedHitTestAlpha(GetBrowserPoint(AllottedGeometry, CursorPosition), PrefetchedAlpha, true);
-			const bool bIsTransparent = bAlphaRead && PrefetchedAlpha <= MouseTransparencyAlphaThreshold;
-			const EVisibility TargetVisibility = bIsTransparent
-				? EVisibility::SelfHitTestInvisible
-				: EVisibility::Visible;
-			if (GetVisibility() != TargetVisibility)
-			{
-				SetVisibility(TargetVisibility);
-				bOwns2DMousePassThroughVisibility = TargetVisibility == EVisibility::SelfHitTestInvisible;
-			}
-			else if (TargetVisibility == EVisibility::Visible)
-			{
-				bOwns2DMousePassThroughVisibility = false;
-			}
-		}
-	}
-
 	// Mark that the first accelerated frame has been received.
 	if (bHasAcceleratedFrame && bAcceptsInput && FSlateApplication::IsInitialized())
 	{
@@ -7148,6 +7954,29 @@ void SWebNativeBrowser::Tick(const FGeometry& AllottedGeometry, const double InC
 	{
 		bAcceleratedFrameDirty = false;
 		Invalidate(EInvalidateWidgetReason::Paint);
+	}
+
+	if (TransparentSceneViewportRoutes.Num() > 0)
+	{
+		ReleaseCompletedTransparentSceneViewportRoutes();
+	}
+	if (bEnableTransparentScenePrimitiveEvents)
+	{
+		TryActivateTransparentScenePrimitiveEventBridge();
+		ReleaseCompletedTransparentScenePrimitiveButtons();
+		// Freeze ownership for the complete Down-Move-Up sequence. In particular,
+		// an opaque HTML Slider/CEF drag must never leak Actor hover callbacks when
+		// its cursor crosses a transparent pixel.
+		if (!IsInputSequenceActive() && FSlateApplication::IsInitialized())
+		{
+			UpdateTransparentScenePrimitiveHover(
+				AllottedGeometry,
+				FSlateApplication::Get().GetCursorPos());
+		}
+		else if (!IsInputSequenceActive())
+		{
+			TransitionTransparentScenePrimitiveHover(nullptr);
+		}
 	}
 }
 
@@ -7191,6 +8020,11 @@ void SWebNativeBrowser::OnFocusLost(const FFocusEvent& InFocusEvent)
 
 FReply SWebNativeBrowser::OnMouseButtonDown(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent)
 {
+	TSharedPtr<SWebNativeBrowser> BridgeKeepAlive;
+	if (bEnableTransparentScenePrimitiveEvents || TransparentSceneViewportRoutes.Num() > 0)
+	{
+		BridgeKeepAlive = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
+	}
 	if (!bAcceptsInput)
 	{
 		return FReply::Unhandled();
@@ -7199,9 +8033,49 @@ FReply SWebNativeBrowser::OnMouseButtonDown(const FGeometry& MyGeometry, const F
 	{
 		return FReply::Unhandled();
 	}
-
-	if (ShouldMouseEventPassThrough(MyGeometry, MouseEvent, true))
+	ReleaseStaleTransparentSceneButtonBeforeDown(MouseEvent);
+	if (!bAcceptsInput || bBrowserClosing.Load())
 	{
+		return FReply::Unhandled();
+	}
+
+	// Once this pointer owns a scene button, keep every additional button on
+	// the same SViewport route until the sequence is fully released. Splitting
+	// one pointer between CEF and the scene would make Move/Up ownership
+	// ambiguous and can strand either side's pressed state.
+	const bool bScenePointerOwned = OwnsTransparentScenePrimitivePointer(MouseEvent);
+	const bool bTransparentPixel = bScenePointerOwned
+		|| ShouldMouseEventPassThrough(MyGeometry, MouseEvent, true);
+	if (bTransparentPixel)
+	{
+		TSharedPtr<SViewport> SceneViewport;
+		if (GEngine && GEngine->GameViewport)
+		{
+			SceneViewport = GEngine->GameViewport->GetGameViewportWidget();
+		}
+		// Register the physical SViewport owner before any Actor/Blueprint
+		// callback. A callback may disable/close/remove this WebView, but the
+		// matching physical Up must still go to the same viewport.
+		const bool bViewportRouteRegistered = (bEnableTransparentScenePrimitiveEvents || bScenePointerOwned)
+			&& SceneViewport.IsValid()
+			&& AddTransparentSceneViewportRoute(MouseEvent);
+		const bool bBridgeRouteTransaction = bViewportRouteRegistered;
+		if (bBridgeRouteTransaction)
+		{
+			BeginTransparentScenePrimitiveViewportRoute();
+		}
+		ON_SCOPE_EXIT
+		{
+			if (bBridgeRouteTransaction)
+			{
+				EndTransparentScenePrimitiveViewportRoute();
+			}
+		};
+		bool bScenePrimitiveClicked = false;
+		if (bEnableTransparentScenePrimitiveEvents && bViewportRouteRegistered)
+		{
+			bScenePrimitiveClicked = HandleTransparentScenePrimitiveButtonDown(MyGeometry, MouseEvent);
+		}
 #if WITH_WN
 		// 鼠标穿透到 UE 场景时，通知网页失焦以关闭弹出面板
 		if (Impl)
@@ -7209,19 +8083,24 @@ FReply SWebNativeBrowser::OnMouseButtonDown(const FGeometry& MyGeometry, const F
 			Impl->ExecuteJavaScript(TEXT("window.dispatchEvent(new Event('blur'));document.dispatchEvent(new Event('focusout'));"));
 		}
 #endif
-		if (GEngine && GEngine->GameViewport)
+		if (SceneViewport.IsValid())
 		{
-			if (TSharedPtr<SViewport> VP = GEngine->GameViewport->GetGameViewportWidget())
+			FReply Reply = SceneViewport->OnMouseButtonDown(SceneViewport->GetCachedGeometry(), MouseEvent);
+			if (Reply.IsEventHandled() || BridgeKeepAlive.IsValid())
 			{
-				FReply Reply = VP->OnMouseButtonDown(VP->GetCachedGeometry(), MouseEvent);
-				if (Reply.IsEventHandled())
-				{
-					FWebNativeBrowserInputPreProcessor::TryFocusGameViewport(FSlateApplication::Get(), MouseEvent);
-				}
-				return Reply;
+				FWebNativeBrowserInputPreProcessor::TryFocusGameViewport(FSlateApplication::Get(), MouseEvent);
 			}
+			return !Reply.IsEventHandled() && (bViewportRouteRegistered || bScenePrimitiveClicked)
+				? FReply::Handled().PreventThrottling()
+				: Reply;
 		}
-		return FReply::Unhandled();
+		return (bViewportRouteRegistered || bScenePrimitiveClicked)
+			? FReply::Handled().PreventThrottling()
+			: FReply::Unhandled();
+	}
+	if (bEnableTransparentScenePrimitiveEvents)
+	{
+		TransitionTransparentScenePrimitiveHover(nullptr);
 	}
 
 #if WITH_WN
@@ -7252,25 +8131,63 @@ FReply SWebNativeBrowser::OnMouseButtonDown(const FGeometry& MyGeometry, const F
 
 FReply SWebNativeBrowser::OnMouseButtonDoubleClick(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent)
 {
+	TSharedPtr<SWebNativeBrowser> BridgeKeepAlive;
+	if (bEnableTransparentScenePrimitiveEvents || TransparentSceneViewportRoutes.Num() > 0)
+	{
+		BridgeKeepAlive = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
+	}
 	if (!bAcceptsInput)
 	{
 		return FReply::Unhandled();
 	}
-	if (ShouldMouseEventPassThrough(MyGeometry, MouseEvent, true))
+	const bool bScenePointerOwned = OwnsTransparentScenePrimitivePointer(MouseEvent);
+	const bool bTransparentPixel = bScenePointerOwned
+		|| ShouldMouseEventPassThrough(MyGeometry, MouseEvent, true);
+	if (bTransparentPixel)
 	{
+		TSharedPtr<SViewport> SceneViewport;
 		if (GEngine && GEngine->GameViewport)
 		{
-			if (TSharedPtr<SViewport> VP = GEngine->GameViewport->GetGameViewportWidget())
-			{
-				FReply Reply = VP->OnMouseButtonDoubleClick(VP->GetCachedGeometry(), MouseEvent);
-				if (Reply.IsEventHandled())
-				{
-					FWebNativeBrowserInputPreProcessor::TryFocusGameViewport(FSlateApplication::Get(), MouseEvent);
-				}
-				return Reply;
-			}
+			SceneViewport = GEngine->GameViewport->GetGameViewportWidget();
 		}
-		return FReply::Unhandled();
+		const bool bViewportRouteRegistered = (bEnableTransparentScenePrimitiveEvents || bScenePointerOwned)
+			&& SceneViewport.IsValid()
+			&& AddTransparentSceneViewportRoute(MouseEvent);
+		const bool bBridgeRouteTransaction = bViewportRouteRegistered;
+		if (bBridgeRouteTransaction)
+		{
+			BeginTransparentScenePrimitiveViewportRoute();
+		}
+		ON_SCOPE_EXIT
+		{
+			if (bBridgeRouteTransaction)
+			{
+				EndTransparentScenePrimitiveViewportRoute();
+			}
+		};
+		bool bScenePrimitiveClicked = false;
+		if (bEnableTransparentScenePrimitiveEvents && bViewportRouteRegistered)
+		{
+			bScenePrimitiveClicked = HandleTransparentScenePrimitiveButtonDown(MyGeometry, MouseEvent);
+		}
+		if (SceneViewport.IsValid())
+		{
+			FReply Reply = SceneViewport->OnMouseButtonDoubleClick(SceneViewport->GetCachedGeometry(), MouseEvent);
+			if (Reply.IsEventHandled() || BridgeKeepAlive.IsValid())
+			{
+				FWebNativeBrowserInputPreProcessor::TryFocusGameViewport(FSlateApplication::Get(), MouseEvent);
+			}
+			return !Reply.IsEventHandled() && (bViewportRouteRegistered || bScenePrimitiveClicked)
+				? FReply::Handled().PreventThrottling()
+				: Reply;
+		}
+		return (bViewportRouteRegistered || bScenePrimitiveClicked)
+			? FReply::Handled().PreventThrottling()
+			: FReply::Unhandled();
+	}
+	if (bEnableTransparentScenePrimitiveEvents)
+	{
+		TransitionTransparentScenePrimitiveHover(nullptr);
 	}
 
 	CapturedMouseButtonMask |= GetMouseButtonCaptureMask(MouseEvent.GetEffectingButton());
@@ -7289,6 +8206,34 @@ FReply SWebNativeBrowser::OnMouseButtonDoubleClick(const FGeometry& MyGeometry, 
 
 FReply SWebNativeBrowser::OnMouseButtonUp(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent)
 {
+	TSharedPtr<SWebNativeBrowser> BridgeKeepAlive;
+	if (bEnableTransparentScenePrimitiveEvents
+		|| PressedTransparentScenePrimitives.Num() > 0
+		|| TransparentSceneViewportRoutes.Num() > 0)
+	{
+		BridgeKeepAlive = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
+	}
+	const FScenePrimitivePointerKey SceneRouteKey{
+		MouseEvent.GetUserIndex(),
+		static_cast<int32>(MouseEvent.GetPointerIndex()),
+		MouseEvent.GetEffectingButton()
+	};
+	const bool bSceneButtonOwned = TransparentSceneViewportRoutes.Remove(SceneRouteKey) > 0;
+	if (bSceneButtonOwned)
+	{
+		BeginTransparentScenePrimitiveViewportRoute();
+	}
+	ON_SCOPE_EXIT
+	{
+		if (bSceneButtonOwned)
+		{
+			EndTransparentScenePrimitiveViewportRoute();
+		}
+	};
+	if (bEnableTransparentScenePrimitiveEvents || PressedTransparentScenePrimitives.Num() > 0)
+	{
+		HandleTransparentScenePrimitiveButtonUp(MouseEvent);
+	}
 	const uint8 ButtonMask = GetMouseButtonCaptureMask(MouseEvent.GetEffectingButton());
 	const bool bWasCapturedByWebView = ButtonMask != 0 && (CapturedMouseButtonMask & ButtonMask) != 0;
 	bool bIsCompletingDrag = false;
@@ -7297,21 +8242,27 @@ FReply SWebNativeBrowser::OnMouseButtonUp(const FGeometry& MyGeometry, const FPo
 #endif
 	// Disabling input during an active press must not strand Slate capture or
 	// leave CEF's button state pressed. Always complete a sequence we own.
-	if (!bAcceptsInput && !bWasCapturedByWebView && !bIsCompletingDrag)
+	if (!bAcceptsInput && !bWasCapturedByWebView && !bIsCompletingDrag && !bSceneButtonOwned)
 	{
 		return FReply::Unhandled();
 	}
 
-	if (!bWasCapturedByWebView && !bIsCompletingDrag && ShouldMouseEventPassThrough(MyGeometry, MouseEvent, true))
+	if (bSceneButtonOwned
+		|| (!bWasCapturedByWebView
+			&& !bIsCompletingDrag
+			&& ShouldMouseEventPassThrough(MyGeometry, MouseEvent, true)))
 	{
 		if (GEngine && GEngine->GameViewport)
 		{
 			if (TSharedPtr<SViewport> VP = GEngine->GameViewport->GetGameViewportWidget())
 			{
-				return VP->OnMouseButtonUp(VP->GetCachedGeometry(), MouseEvent);
+				FReply Reply = VP->OnMouseButtonUp(VP->GetCachedGeometry(), MouseEvent);
+				return !Reply.IsEventHandled() && bSceneButtonOwned
+					? FReply::Handled().PreventThrottling()
+					: Reply;
 			}
 		}
-		return FReply::Unhandled();
+		return bSceneButtonOwned ? FReply::Handled().PreventThrottling() : FReply::Unhandled();
 	}
 
 	SendMouseClick(MyGeometry, MouseEvent, true, 1);
@@ -7323,10 +8274,21 @@ FReply SWebNativeBrowser::OnMouseButtonUp(const FGeometry& MyGeometry, const FPo
 
 FReply SWebNativeBrowser::OnMouseMove(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent)
 {
+	TSharedPtr<SWebNativeBrowser> BridgeKeepAlive;
+	if (bEnableTransparentScenePrimitiveEvents)
+	{
+		BridgeKeepAlive = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
+	}
 	if (!bAcceptsInput)
 	{
 		return FReply::Unhandled();
 	}
+	ReleaseStaleTransparentSceneButtonBeforeDown(MouseEvent);
+	if (!bAcceptsInput || bBrowserClosing.Load())
+	{
+		return FReply::Unhandled();
+	}
+	const bool bScenePointerOwned = OwnsTransparentScenePrimitivePointer(MouseEvent);
 
 	// When a UMG widget (EditableText, Button, etc.) is layered on top of
 	// the webview, Slate routes OnMouseMove to the UMG widget first.  Many
@@ -7335,7 +8297,7 @@ FReply SWebNativeBrowser::OnMouseMove(const FGeometry& MyGeometry, const FPointe
 	// move event to us (the webview below).  If we process the move here
 	// we may interfere with focus / interaction — let the UMG widget own
 	// the event exclusively.
-	if (CapturedMouseButtonMask == 0 &&
+	if (!bScenePointerOwned && CapturedMouseButtonMask == 0 &&
 		HasOverlayWidgetAtPosition(StaticCastSharedRef<SWebNativeBrowser>(AsShared()), MouseEvent.GetScreenSpacePosition()))
 	{
 		return FReply::Unhandled();
@@ -7343,8 +8305,13 @@ FReply SWebNativeBrowser::OnMouseMove(const FGeometry& MyGeometry, const FPointe
 
 	// Slate can report no pressed buttons on the final move before OnMouseButtonUp.
 	// Only an explicit button-up, focus loss or capture loss may finish the drag.
-	if (CapturedMouseButtonMask == 0 && ShouldMouseEventPassThrough(MyGeometry, MouseEvent))
+	if (CapturedMouseButtonMask == 0
+		&& (bScenePointerOwned || ShouldMouseEventPassThrough(MyGeometry, MouseEvent)))
 	{
+		if (bEnableTransparentScenePrimitiveEvents && !bScenePointerOwned)
+		{
+			UpdateTransparentScenePrimitiveHover(MyGeometry, MouseEvent.GetScreenSpacePosition(), true);
+		}
 		if (GEngine && GEngine->GameViewport)
 		{
 			if (TSharedPtr<SViewport> VP = GEngine->GameViewport->GetGameViewportWidget())
@@ -7353,6 +8320,20 @@ FReply SWebNativeBrowser::OnMouseMove(const FGeometry& MyGeometry, const FPointe
 			}
 		}
 		return FReply::Unhandled();
+	}
+	if (bEnableTransparentScenePrimitiveEvents)
+	{
+		if (!IsInputSequenceActive())
+		{
+			// The pixel is either confirmed opaque or its GPU tile is still
+			// being prefetched. Let the shared three-state path decide; an
+			// unknown tile must never falsely end the hover.
+			UpdateTransparentScenePrimitiveHover(MyGeometry, MouseEvent.GetScreenSpacePosition(), false);
+		}
+		else
+		{
+			TransitionTransparentScenePrimitiveHover(nullptr);
+		}
 	}
 
 	SendMouseMove(MyGeometry, MouseEvent, false);
@@ -7363,6 +8344,23 @@ FReply SWebNativeBrowser::OnMouseMove(const FGeometry& MyGeometry, const FPointe
 
 void SWebNativeBrowser::OnMouseLeave(const FPointerEvent& MouseEvent)
 {
+	TSharedPtr<SWebNativeBrowser> BridgeKeepAlive;
+	if (bEnableTransparentScenePrimitiveEvents)
+	{
+		BridgeKeepAlive = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
+	}
+	// A click on a transparent pixel forwards the Down to SViewport, whose
+	// AcquireFocusAndCapture moves Slate's pointer capture away from this
+	// widget and synthesizes an OnMouseLeave on the same frame. That leave is
+	// not a real cursor exit; ending the hover there would emit an
+	// End/Begin Cursor Over pair around every click. Keep the hover sticky
+	// while any transparent scene button or viewport route is still active.
+	if (bEnableTransparentScenePrimitiveEvents
+		&& CapturedMouseButtonMask == 0
+		&& !IsInputSequenceActive())
+	{
+		TransitionTransparentScenePrimitiveHover(nullptr);
+	}
 	bool bSendLeave = CapturedMouseButtonMask == 0;
 #if WITH_WN
 	if (Impl && Impl->IsDragging())
@@ -7400,7 +8398,8 @@ FReply SWebNativeBrowser::OnMouseWheel(const FGeometry& MyGeometry, const FPoint
 		return FReply::Unhandled();
 	}
 
-	if (ShouldMouseEventPassThrough(MyGeometry, MouseEvent, true))
+	if (OwnsTransparentScenePrimitivePointer(MouseEvent)
+		|| ShouldMouseEventPassThrough(MyGeometry, MouseEvent, true))
 	{
 		if (GEngine && GEngine->GameViewport)
 		{
@@ -8924,6 +9923,14 @@ bool SWebNativeBrowser::ReadAcceleratedHitTestAlpha(
 
 bool SWebNativeBrowser::ShouldMouseEventPassThrough(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent, bool bRequireAccurateAlpha) const
 {
+	return ShouldMousePositionPassThrough(MyGeometry, MouseEvent.GetScreenSpacePosition(), bRequireAccurateAlpha);
+}
+
+bool SWebNativeBrowser::ShouldMousePositionPassThrough(
+	const FGeometry& MyGeometry,
+	const FVector2D& ScreenPosition,
+	bool bRequireAccurateAlpha) const
+{
 	if (bUse3DWidgetComponentMode)
 	{
 		// 3D UWidgetComponent: scene-level hit testing is already handled by
@@ -8939,7 +9946,7 @@ bool SWebNativeBrowser::ShouldMouseEventPassThrough(const FGeometry& MyGeometry,
 		return false;
 	}
 
-	const FIntPoint BrowserPoint = GetBrowserPoint(MyGeometry, MouseEvent.GetScreenSpacePosition());
+	const FIntPoint BrowserPoint = GetBrowserPoint(MyGeometry, ScreenPosition);
 	uint8 AcceleratedAlpha = 255;
 	// Hover/move misses start a bounded non-blocking tile prefetch immediately;
 	// accurate button/touch events use the same request with a shared deadline.

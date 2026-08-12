@@ -51,6 +51,14 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "WebNative|Input", meta = (DisplayName = "Use 3D Widget Component Mode"))
 	bool bUse3DWidgetComponentMode = false;
 
+	/**
+	 * Explicitly bridge the UE scene Primitive events under confirmed transparent
+	 * pixels: Begin/End Cursor Over, Clicked and Released. Disabled by default.
+	 * This does not provide pass-through to UMG widgets below the browser.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "WebNative|Input", meta = (DisplayName = "Enable Transparent Scene Primitive Events", EditCondition = "bEnableMouseTransparency"))
+	bool bEnableTransparentScenePrimitiveEvents = false;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "WebNative|Input")
 	bool bEnableMouseTransparency = true;
 
@@ -136,6 +144,10 @@ public:
 	/** Switch input routing for a browser hosted by a world-space UWidgetComponent. */
 	UFUNCTION(BlueprintCallable, Category = "WebNative|Input")
 	void SetUse3DWidgetComponentMode(bool bEnabled);
+
+	/** Enable or disable the opt-in transparent-pixel UE scene Primitive event bridge. */
+	UFUNCTION(BlueprintCallable, Category = "WebNative|Input")
+	void SetTransparentScenePrimitiveEventsEnabled(bool bEnabled);
 
 	/** 从平台层直接获取光标屏幕坐标（绕过Slate/CEF事件管道，零延迟） */
 	UFUNCTION(BlueprintCallable, Category = "WebNative|Input")
