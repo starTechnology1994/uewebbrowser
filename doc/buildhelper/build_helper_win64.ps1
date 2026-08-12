@@ -5,14 +5,15 @@ param(
 $ErrorActionPreference = "Stop"
 
 # ============================================================
-# Build WebNativeBrowserHelper.exe — CEF subprocess for Win64
+# Build WebNativeBrowserHelper.bin — CEF subprocess for Win64
 # Uses Visual Studio 2022 + CEF SDK from the plugin's ThirdParty directory.
+# (.bin 扩展名用于 Fab 上架，禁止分发 .exe)
 #
 # Usage:
 #   .\build_helper_win64.ps1
 #   .\build_helper_win64.ps1 -Configuration Debug
 #
-# Output: Plugins/WebNativeBrowser/Binaries/ThirdParty/CEF/Win64/WebNativeBrowserHelper.exe
+# Output: Plugins/WebNativeBrowser/Binaries/ThirdParty/CEF/Win64/WebNativeBrowserHelper.bin
 # ============================================================
 
 # Resolve plugin root from script location: Resources/buildhelper/ -> ../../../
@@ -24,7 +25,7 @@ $CefRoot = Join-Path $PluginRoot "Source\ThirdParty\CEF\Win64"
 $CefInclude = Join-Path $CefRoot "include"
 $CefLib = Join-Path $CefRoot "lib"
 $OutputDir = Join-Path $PluginRoot "Binaries\ThirdParty\CEF\Win64"
-$OutputFile = Join-Path $OutputDir "WebNativeBrowserHelper.exe"
+$OutputFile = Join-Path $OutputDir "WebNativeBrowserHelper.bin"
 $IntermediateDir = Join-Path $PluginRoot "Intermediate\Helper"
 
 if (!(Test-Path $SourceFile)) {
@@ -59,7 +60,7 @@ $RuntimeFlag = if ($Configuration -eq "Debug") { "/MDd" } else { "/MD" }
 
 Write-Host ""
 Write-Host "==========================================" -ForegroundColor Cyan
-Write-Host "Building WebNativeBrowserHelper.exe (Win64)..." -ForegroundColor Cyan
+Write-Host "Building WebNativeBrowserHelper.bin (Win64)..." -ForegroundColor Cyan
 Write-Host "==========================================" -ForegroundColor Cyan
 Write-Host "Source:  $SourceFile"
 Write-Host "CEF SDK: $CefRoot"
@@ -77,5 +78,5 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host ""
-Write-Host "[OK] WebNativeBrowserHelper.exe built successfully." -ForegroundColor Green
+Write-Host "[OK] WebNativeBrowserHelper.bin built successfully." -ForegroundColor Green
 Write-Host "     Location: $OutputFile"

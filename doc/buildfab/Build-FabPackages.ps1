@@ -1,4 +1,4 @@
-﻿﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
 	[string]$Version = 'All',
 	[string]$Platform = 'All',
@@ -74,8 +74,7 @@ function ConvertTo-VersionList
 
 	$normalized = $Value.Trim().ToLowerInvariant()
 	if ([string]::IsNullOrWhiteSpace($normalized) -or
-		$normalized -eq 'all' -or
-		$normalized -eq '全部')
+		$normalized -eq 'all')
 	{
 		return @(1..8 | ForEach-Object { "5.$_" })
 	}
@@ -89,7 +88,7 @@ function ConvertTo-VersionList
 		return @("5.$($Matches[1])")
 	}
 
-	throw "无效的 UE 版本 '$Value'。可用值：5.1-5.8 或 All。"
+	throw "Invalid UE version '$Value'. Allowed values: 5.1-5.8 or All."
 }
 
 function ConvertTo-PlatformList
@@ -98,8 +97,7 @@ function ConvertTo-PlatformList
 
 	$normalized = $Value.Trim().ToLowerInvariant()
 	if ([string]::IsNullOrWhiteSpace($normalized) -or
-		$normalized -eq 'all' -or
-		$normalized -eq '全部')
+		$normalized -eq 'all')
 	{
 		return @('Win64', 'Linux', 'LinuxArm64')
 	}
@@ -113,7 +111,7 @@ function ConvertTo-PlatformList
 		'arm64' { return @('LinuxArm64') }
 		default
 		{
-			throw "无效的平台 '$Value'。可用值：Win64、Linux、LinuxArm64 或 All。"
+			throw "Invalid platform '$Value'. Allowed values: Win64, Linux, LinuxArm64 or All."
 		}
 	}
 }
@@ -148,7 +146,7 @@ function Get-ToolchainName
 		'5.6' { return 'v25_clang-18.1.0-rockylinux8' }
 		'5.7' { return 'v26_clang-20.1.8-rockylinux8' }
 		'5.8' { return 'v26_clang-20.1.8-rockylinux8' }
-		default { throw "没有为 UE $EngineVersion 配置 Linux 工具链。" }
+		default { throw "No Linux toolchain configured for UE $EngineVersion." }
 	}
 }
 
@@ -226,9 +224,9 @@ function Remove-StaleCefFiles
 {
 	param([Parameter(Mandatory = $true)][string]$PackageRoot)
 
-	# libcef 已更名为 libcef_wn。清理任何旧名文件（libcef.dll / libcef.so /
-	# libcef.lib）以及非运行时产物（debug.log、bootstrap.exe、bootstrapc.exe），
-	# 确保它们不会被误打进发布包。
+	# libcef was renamed to libcef_wn. Remove any legacy names (libcef.dll /
+	# libcef.so / libcef.lib) as well as non-runtime artifacts (debug.log,
+	# bootstrap.exe, bootstrapc.exe) so they never reach the release package.
 	$staleNames = @(
 		'libcef.dll',
 		'libcef.so',
@@ -273,7 +271,7 @@ function Enable-CorePrecompiledMode
 
 	if ($buildRulesText -notmatch '\bbUsePrecompiled\s*=\s*true\s*;')
 	{
-		throw '无法在 WebNativeBrowserCore.Build.cs 中启用 bUsePrecompiled。'
+		throw 'Failed to enable bUsePrecompiled in WebNativeBrowserCore.Build.cs.'
 	}
 
 	[System.IO.File]::WriteAllText(
@@ -318,7 +316,7 @@ function Assert-RuntimeFiles
 			{
 				$requiredFiles = @(
 					'Binaries\ThirdParty\CEF\Win64\libcef_wn.dll',
-					'Binaries\ThirdParty\CEF\Win64\WebNativeBrowserHelper.exe')
+					'Binaries\ThirdParty\CEF\Win64\WebNativeBrowserHelper.bin')
 			}
 			'Linux'
 			{
@@ -332,7 +330,7 @@ function Assert-RuntimeFiles
 					'Binaries\ThirdParty\CEF\Linux\arm64\libcef_wn.so',
 					'Binaries\ThirdParty\CEF\Linux\arm64\WebNativeBrowserHelper')
 			}
-			default { throw "未知的平台：$targetPlatform" }
+			default { throw "Unknown platform: $targetPlatform" }
 		}
 
 		foreach ($relativePath in $requiredFiles)
@@ -340,7 +338,7 @@ function Assert-RuntimeFiles
 			$fullPath = Join-Path $PackageRoot $relativePath
 			if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf))
 			{
-				throw "缺少 $targetPlatform 运行文件：$fullPath"
+				throw "Missing $targetPlatform runtime file: $fullPath"
 			}
 		}
 
@@ -351,7 +349,7 @@ function Assert-RuntimeFiles
 				-TargetPlatform $targetPlatform `
 				-Configuration $configuration))
 			{
-				throw "缺少 $targetPlatform $configuration 的 Core 预编译清单。"
+				throw "Missing Core precompiled manifest for $targetPlatform $configuration."
 			}
 		}
 	}
@@ -395,7 +393,7 @@ function New-ProtectedPrecompiledStore
 	$artifactFiles = @($artifactFiles | Sort-Object FullName -Unique)
 	if ($artifactFiles.Count -eq 0)
 	{
-		throw '没有找到可保护的 WebNativeBrowserCore 预编译产物。'
+		throw 'No WebNativeBrowserCore precompiled artifacts found to protect.'
 	}
 
 	$manifestFiles = @()
@@ -408,7 +406,7 @@ function New-ProtectedPrecompiledStore
 		if ([string]::IsNullOrWhiteSpace($relativePath) -or
 			$relativePath.StartsWith('Resources\WebNativePrecompiled\'))
 		{
-			throw "无效的保护仓库源路径：$($artifactFile.FullName)"
+			throw "Invalid protected store source path: $($artifactFile.FullName)"
 		}
 
 		$destination = Join-Path $payloadRoot $relativePath
@@ -419,7 +417,7 @@ function New-ProtectedPrecompiledStore
 		$copiedFile = Get-Item -LiteralPath $destination
 		if ($copiedFile.Length -ne $artifactFile.Length)
 		{
-			throw "保护仓库文件长度校验失败：$relativePath"
+			throw "Protected store file length verification failed: $relativePath"
 		}
 
 		$totalBytes += $artifactFile.Length
@@ -444,18 +442,18 @@ function New-ProtectedPrecompiledStore
 		Get-ChildItem -LiteralPath $payloadRoot -Recurse -File)
 	if ($protectedFiles.Count -ne $artifactFiles.Count)
 	{
-		throw "保护仓库文件数量校验失败：预期 $($artifactFiles.Count)，实际 $($protectedFiles.Count)。"
+		throw "Protected store file count mismatch: expected $($artifactFiles.Count), got $($protectedFiles.Count)."
 	}
 	$protectedBytes = [int64](
 		($protectedFiles | Measure-Object Length -Sum).Sum)
 	if ($protectedBytes -ne $totalBytes)
 	{
-		throw "保护仓库字节数校验失败：预期 $totalBytes，实际 $protectedBytes。"
+		throw "Protected store byte count mismatch: expected $totalBytes, got $protectedBytes."
 	}
 
-	# Fab 会递归过滤所有名为 Binaries/ 和 Intermediate/ 的目录（即便嵌套在
-	# Payload 下面也不例外）。将 Payload 下的这两个目录重命名为 Fab 安全名称，
-	# 恢复时由 WebNativeBrowserCore.Build.cs 映射回原始名称。
+	# Fab recursively filters out every directory named Binaries/ and Intermediate/
+	# (even when nested under Payload). Rename those two directories under Payload
+	# to Fab-safe names; WebNativeBrowserCore.Build.cs maps them back at restore time.
 	$renameMap = [ordered]@{
 		'Binaries'     = 'Bin'
 		'Intermediate' = 'Int'
@@ -497,7 +495,7 @@ function ConvertTo-ClosedPackage
 	{
 		if (-not (Test-Path -LiteralPath $requiredFile -PathType Leaf))
 		{
-			throw "缺少必需的预编译产物：$requiredFile"
+			throw "Missing required precompiled artifact: $requiredFile"
 		}
 	}
 
@@ -532,7 +530,7 @@ function ConvertTo-ClosedPackage
 		Remove-Item -Force
 	Get-ChildItem -LiteralPath $PackageRoot -Recurse -File -Filter '*.license' |
 		Remove-Item -Force
-	# 开发/版本控制辅助文件不属于发布内容，不随包分发
+	# Dev/version-control helper files are not part of the release payload
 	Get-ChildItem -LiteralPath $PackageRoot -Recurse -File -Filter '.gitignore' |
 		Remove-Item -Force
 
@@ -544,23 +542,23 @@ function ConvertTo-ClosedPackage
 	if ($privateFiles.Count -ne 1 -or
 		$privateFiles[0].Name -ne 'WebNativeBrowserCorePrecompiled.cpp')
 	{
-		throw 'Core Private 目录中仍有未预期的实现源码。'
+		throw 'Unexpected implementation sources still present in the Core Private directory.'
 	}
 	if (Test-Path -LiteralPath $helperSource)
 	{
-		throw 'Helper 实现源码未被移除。'
+		throw 'Helper implementation source was not removed.'
 	}
 	if (@(Get-ChildItem -LiteralPath $PackageRoot -Recurse -File -Filter '*.pdb').Count -ne 0)
 	{
-		throw '封闭包中仍有 PDB 文件。'
+		throw 'Closed package still contains PDB files.'
 	}
 	if (@(Get-ChildItem -LiteralPath $PackageRoot -Recurse -File -Filter '*.license').Count -ne 0)
 	{
-		throw '封闭包中仍有开发许可证。'
+		throw 'Closed package still contains development licenses.'
 	}
 	if (@(Get-ChildItem -LiteralPath $PackageRoot -Recurse -File -Filter '.gitignore').Count -ne 0)
 	{
-		throw '封闭包中仍有 .gitignore 文件。'
+		throw 'Closed package still contains .gitignore files.'
 	}
 
 	$staleCefFiles = @(
@@ -576,7 +574,7 @@ function ConvertTo-ClosedPackage
 			})
 	if ($staleCefFiles.Count -ne 0)
 	{
-		throw '封闭包中仍有旧版 libcef 或非运行时文件。'
+		throw 'Closed package still contains legacy libcef or non-runtime files.'
 	}
 
 	$protectedManifest = Join-Path $PackageRoot (
@@ -586,7 +584,7 @@ function ConvertTo-ClosedPackage
 	if (-not (Test-Path -LiteralPath $protectedManifest -PathType Leaf) -or
 		-not (Test-Path -LiteralPath $protectedPayload -PathType Container))
 	{
-		throw '封闭包缺少 Project Plugin Rebuild 保护仓库。'
+		throw 'Closed package is missing the Project Plugin Rebuild protected store.'
 	}
 }
 
@@ -690,7 +688,7 @@ foreach ($requiredSourceFile in @(
 {
 	if (-not (Test-Path -LiteralPath $requiredSourceFile -PathType Leaf))
 	{
-		throw "完整源码主线尚未准备好：$requiredSourceFile"
+		throw "Full source mainline is not ready: $requiredSourceFile"
 	}
 }
 
@@ -698,7 +696,7 @@ $sourceDescriptorObject = Get-Content -LiteralPath $sourceDescriptor -Raw -Encod
 	ConvertFrom-Json
 if (-not ($sourceDescriptorObject.Modules.Name -contains 'WebNativeBrowserCore'))
 {
-	throw '完整源码主线的 uplugin 中没有 WebNativeBrowserCore 模块。'
+	throw 'The full-source uplugin does not contain a WebNativeBrowserCore module.'
 }
 
 $versions = @(ConvertTo-VersionList -Value $Version)
@@ -728,11 +726,11 @@ foreach ($engineVersion in $versions)
 				{
 					$skippedVersions.Add([pscustomobject]@{
 						Version = $engineVersion
-						Reason = "缺少 Linux 工具链：$toolchainPath"
+						Reason = "Missing Linux toolchain: $toolchainPath"
 					})
 					continue
 				}
-				throw "缺少 UE $engineVersion Linux 工具链：$toolchainPath"
+				throw "Missing UE $engineVersion Linux toolchain: $toolchainPath"
 			}
 		}
 
@@ -744,7 +742,7 @@ foreach ($engineVersion in $versions)
 	}
 	else
 	{
-		$reason = "未安装或引擎工具不完整：$engineRoot"
+		$reason = "Engine not installed or tools incomplete: $engineRoot"
 		if ($isAllVersions)
 		{
 			$skippedVersions.Add([pscustomobject]@{
@@ -759,20 +757,20 @@ foreach ($engineVersion in $versions)
 
 if ($availableVersions.Count -eq 0)
 {
-	throw "没有找到可构建的 UE 版本。默认目录：$engineBasePath"
+	throw "No buildable UE version found. Default directory: $engineBasePath"
 }
 
 Write-Host ''
 Write-Host '============================================================'
-Write-Host ' WebNativeBrowser Fab 闭源发布包'
+Write-Host ' WebNativeBrowser Fab Closed-Source Release Package'
 Write-Host '============================================================'
-Write-Host " 完整源码：$sourcePluginPath"
-Write-Host " 输出目录：$outputRootPath"
-Write-Host " 目标平台：$($platforms -join ', ')"
-Write-Host " 构建版本：$(($availableVersions.Version) -join ', ')"
+Write-Host " Source Plugin: $sourcePluginPath"
+Write-Host " Output Directory: $outputRootPath"
+Write-Host " Target Platforms: $($platforms -join ', ')"
+Write-Host " Build Versions: $(($availableVersions.Version) -join ', ')"
 if ($skippedVersions.Count -gt 0)
 {
-	Write-Host ' 跳过版本：'
+	Write-Host ' Skipped Versions:'
 	foreach ($skipped in $skippedVersions)
 	{
 		Write-Host "   UE $($skipped.Version) - $($skipped.Reason)"
@@ -783,7 +781,7 @@ Write-Host ''
 
 if ($PreflightOnly)
 {
-	Write-Host '预检查完成，未执行构建。'
+	Write-Host 'Preflight completed. No build was executed.'
 	exit 0
 }
 
@@ -809,7 +807,7 @@ foreach ($engineInfo in $availableVersions)
 		if ($usesLinux)
 		{
 			$env:LINUX_MULTIARCH_ROOT = $engineInfo.ToolchainPath
-			Write-Host "UE $engineVersion Linux 工具链：$env:LINUX_MULTIARCH_ROOT"
+			Write-Host "UE $engineVersion Linux toolchain: $env:LINUX_MULTIARCH_ROOT"
 		}
 		else
 		{
@@ -817,7 +815,7 @@ foreach ($engineInfo in $availableVersions)
 		}
 
 		Write-Host ''
-		Write-Host "[UE $engineVersion] 正在编译 $targetPlatformsArgument ..."
+		Write-Host "[UE $engineVersion] Building $targetPlatformsArgument ..."
 		& $uatPath BuildPlugin `
 			"-Plugin=$sourceDescriptor" `
 			"-Package=$workingPath" `
@@ -825,15 +823,15 @@ foreach ($engineInfo in $availableVersions)
 			-Rocket
 		if ($LASTEXITCODE -ne 0)
 		{
-			throw "RunUAT BuildPlugin 返回错误码 $LASTEXITCODE。"
+			throw "RunUAT BuildPlugin returned error code $LASTEXITCODE."
 		}
 
-		Write-Host "[UE $engineVersion] 正在生成封闭包 ..."
+		Write-Host "[UE $engineVersion] Generating closed package ..."
 		ConvertTo-ClosedPackage `
 			-PackageRoot $workingPath `
 			-TargetPlatforms $platforms
 
-		# 同步发布文档（中英文）与 CEF 许可证，确保随包分发
+		# Copy release docs and CEF license into the package
 		foreach ($docName in @('README.md', 'README_EN.md', 'CHANGELOG.md', 'CHANGELOG_EN.md'))
 		{
 			$docSource = Join-Path $sourcePluginPath $docName
@@ -844,9 +842,10 @@ foreach ($engineInfo in $availableVersions)
 			}
 		}
 
-		# 补拷 Config 目录。RunUAT BuildPlugin -Rocket 不拷贝 FilterPlugin.ini
-		#（被识别为构建时文件），导致 Config 目录缺失。Fab 要求 Code Plugin
-		# zip 必须包含 Config 目录（可为空，不含 FilterPlugin.ini 也可通过）。
+		# Copy the Config directory. RunUAT BuildPlugin -Rocket does not copy
+		# FilterPlugin.ini (treated as a build-time file), leaving Config missing.
+		# Fab requires Code Plugin zips to contain a Config directory (may be
+		# empty; passing without FilterPlugin.ini is acceptable).
 		$sourceConfig = Join-Path $sourcePluginPath 'Config'
 		$destConfig = Join-Path $workingPath 'Config'
 		if (Test-Path -LiteralPath $sourceConfig -PathType Container)
@@ -861,15 +860,16 @@ foreach ($engineInfo in $availableVersions)
 		$stagedPlugin = Join-Path $publishStaging 'WebNativeBrowser'
 		Move-Item -LiteralPath $workingPath -Destination $stagedPlugin
 
-		# Fab Code Plugin 要求：包内不能有 Binaries/ 和 Intermediate/
-		# 预编译文件已保留在 Resources/WebNativePrecompiled/Payload/，
-		# 用户项目编译时通过 bUsePrecompiled 机制自动恢复。
+		# Fab Code Plugin requirement: the package must not contain Binaries/
+		# or Intermediate/. Precompiled files are kept in
+		# Resources/WebNativePrecompiled/Payload/ and restored via the
+		# bUsePrecompiled mechanism when the user project compiles.
 		@('Binaries', 'Intermediate') | ForEach-Object {
 			$cleanPath = Join-Path $stagedPlugin $_
 			if (Test-Path -LiteralPath $cleanPath)
 			{
 				Remove-Item -LiteralPath $cleanPath -Recurse -Force
-				Write-Host "[UE $engineVersion] 已删除 Fab 禁用目录：$_"
+				Write-Host "[UE $engineVersion] Removed Fab-disabled directory: $_"
 			}
 		}
 
@@ -889,7 +889,7 @@ foreach ($engineInfo in $availableVersions)
 			".zip-$([System.Guid]::NewGuid().ToString('N')).zip")
 		if (-not $NoZip)
 		{
-			Write-Host "[UE $engineVersion] 正在生成 ZIP ..."
+			Write-Host "[UE $engineVersion] Creating ZIP ..."
 			New-PackageZip `
 				-SourceDirectory $publishStaging `
 				-ZipPath $zipStaging
@@ -906,13 +906,13 @@ foreach ($engineInfo in $availableVersions)
 		{
 			if (-not $Force)
 			{
-				throw "输出已存在，请使用 -Force：$finalVersionDirectory"
+				throw "Output already exists, use -Force: $finalVersionDirectory"
 			}
 			if (-not (Test-IsChildPath `
 				-Candidate $finalVersionDirectory `
 				-Parent $outputRootPath))
 			{
-				throw "拒绝清理不安全的输出路径：$finalVersionDirectory"
+				throw "Refusing to clean unsafe output path: $finalVersionDirectory"
 			}
 			Remove-DirectoryTree -Path $finalVersionDirectory
 		}
@@ -946,7 +946,7 @@ foreach ($engineInfo in $availableVersions)
 			SHA256 = $zipHash
 			Error = $null
 		})
-		Write-Host "[UE $engineVersion] 完成：$finalVersionDirectory"
+		Write-Host "[UE $engineVersion] Done: $finalVersionDirectory"
 	}
 	catch
 	{
@@ -961,7 +961,7 @@ foreach ($engineInfo in $availableVersions)
 		})
 		Write-Host `
 			-ForegroundColor Red `
-			"[UE $engineVersion] 构建失败：$($_.Exception.Message)"
+			"[UE $engineVersion] Build failed: $($_.Exception.Message)"
 	}
 	finally
 	{
@@ -997,7 +997,7 @@ foreach ($engineInfo in $availableVersions)
 					catch
 					{
 						Write-Warning (
-							"无法清理临时目录 '$temporaryPath'：" +
+							"Failed to clean up temporary directory '$temporaryPath': " +
 							$_.Exception.Message)
 					}
 				}
@@ -1026,29 +1026,29 @@ $summaryPath = Join-Path $outputRootPath 'BuildSummary.json'
 	[System.Text.UTF8Encoding]::new($false))
 
 Write-Host ''
-Write-Host '====================== 构建结果 ============================'
+Write-Host '====================== Build Results ============================'
 foreach ($result in $results)
 {
 	Write-Host " UE $($result.Version): $($result.Status)"
 	if ($result.Output)
 	{
-		Write-Host "   输出：$($result.Output)"
+		Write-Host "   Output: $($result.Output)"
 	}
 	if ($result.Zip)
 	{
-		Write-Host "   ZIP： $($result.Zip)"
-		Write-Host "   SHA： $($result.SHA256)"
+		Write-Host "   ZIP:   $($result.Zip)"
+		Write-Host "   SHA:   $($result.SHA256)"
 	}
 	if ($result.Error)
 	{
-		Write-Host "   错误：$($result.Error)"
+		Write-Host "   Error: $($result.Error)"
 	}
 }
 foreach ($skipped in $skippedVersions)
 {
 	Write-Host " UE $($skipped.Version): Skipped - $($skipped.Reason)"
 }
-Write-Host " 汇总：$summaryPath"
+Write-Host " Summary: $summaryPath"
 Write-Host '============================================================'
 
 $failedCount = @($results | Where-Object { $_.Status -eq 'Failed' }).Count

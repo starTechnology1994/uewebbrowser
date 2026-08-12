@@ -256,7 +256,7 @@ public class WebNativeBrowserCore : ModuleRules
 			// to Binaries/ThirdParty/CEF/Win64/ (same pattern as Linux).
 			// Using Source/ as the staging source avoids FilePatternException
 			// (source != dest), which would occur if we used Binaries/ as source.
-			// Skip libcef.lib, debug.log, bootstrap.exe, bootstrapc.exe —
+			// Skip libcef.lib and debug.log —
 			// none of these are needed at runtime.
 			string CefStageSource = CefRoot;
 			if (Directory.Exists(CefStageSource))
