@@ -2073,7 +2073,7 @@ bool FWebNativeBrowserCoreModule::EnsureCefInitialized()
 	Settings.persist_session_cookies = true;
 
 	// --- port Auto-Selection ---
-	int32 SelectedPort = 9223;
+	int32 SelectedPort = 19223;
 	{
 		bool bFound = false;
 		for (int32 Port = RuntimeOptions.RemoteDebuggingPortMin; Port <= RuntimeOptions.RemoteDebuggingPortMax; ++Port)

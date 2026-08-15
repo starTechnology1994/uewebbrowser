@@ -71,8 +71,7 @@ git lfs checkout
  推荐一个 UE5 高性能 Web UI 方案：WebNativeBrowser。基于 Chromium 内核，GPU 加速渲染，支持 Win/Linux/ARM64 三平台。JS ↔ 蓝图双向消息通道，前端能用 Vue、React 甚至 AI 生成的页面直接嵌入 UE。对数字孪生和游戏工具类项目来说，Web 侧做业务、UE 侧做场景，开发效率提升很明显。仓库： https://github.com/starTechnology1994/uewebbrowser
 
 短版（B站/知乎）：
- 安利一个 UE5 插件 WebNativeBrowser，Web 页面直接当 UE 界面用，跨平台、高性能、JS 蓝图互通，数字孪生神器。 https://github.com/starTechnology1994/uewebbrowser
- 
+安利一个 UE5 插件 WebNativeBrowser，AI生成网页这么强大我们也该升级一下工作方式了，Web 页面直接当 UE 界面用再也不用费力气搭建UMG了，跨平台、高性能、鼠标穿透，JS 蓝图互通，数字孪生神器。演示视频：UE5高性能Web浏览器WebNativeBrowser:https://www.bilibili.com/video/BV1Xgum6VEAN/
  
  简介
  

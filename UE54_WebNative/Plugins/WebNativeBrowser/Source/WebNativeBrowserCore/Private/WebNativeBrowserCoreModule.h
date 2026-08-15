@@ -45,7 +45,7 @@ private:
 	FDelegateHandle AppActivationHandle;
 	void* LibCefHandle = nullptr;
 	FOutputDevice* CefLogDevice = nullptr;
-	int32 ActualRemoteDebuggingPort = 9223;
+	int32 ActualRemoteDebuggingPort = 19223;
 	FString MultiOpenInstanceId;
 	bool bInstanceIdResolved = false;
 };
