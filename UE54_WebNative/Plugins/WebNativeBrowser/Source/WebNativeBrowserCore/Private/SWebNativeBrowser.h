@@ -19,6 +19,7 @@ class APlayerController;
 class UPrimitiveComponent;
 class UWidgetComponent;
 class FWidgetPath;
+struct FHitResult;
 struct FWebNativeAlphaTileResult;
 
 #if PLATFORM_LINUX
