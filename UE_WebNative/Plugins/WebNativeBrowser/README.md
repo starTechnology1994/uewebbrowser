@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
 
 WebNativeBrowser 是面向 Unreal Engine 5 的高性能企业级跨平台 Web UI
 与 Chromium 浏览器解决方案拥有原生级别的性能，提供原生浏览器体验，支持 Windows 和Linux（x86\_64、ARM64）。Linux 最低要求   GLIBC 2.17  ，详见
@@ -8,6 +8,7 @@ WebNativeBrowser 是面向 Unreal Engine 5 的高性能企业级跨平台 Web UI
 >
 > - 预编译插件下载：<https://github.com/starTechnology1994/uewebbrowser/releases>
 > - 文档与 Wiki：<https://github.com/starTechnology1994/uewebbrowser/wiki>
+> - Bilibili 视频教程：<https://space.bilibili.com/3546688536971381>
 > - 问题反馈：<https://github.com/starTechnology1994/uewebbrowser/issues>
 > - 商务联系（授权、合作、技术支持）：：：<startechnology1994@163.com>：：
 >
@@ -133,50 +134,9 @@ WebNativeBrowser 特别适用于数字孪生：让成熟 Web 技术承载数据�
 3. UI 控件库中拖入   WebNative Browser   控件
 4. 设置 `InitialURL` 即可加载网页
 
-### 授权流程
+### 商业授权
 
-插件采用授权文件机制，编辑器环境需要有效授权才能使用：
-
-| 步骤 | 操作                                                                  |
-| -- | ------------------------------------------------------------------- |
-| 1  | 启动编辑器运行一次，插件自动在`Saved/licenses/` 生成 `计算机名_用户名_machine_id.dat` 机器码文件 |
-| 2  | 将该机器码文件发送给授权方，获取`.license` 授权文件                                     |
-| 3  | 将`.license` 文件放入插件目录的 `Content/webnative/licenses/`，重启编辑器后授权生效      |
-
-> `.license`     的放置位置与插件安装位置对应  ，插件会自动查找，以下两种位置均支持：
->
-> - 项目级安装  ：`<项目>/Plugins/WebNativeBrowser/Content/webnative/licenses/`
-> - 引擎级安装（Fab 商城下载默认）  ：`<UE 引擎目录>/Engine/Plugins/Marketplace/WebNativeBrowser/Content/webnative/licenses/`
->
-> 插件通过 `IPluginManager` 定位自身 Content 目录，无论安装在项目还是引擎目录都能找到授权文件，无需修改任何配置。
-
-\*打包时 `.license` 会作为物理文件（NonUFS）随插件复制到目标位置的 `Content/webnative/licenses/`（不进 .pak），客户可随时替换该文件以更换或续期授权。
-\*打包后的程序续期，只需将 `.license` 放入 `<项目>/Saved/licenses/` 即可续期，无需重新打包（`Saved/licenses/` 优先级最高，用于按机器授权与续期）。
-
-### 收费标准
-
-WebNativeBrowser 定位为面向 Unreal Engine 5 的高性能企业级跨平台 Web UI
-与 Chromium 浏览器解决方案，提供个人版和商业版两种标准授权：
-
-| 授权类型 |     1 年授权 |     10 年授权 | 使用范围               |
-| ---- | --------: | ---------: | ------------------ |
-| 个人版  | 1,000 RMB |  8,000 RMB | 仅限购买者本人            |
-| 商业版  | 2,000 RMB | 15,000 RMB | 同一法律主体内部不限人数、设备和项目 |
-
-授权说明：
-
-- 个人版  ：仅限购买者本人使用，可用于本人独立开发的商业或非商业项目，不得用于企业、工作室或多人团队共同开发，不得转让、转售或共享授权文件。
-- 商业版  ：以单一法律主体名义购买，该主体内部不限项目、不限使用人数、支持多设备和最终应用打包分发。“不限人数”不自动覆盖母公司、子公司、关联公司、外包方或客户团队。可按正式销售政策申请合规发票。
-- 10 年授权  ：自激活日起连续 120 个月，在授权期内享有对应版本的使用权、适用更新和标准技术支持。它不是源代码授权，也不代表对未来所有 UE、操作系统或硬件环境作无条件支持。
-- 续费  ：年费到期后需重新购买授权。到期未续费的插件在编辑器中会显示水印，功能仍可正常使用；已打包发布的程序也会出现水印提示，不影响核心功能。
-- 退款  ：授权文件为数字商品，一经交付不支持退款。
-
-法律声明：
-
-- 未经授权使用、复制、传播本插件源代码或二进制文件，均属侵权行为。
-- 禁止逆向工程、反编译、反汇编本插件。
-- 授权方不对插件适用于特定用途做任何明示或暗示的保证。
-- 因使用本插件造成的任何直接或间接损失，授权方不承担责任。
+商业授权流程请参考 [13-Licensing](https://github.com/starTechnology1994/uewebbrowser/wiki/13-Licensing)。
 
 ***
 
@@ -596,8 +556,15 @@ allow_protected_media=true
 | 属性                              | 值     | 说明                 |
 | ------------------------------- | ----- | ------------------ |
 | bEnableMouseTransparency        | true  | 启用透明穿透             |
-| MouseTransparencyAlphaThreshold | 0-255 | 透明度阈值，低于此值穿透       |
-| MouseTransparencyMaskBlockSize  | 1-8   | 透明掩码块大小（性能 / 精度平衡） |
+| MouseTransparencyAlphaThreshold | 0-255 | Alpha 小于或等于此阈值时穿透  |
+| MouseTransparencyMaskBlockSize  | 1-16  | 透明掩码块大小（性能 / 精度平衡） |
+
+#### 透明区域场景 Primitive 事件桥（可选）
+
+| 属性                                          | 值     | 说明                                                                                                                                                 |
+| ------------------------------------------- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Use 3D Widget Component Mode`              | false | WebView 由世界空间 UWidgetComponent 承载时开启，指针路由交给 UE 3D 命中测试                                                                                             |
+| `Enable Transparent Scene Primitive Events` | false | 全屏 WebUI 的透明像素处，桥接场景 Actor/UPrimitiveComponent 的 Begin/End Cursor Over、Clicked、Released（需调用`SetTransparentScenePrimitiveEventsEnabled(true)` 显式开启） |
 
 ## 配置参考
 
@@ -635,8 +602,8 @@ allow_protected_media=true
 | ------------------------------ | ---- | ------ | ------------------------------------------------------------------------------------- |
 | `show_cef_performance_monitor` | bool | `true` | 在浏览器左上角显示实时性能叠加层（FPS、内存、渲染模式）                                                         |
 | `show_download_notification`   | bool | `true` | 显示内置下载进度条和完成/失败通知（白色 Material 风格 toast）。设为`false` 则仅广播 `WebNative` 下载事件，由开发者自行监听绘制 UI |
-| `debugging_port_min`           | int  | `9223` | 远程 DevTools 调试端口范围最小值。设为 0 则禁用远程调试                                                    |
-| `debugging_port_max`           | int  | `9262` | 远程 DevTools 调试端口范围最大值。插件会在此范围内选择首个可用端口。设定后可通过`http://localhost:<端口>` 访问 DevTools      |
+| `debugging_port_min`           | int  | `19223` | 远程 DevTools 调试端口范围最小值。设为 0 则禁用远程调试                                                   |
+| `debugging_port_max`           | int  | `19262` | 远程 DevTools 调试端口范围最大值。插件会在此范围内选择首个可用端口。设定后可通过`http://localhost:<端口>` 访问 DevTools     |
 
 ### 媒体权限策略
 
@@ -727,8 +694,8 @@ ctrl_scale=false
 gpu_shared_mutex_per_adapter=false
 show_cef_performance_monitor=true
 show_download_notification=true
-debugging_port_min=9223
-debugging_port_max=9262
+debugging_port_min=19223
+debugging_port_max=19262
 media_permission_policy=allow
 permission_prompt_policy=allow
 allow_microphone=true

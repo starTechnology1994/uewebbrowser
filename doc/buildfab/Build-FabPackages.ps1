@@ -844,7 +844,8 @@ foreach ($engineInfo in $availableVersions)
 			"-Plugin=$sourceDescriptor" `
 			"-Package=$workingPath" `
 			"-TargetPlatforms=$targetPlatformsArgument" `
-			-Rocket
+			-Rocket `
+			-precompile
 		if ($LASTEXITCODE -ne 0)
 		{
 			throw "RunUAT BuildPlugin returned error code $LASTEXITCODE."

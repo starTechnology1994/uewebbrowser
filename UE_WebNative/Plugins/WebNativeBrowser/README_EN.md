@@ -6,6 +6,7 @@ WebNativeBrowser is a high-performance, enterprise-grade, cross-platform Web UI 
 >
 > - Prebuilt plugin downloads: <https://github.com/starTechnology1994/uewebbrowser/releases>
 > - Documentation & Wiki: <https://github.com/starTechnology1994/uewebbrowser/wiki>
+> - Bilibili video tutorials: <https://space.bilibili.com/3546688536971381>
 > - Issue tracker: <https://github.com/starTechnology1994/uewebbrowser/issues>
 > - Business contact (licensing, partnership, technical support): **startechnology1994@163.com**
 >
@@ -131,49 +132,9 @@ WebNativeBrowser is especially suited to digital twins: let mature web technolog
 3. Drag in a **WebNative Browser** widget from the UI widget library
 4. Set `InitialURL` to load a web page
 
-### Licensing Process
+### Licensing
 
-The plugin uses a license file mechanism; the editor environment requires a valid license to use:
-
-| Step | Operation                                                                                                                                   |
-| ---- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1    | Run the editor once; the plugin automatically generates a `计算机名_用户名_machine_id.dat` machine code file in `Saved/licenses/` |
-| 2    | Send the machine code file to the licensor to obtain a `.license` file                                                             |
-| 3    | Put the `.license` file into the plugin's `Content/webnative/licenses/` directory, then restart the editor                                |
-
-> **The `.license` location must match where the plugin is installed**; the plugin locates it automatically, and both of the following locations are supported:
->
-> - **Project-level install**: `<Project>/Plugins/WebNativeBrowser/Content/webnative/licenses/`
-> - **Engine-level install (default for Fab Marketplace downloads)**: `<UE Engine Root>/Engine/Plugins/Marketplace/WebNativeBrowser/Content/webnative/licenses/`
->
-> The plugin resolves its own Content directory via `IPluginManager`, so it finds the license file whether the plugin is installed under the project or the engine — no configuration changes are required.
-
-*When packaging, the `.license` file is staged as a physical (NonUFS) file into the plugin's `Content/webnative/licenses/` at the target location (not inside the .pak), so customers can replace it at any time to change or renew the license.
-*To renew a packaged application, simply place the `.license` file into `<Project>/Saved/licenses/` — no repackaging is required (`Saved/licenses/` takes the highest priority and is used for per-machine licensing and renewal).
-
-### Pricing
-
-WebNativeBrowser is positioned as a high-performance, enterprise-grade cross-platform Web UI and Chromium browser solution for Unreal Engine 5, offering two standard license tiers (Individual and Commercial):
-
-| License Type | 1-Year License | 10-Year License | Usage Scope                                     |
-| ------------ | -------------: | --------------: | ----------------------------------------------- |
-| Individual   | 1,000 RMB      | 8,000 RMB       | Purchaser only                                  |
-| Commercial   | 2,000 RMB      | 15,000 RMB      | Unlimited people, devices and projects within the same legal entity |
-
-**License Notes:**
-
-- **Individual**: For use by the purchaser only, in their own independently developed commercial or non-commercial projects. Not for companies, studios, or multi-person teams. The license file cannot be transferred, resold, or shared.
-- **Commercial**: Purchased in the name of a single legal entity. Unlimited projects, unlimited users, multi-device support, and end-application distribution within that entity. "Unlimited users" does not automatically cover parent companies, subsidiaries, affiliated companies, outsourcers, or client teams. Compliant invoices can be issued per official sales policy.
-- **10-Year License**: 120 consecutive months from activation, covering the corresponding version's usage rights, applicable updates, and standard technical support during the term. It is not a source-code license and does not represent unconditional support for all future UE, OS, or hardware environments.
-- **Renewal**: After the annual term expires, a new license must be purchased. If not renewed, the plugin displays a watermark in the editor while remaining fully functional; packaged applications also show a watermark hint without affecting core functionality.
-- **Refunds**: License files are digital goods and are non-refundable once delivered.
-
-**Legal Notice:**
-
-- Unauthorized use, copying, or distribution of this plugin's source code or binaries constitutes infringement.
-- Reverse engineering, decompiling, or disassembling this plugin is prohibited.
-- The licensor makes no express or implied warranty that the plugin is fit for any particular purpose.
-- The licensor is not liable for any direct or indirect damages caused by the use of this plugin.
+For commercial licensing, see [13-Licensing](https://github.com/starTechnology1994/uewebbrowser/wiki/13-Licensing).
 
 ---
 
@@ -582,8 +543,15 @@ Mouse events over transparent areas of the web page pass through to the UE scene
 | Property                           | Value | Description                            |
 | ---------------------------------- | ----- | -------------------------------------- |
 | bEnableMouseTransparency           | true  | Enable transparent hit-through         |
-| MouseTransparencyAlphaThreshold    | 0-255 | Alpha threshold; below this value passes through |
-| MouseTransparencyMaskBlockSize     | 1-8   | Transparent mask block size (performance / precision trade-off) |
+| MouseTransparencyAlphaThreshold    | 0-255 | Pixels with Alpha less than or equal to this value pass through |
+| MouseTransparencyMaskBlockSize     | 1-16  | Transparent mask block size (performance / precision trade-off) |
+
+#### Transparent Scene Primitive Event Bridge (Optional)
+
+| Property | Value | Description |
+| ---------------------------------- | ----- | -------------------------------------- |
+| `Use 3D Widget Component Mode`     | false | Enable when the WebView is hosted by a world-space UWidgetComponent; pointer routing is handed to UE's 3D hit testing |
+| `Enable Transparent Scene Primitive Events` | false | Bridges Begin/End Cursor Over, Clicked and Released of scene Actors/UPrimitiveComponents at transparent pixels of the fullscreen WebUI (explicitly enable it via `SetTransparentScenePrimitiveEventsEnabled(true)`) |
 
 ## Configuration Reference
 
@@ -621,8 +589,8 @@ All configuration items live in the `[WebNative]` section of `Config/DefaultGame
 | ----------------------------------- | ---- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | `show_cef_performance_monitor`      | bool | `true`   | Shows a real-time performance overlay in the top-left of the browser (FPS, memory, rendering mode)                                        |
 | `show_download_notification`        | bool | `true`   | Shows built-in download progress bar and completion/failure notifications (white Material style toast). Set to `false` to only broadcast `WebNative` download events for developers to draw their own UI |
-| `debugging_port_min`                | int  | `9223`   | Minimum remote DevTools debugging port. Set to 0 to disable remote debugging                                                              |
-| `debugging_port_max`                | int  | `9262`   | Maximum remote DevTools debugging port. The plugin picks the first available port in this range. Access DevTools via `http://localhost:<port>` |
+| `debugging_port_min`                | int  | `19223`  | Minimum remote DevTools debugging port. Set to 0 to disable remote debugging                                                              |
+| `debugging_port_max`                | int  | `19262`  | Maximum remote DevTools debugging port. The plugin picks the first available port in this range. Access DevTools via `http://localhost:<port>` |
 
 ### Media Permission Policies
 
@@ -710,8 +678,8 @@ ctrl_scale=false
 gpu_shared_mutex_per_adapter=false
 show_cef_performance_monitor=true
 show_download_notification=true
-debugging_port_min=9223
-debugging_port_max=9262
+debugging_port_min=19223
+debugging_port_max=19262
 media_permission_policy=allow
 permission_prompt_policy=allow
 allow_microphone=true
