@@ -16,6 +16,8 @@
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "Components/PrimitiveComponent.h"
+#include "Components/WidgetComponent.h"
+#include "Layout/WidgetPath.h"
 #include "Engine/Engine.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/LocalPlayer.h"
@@ -24,6 +26,7 @@
 #include "GameFramework/PlayerController.h"
 #include "Framework/Application/IInputProcessor.h"
 #include "Framework/Application/SlateApplication.h"
+#include "Framework/Application/SlateUser.h"
 #include "GenericPlatform/GenericPlatformInput.h"
 #include "Misc/ScopeExit.h"
 #include "GenericPlatform/ITextInputMethodSystem.h"
@@ -6655,7 +6658,8 @@ void SWebNativeBrowser::RestoreTransparentScenePrimitivePlayerFlags()
 		&& !IsEngineExitRequested()
 		&& (TransparentScenePrimitiveViewportRouteDepth > 0
 			|| bPhysicalButtonStillDown
-			|| TransparentSceneViewportRoutes.Num() > 0))
+			|| TransparentSceneViewportRoutes.Num() > 0
+			|| TransparentSceneWidgetComponentRoutes.Num() > 0))
 	{
 		bTransparentScenePrimitivePlayerFlagsRestorePending = true;
 		GTransparentScenePrimitiveBridgeDrainOwner = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
@@ -6700,6 +6704,7 @@ void SWebNativeBrowser::FlushDeferredTransparentScenePrimitivePlayerFlags()
 	// removed or hidden and therefore no longer receives Tick or ButtonUp.
 	ReleaseCompletedTransparentSceneViewportRoutes();
 	ReleaseCompletedTransparentScenePrimitiveButtons();
+	ReleaseCompletedTransparentSceneWidgetComponentRoutes();
 	if (!bTransparentScenePrimitivePlayerFlagsRestorePending)
 	{
 		return;
@@ -6708,15 +6713,21 @@ void SWebNativeBrowser::FlushDeferredTransparentScenePrimitivePlayerFlags()
 	const bool bPhysicalButtonStillDown = FSlateApplication::IsInitialized()
 		&& FSlateApplication::Get().IsActive()
 		&& FSlateApplication::Get().GetPressedMouseButtons().Num() > 0;
-	if (!bPhysicalButtonStillDown && TransparentSceneViewportRoutes.Num() == 0)
+	if (!bPhysicalButtonStillDown
+		&& TransparentSceneViewportRoutes.Num() == 0
+		&& TransparentSceneWidgetComponentRoutes.Num() == 0)
 	{
 		RestoreTransparentScenePrimitivePlayerFlags();
 	}
 }
 
-bool SWebNativeBrowser::TryTraceScenePrimitive(const FVector2D& ScreenPosition, UPrimitiveComponent*& OutComponent) const
+bool SWebNativeBrowser::TryTraceScenePrimitive(const FVector2D& ScreenPosition, UPrimitiveComponent*& OutComponent, FHitResult* OutHitResult) const
 {
 	OutComponent = nullptr;
+	if (OutHitResult)
+	{
+		*OutHitResult = FHitResult();
+	}
 	APlayerController* PlayerController = TransparentScenePrimitivePlayer.Get();
 	if (!CanDispatchTransparentScenePrimitiveEvents() || !PlayerController)
 	{
@@ -6768,6 +6779,10 @@ bool SWebNativeBrowser::TryTraceScenePrimitive(const FVector2D& ScreenPosition, 
 	}
 
 	OutComponent = HitResult.Component.Get();
+	if (OutHitResult)
+	{
+		*OutHitResult = HitResult;
+	}
 	return IsValid(OutComponent);
 }
 
@@ -7005,6 +7020,9 @@ void SWebNativeBrowser::ReleaseStaleTransparentSceneButtonBeforeDown(const FPoin
 		static_cast<int32>(MouseEvent.GetPointerIndex()),
 		MouseEvent.GetEffectingButton()
 	};
+	// Retire any completed 3D UWidgetComponent route before classifying the new
+	// pixel, mirroring the stale primitive/viewport cleanup below.
+	ReleaseCompletedTransparentSceneWidgetComponentRoutes();
 	// A captured SViewport can consume Up without calling this SWidget. If a
 	// second Down/DoubleClick for the same key arrives before the next Tick,
 	// retire the previous physical and Primitive owners before classifying the
@@ -7092,6 +7110,90 @@ void SWebNativeBrowser::ReleaseCompletedTransparentSceneViewportRoutes()
 	}
 }
 
+bool SWebNativeBrowser::BuildSceneWidgetComponentPath(const FVector2D& ScreenPosition, FWidgetPath& OutPath, UWidgetComponent*& OutWidgetComponent) const
+{
+	OutWidgetComponent = nullptr;
+	OutPath = FWidgetPath();
+
+	UPrimitiveComponent* HitComponent = nullptr;
+	FHitResult HitResult;
+	if (!TryTraceScenePrimitive(ScreenPosition, HitComponent, &HitResult))
+	{
+		return false;
+	}
+
+	UWidgetComponent* WidgetComponent = Cast<UWidgetComponent>(HitComponent);
+	if (!IsValid(WidgetComponent) || !WidgetComponent->GetReceiveHardwareInput())
+	{
+		return false;
+	}
+
+	const FVector2D DrawSize = WidgetComponent->GetCurrentDrawSize();
+	if (DrawSize.X <= 0.0f || DrawSize.Y <= 0.0f)
+	{
+		return false;
+	}
+
+	// This mirrors FWidget3DHitTester::GetBubblePathAndVirtualCursors. The
+	// returned path starts at the widget's SVirtualWindow and every entry
+	// carries the FVirtualPointerPosition required by FEventRouter::Translate.
+	TArray<FWidgetAndPointer> HitPath = WidgetComponent->GetHitWidgetPath(HitResult.Location, false, 0.0f);
+	if (HitPath.Num() == 0 || !HitPath[0].Widget->Advanced_IsWindow())
+	{
+		return false;
+	}
+
+	FWidgetPath Path(HitPath);
+	if (!Path.IsValid())
+	{
+		return false;
+	}
+
+	OutWidgetComponent = WidgetComponent;
+	OutPath = MoveTemp(Path);
+	return true;
+}
+
+bool SWebNativeBrowser::OwnsTransparentSceneWidgetComponentPointer(const FPointerEvent& MouseEvent) const
+{
+	return TransparentSceneWidgetComponentRoutes.Contains(FSceneWidgetComponentPointerKey{
+		static_cast<int32>(MouseEvent.GetUserIndex()),
+		static_cast<int32>(MouseEvent.GetPointerIndex())
+	});
+}
+
+void SWebNativeBrowser::AddTransparentSceneWidgetComponentRoute(const FPointerEvent& MouseEvent)
+{
+	TransparentSceneWidgetComponentRoutes.Add(FSceneWidgetComponentPointerKey{
+		static_cast<int32>(MouseEvent.GetUserIndex()),
+		static_cast<int32>(MouseEvent.GetPointerIndex())
+	});
+}
+
+void SWebNativeBrowser::RemoveTransparentSceneWidgetComponentRoute(const FPointerEvent& MouseEvent)
+{
+	TransparentSceneWidgetComponentRoutes.Remove(FSceneWidgetComponentPointerKey{
+		static_cast<int32>(MouseEvent.GetUserIndex()),
+		static_cast<int32>(MouseEvent.GetPointerIndex())
+	});
+}
+
+void SWebNativeBrowser::ReleaseCompletedTransparentSceneWidgetComponentRoutes()
+{
+	if (TransparentSceneWidgetComponentRoutes.Num() == 0 || !FSlateApplication::IsInitialized())
+	{
+		return;
+	}
+
+	// Slate removes the released button before routing Up, so an empty pressed
+	// set means the pointer is no longer holding anything. The route is keyed
+	// by pointer (not button), so clear it once the whole sequence is done.
+	if (FSlateApplication::Get().GetPressedMouseButtons().Num() == 0)
+	{
+		TransparentSceneWidgetComponentRoutes.Reset();
+	}
+}
+
 void SWebNativeBrowser::BeginTransparentScenePrimitiveViewportRoute()
 {
 	++TransparentScenePrimitiveViewportRouteDepth;
@@ -7168,6 +7270,7 @@ void SWebNativeBrowser::ClearTransparentScenePrimitiveEventState(bool bDispatchB
 	if (bSlateWidgetDestructing || IsEngineExitRequested())
 	{
 		TransparentSceneViewportRoutes.Reset();
+		TransparentSceneWidgetComponentRoutes.Reset();
 	}
 
 	if (!bDispatchBalancedEvents || IsEngineExitRequested())
@@ -8040,14 +8143,48 @@ FReply SWebNativeBrowser::OnMouseButtonDown(const FGeometry& MyGeometry, const F
 	}
 
 	// Once this pointer owns a scene button, keep every additional button on
-	// the same SViewport route until the sequence is fully released. Splitting
-	// one pointer between CEF and the scene would make Move/Up ownership
+	// the same route until the sequence is fully released. Splitting one
+	// pointer between CEF and the scene would make Move/Up ownership
 	// ambiguous and can strand either side's pressed state.
 	const bool bScenePointerOwned = OwnsTransparentScenePrimitivePointer(MouseEvent);
 	const bool bTransparentPixel = bScenePointerOwned
 		|| ShouldMouseEventPassThrough(MyGeometry, MouseEvent, true);
 	if (bTransparentPixel)
 	{
+		// A 3D UWidgetComponent underneath a transparent pixel needs the official
+		// Slate pipeline (FWidgetPath + RoutePointer*Event). Both the direct
+		// SViewport->OnMouse* call and UPrimitiveComponent::DispatchOnClicked
+		// bypass the widget's internal Slate tree, so route it ourselves and
+		// never mix the two paths for the same pointer.
+		const bool bWidgetComponentPointerOwned = OwnsTransparentSceneWidgetComponentPointer(MouseEvent);
+		if (bWidgetComponentPointerOwned || !bScenePointerOwned)
+		{
+			FWidgetPath WidgetPath;
+			UWidgetComponent* WidgetComponent = nullptr;
+			if (BuildSceneWidgetComponentPath(MouseEvent.GetScreenSpacePosition(), WidgetPath, WidgetComponent))
+			{
+				if (!bWidgetComponentPointerOwned)
+				{
+					AddTransparentSceneWidgetComponentRoute(MouseEvent);
+				}
+#if WITH_WN
+				if (Impl)
+				{
+					Impl->ExecuteJavaScript(TEXT("window.dispatchEvent(new Event('blur'));document.dispatchEvent(new Event('focusout'));"));
+				}
+#endif
+				FReply WidgetReply = FSlateApplication::Get().RoutePointerDownEvent(WidgetPath, MouseEvent);
+				return WidgetReply.IsEventHandled() ? WidgetReply : FReply::Handled();
+			}
+			if (bWidgetComponentPointerOwned)
+			{
+				// The pointer was already routed through a 3D widget but no
+				// longer hits one. Keep the sequence on the Slate route instead
+				// of falling back to the Primitive/SViewport path mid-sequence.
+				return FReply::Handled();
+			}
+		}
+
 		TSharedPtr<SViewport> SceneViewport;
 		if (GEngine && GEngine->GameViewport)
 		{
@@ -8145,6 +8282,26 @@ FReply SWebNativeBrowser::OnMouseButtonDoubleClick(const FGeometry& MyGeometry, 
 		|| ShouldMouseEventPassThrough(MyGeometry, MouseEvent, true);
 	if (bTransparentPixel)
 	{
+		const bool bWidgetComponentPointerOwned = OwnsTransparentSceneWidgetComponentPointer(MouseEvent);
+		if (bWidgetComponentPointerOwned || !bScenePointerOwned)
+		{
+			FWidgetPath WidgetPath;
+			UWidgetComponent* WidgetComponent = nullptr;
+			if (BuildSceneWidgetComponentPath(MouseEvent.GetScreenSpacePosition(), WidgetPath, WidgetComponent))
+			{
+				if (!bWidgetComponentPointerOwned)
+				{
+					AddTransparentSceneWidgetComponentRoute(MouseEvent);
+				}
+				FReply WidgetReply = FSlateApplication::Get().RoutePointerDoubleClickEvent(WidgetPath, MouseEvent);
+				return WidgetReply.IsEventHandled() ? WidgetReply : FReply::Handled();
+			}
+			if (bWidgetComponentPointerOwned)
+			{
+				return FReply::Handled();
+			}
+		}
+
 		TSharedPtr<SViewport> SceneViewport;
 		if (GEngine && GEngine->GameViewport)
 		{
@@ -8209,7 +8366,8 @@ FReply SWebNativeBrowser::OnMouseButtonUp(const FGeometry& MyGeometry, const FPo
 	TSharedPtr<SWebNativeBrowser> BridgeKeepAlive;
 	if (bEnableTransparentScenePrimitiveEvents
 		|| PressedTransparentScenePrimitives.Num() > 0
-		|| TransparentSceneViewportRoutes.Num() > 0)
+		|| TransparentSceneViewportRoutes.Num() > 0
+		|| TransparentSceneWidgetComponentRoutes.Num() > 0)
 	{
 		BridgeKeepAlive = StaticCastSharedRef<SWebNativeBrowser>(AsShared());
 	}
@@ -8219,6 +8377,7 @@ FReply SWebNativeBrowser::OnMouseButtonUp(const FGeometry& MyGeometry, const FPo
 		MouseEvent.GetEffectingButton()
 	};
 	const bool bSceneButtonOwned = TransparentSceneViewportRoutes.Remove(SceneRouteKey) > 0;
+	const bool bWidgetComponentPointerOwned = OwnsTransparentSceneWidgetComponentPointer(MouseEvent);
 	if (bSceneButtonOwned)
 	{
 		BeginTransparentScenePrimitiveViewportRoute();
@@ -8242,9 +8401,36 @@ FReply SWebNativeBrowser::OnMouseButtonUp(const FGeometry& MyGeometry, const FPo
 #endif
 	// Disabling input during an active press must not strand Slate capture or
 	// leave CEF's button state pressed. Always complete a sequence we own.
-	if (!bAcceptsInput && !bWasCapturedByWebView && !bIsCompletingDrag && !bSceneButtonOwned)
+	if (!bAcceptsInput && !bWasCapturedByWebView && !bIsCompletingDrag && !bSceneButtonOwned && !bWidgetComponentPointerOwned)
 	{
 		return FReply::Unhandled();
+	}
+
+	if (bWidgetComponentPointerOwned)
+	{
+		// Complete the 3D widget sequence through Slate. If one of its inner
+		// widgets captured the pointer, Slate routes to the captor regardless of
+		// the path we pass; otherwise rebuild the current path for a normal up.
+		FWidgetPath WidgetPath;
+		UWidgetComponent* WidgetComponent = nullptr;
+		const bool bHasPath = BuildSceneWidgetComponentPath(MouseEvent.GetScreenSpacePosition(), WidgetPath, WidgetComponent);
+		bool bCaptured = false;
+		if (FSlateApplication::IsInitialized())
+		{
+			if (const TSharedPtr<FSlateUser> SlateUser = FSlateApplication::Get().GetUser(static_cast<int32>(MouseEvent.GetUserIndex())))
+			{
+				bCaptured = SlateUser->HasCapture(MouseEvent.GetPointerIndex());
+			}
+		}
+		if (bHasPath || bCaptured)
+		{
+			FSlateApplication::Get().RoutePointerUpEvent(WidgetPath, MouseEvent);
+		}
+		if (FSlateApplication::Get().GetPressedMouseButtons().Num() == 0)
+		{
+			RemoveTransparentSceneWidgetComponentRoute(MouseEvent);
+		}
+		return FReply::Handled();
 	}
 
 	if (bSceneButtonOwned
@@ -8289,6 +8475,20 @@ FReply SWebNativeBrowser::OnMouseMove(const FGeometry& MyGeometry, const FPointe
 		return FReply::Unhandled();
 	}
 	const bool bScenePointerOwned = OwnsTransparentScenePrimitivePointer(MouseEvent);
+	const bool bWidgetComponentPointerOwned = OwnsTransparentSceneWidgetComponentPointer(MouseEvent);
+
+	if (bWidgetComponentPointerOwned)
+	{
+		// A pointer that pressed on a 3D UWidgetComponent stays on the official
+		// Slate route until the matching ButtonUp, even when it no longer hits
+		// the widget or a transparent pixel. Passing an empty path when the hit
+		// is gone lets Slate emit the pending OnMouseLeave for the widget tree.
+		FWidgetPath WidgetPath;
+		UWidgetComponent* WidgetComponent = nullptr;
+		const bool bHasPath = BuildSceneWidgetComponentPath(MouseEvent.GetScreenSpacePosition(), WidgetPath, WidgetComponent);
+		FSlateApplication::Get().RoutePointerMoveEvent(bHasPath ? WidgetPath : FWidgetPath(), MouseEvent, false);
+		return FReply::Handled();
+	}
 
 	// When a UMG widget (EditableText, Button, etc.) is layered on top of
 	// the webview, Slate routes OnMouseMove to the UMG widget first.  Many
@@ -8308,6 +8508,18 @@ FReply SWebNativeBrowser::OnMouseMove(const FGeometry& MyGeometry, const FPointe
 	if (CapturedMouseButtonMask == 0
 		&& (bScenePointerOwned || ShouldMouseEventPassThrough(MyGeometry, MouseEvent)))
 	{
+		// A transparent pixel above a 3D UWidgetComponent must route hover
+		// through the official Slate pipeline so the widget's inner Slate tree
+		// receives enter/leave/move. The Primitive/SViewport path below only
+		// dispatches primitive-level cursor events and cannot reach it.
+		FWidgetPath WidgetPath;
+		UWidgetComponent* WidgetComponent = nullptr;
+		if (BuildSceneWidgetComponentPath(MouseEvent.GetScreenSpacePosition(), WidgetPath, WidgetComponent))
+		{
+			FSlateApplication::Get().RoutePointerMoveEvent(WidgetPath, MouseEvent, false);
+			return FReply::Handled();
+		}
+
 		if (bEnableTransparentScenePrimitiveEvents && !bScenePointerOwned)
 		{
 			UpdateTransparentScenePrimitiveHover(MyGeometry, MouseEvent.GetScreenSpacePosition(), true);
@@ -8401,6 +8613,16 @@ FReply SWebNativeBrowser::OnMouseWheel(const FGeometry& MyGeometry, const FPoint
 	if (OwnsTransparentScenePrimitivePointer(MouseEvent)
 		|| ShouldMouseEventPassThrough(MyGeometry, MouseEvent, true))
 	{
+		// A transparent pixel above a 3D UWidgetComponent must deliver the wheel
+		// through the official Slate pipeline to the widget's inner Slate tree.
+		FWidgetPath WidgetPath;
+		UWidgetComponent* WidgetComponent = nullptr;
+		if (BuildSceneWidgetComponentPath(MouseEvent.GetScreenSpacePosition(), WidgetPath, WidgetComponent))
+		{
+			FReply Reply = FSlateApplication::Get().RouteMouseWheelOrGestureEvent(WidgetPath, MouseEvent);
+			return Reply.IsEventHandled() ? Reply : FReply::Handled();
+		}
+
 		if (GEngine && GEngine->GameViewport)
 		{
 			if (TSharedPtr<SViewport> VP = GEngine->GameViewport->GetGameViewportWidget())

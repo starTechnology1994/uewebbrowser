@@ -140,11 +140,31 @@ try
 			[System.Text.UTF8Encoding]::new($false))
 	}
 
+	# WebNativeJsonLibrary is a UCLASS Blueprint Function Library. UHT always
+	# regenerates its reflection code, so Fab's from-source compile requires its
+	# implementation to remain available. It only depends on the engine's Json /
+	# JsonUtilities modules and exposes no proprietary logic, so it is safe to
+	# ship in source form alongside the precompiled Core module.
+	$jsonLibrarySource = Join-Path $corePrivate 'WebNativeJsonLibrary.cpp'
+	$jsonLibraryText = $null
+	if (Test-Path -LiteralPath $jsonLibrarySource -PathType Leaf)
+	{
+		$jsonLibraryText = [System.IO.File]::ReadAllText($jsonLibrarySource)
+	}
+
 	if (Test-Path -LiteralPath $corePrivate)
 	{
 		Remove-Item -LiteralPath $corePrivate -Recurse -Force
 	}
 	New-Item -ItemType Directory -Path $corePrivate -Force | Out-Null
+
+	if ($null -ne $jsonLibraryText)
+	{
+		[System.IO.File]::WriteAllText(
+			$jsonLibrarySource,
+			$jsonLibraryText,
+			[System.Text.UTF8Encoding]::new($false))
+	}
 
 	$coreStub = Join-Path $corePrivate 'WebNativeBrowserCorePrecompiled.cpp'
 	[System.IO.File]::WriteAllText(
@@ -174,11 +194,13 @@ try
 	$descriptor | ConvertTo-Json -Depth 20 |
 		Set-Content -LiteralPath $descriptorPath -Encoding UTF8
 
+	$allowedPrivateFiles = @(
+		'WebNativeBrowserCorePrecompiled.cpp',
+		'WebNativeJsonLibrary.cpp')
 	$privateImplementationFiles = @(
-		Get-ChildItem -LiteralPath $corePrivate -File
-	)
-	if ($privateImplementationFiles.Count -ne 1 -or
-		$privateImplementationFiles[0].Name -ne 'WebNativeBrowserCorePrecompiled.cpp')
+		Get-ChildItem -LiteralPath $corePrivate -File |
+			Where-Object { $_.Name -notin $allowedPrivateFiles })
+	if ($privateImplementationFiles.Count -ne 0)
 	{
 		throw 'The Core Private directory contains unexpected source files.'
 	}

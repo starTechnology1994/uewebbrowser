@@ -17,6 +17,8 @@ class FWebNativeBrowserRHIHelper;
 class FSlateTexture2DRHIRef;
 class APlayerController;
 class UPrimitiveComponent;
+class UWidgetComponent;
+class FWidgetPath;
 struct FWebNativeAlphaTileResult;
 
 #if PLATFORM_LINUX
@@ -201,7 +203,7 @@ private:
 	bool CanDispatchTransparentScenePrimitiveEvents() const;
 	void TryActivateTransparentScenePrimitiveEventBridge();
 	void RestoreTransparentScenePrimitivePlayerFlags();
-	bool TryTraceScenePrimitive(const FVector2D& ScreenPosition, UPrimitiveComponent*& OutComponent) const;
+	bool TryTraceScenePrimitive(const FVector2D& ScreenPosition, UPrimitiveComponent*& OutComponent, FHitResult* OutHitResult = nullptr) const;
 	void UpdateTransparentScenePrimitiveHover(const FGeometry& MyGeometry, const FVector2D& ScreenPosition, bool bTransparencyAlreadyConfirmed = false);
 	void TransitionTransparentScenePrimitiveHover(UPrimitiveComponent* NewComponent);
 	bool HandleTransparentScenePrimitiveButtonDown(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent);
@@ -211,6 +213,11 @@ private:
 	bool OwnsTransparentScenePrimitiveButton(const FPointerEvent& MouseEvent) const;
 	bool AddTransparentSceneViewportRoute(const FPointerEvent& MouseEvent);
 	void ReleaseCompletedTransparentSceneViewportRoutes();
+	bool BuildSceneWidgetComponentPath(const FVector2D& ScreenPosition, FWidgetPath& OutPath, UWidgetComponent*& OutWidgetComponent) const;
+	bool OwnsTransparentSceneWidgetComponentPointer(const FPointerEvent& MouseEvent) const;
+	void AddTransparentSceneWidgetComponentRoute(const FPointerEvent& MouseEvent);
+	void RemoveTransparentSceneWidgetComponentRoute(const FPointerEvent& MouseEvent);
+	void ReleaseCompletedTransparentSceneWidgetComponentRoutes();
 	void BeginTransparentScenePrimitiveViewportRoute();
 	void EndTransparentScenePrimitiveViewportRoute();
 	void ReleaseCompletedTransparentScenePrimitiveButtons();
@@ -337,12 +344,32 @@ private:
 		}
 	};
 
+	struct FSceneWidgetComponentPointerKey
+	{
+		int32 UserIndex = 0;
+		int32 PointerIndex = 0;
+
+		bool operator==(const FSceneWidgetComponentPointerKey& Other) const
+		{
+			return UserIndex == Other.UserIndex
+				&& PointerIndex == Other.PointerIndex;
+		}
+
+		friend uint32 GetTypeHash(const FSceneWidgetComponentPointerKey& Key)
+		{
+			return HashCombine(
+				::GetTypeHash(Key.UserIndex),
+				::GetTypeHash(Key.PointerIndex));
+		}
+	};
+
 	bool bEnableTransparentScenePrimitiveEvents = false;
 	TWeakObjectPtr<APlayerController> TransparentScenePrimitivePlayer;
 	TWeakObjectPtr<APlayerController> TransparentScenePrimitiveLeasePlayer;
 	TWeakObjectPtr<UPrimitiveComponent> HoveredTransparentScenePrimitive;
 	TMap<FScenePrimitivePointerKey, TWeakObjectPtr<UPrimitiveComponent>> PressedTransparentScenePrimitives;
 	TSet<FScenePrimitivePointerKey> TransparentSceneViewportRoutes;
+	TSet<FSceneWidgetComponentPointerKey> TransparentSceneWidgetComponentRoutes;
 	bool bOwnsTransparentScenePrimitivePlayerFlags = false;
 	bool bTransparentScenePrimitivePlayerFlagsRestorePending = false;
 	bool bTransparentScenePrimitiveConflictLogged = false;

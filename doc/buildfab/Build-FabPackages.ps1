@@ -509,11 +509,31 @@ function ConvertTo-ClosedPackage
 	Remove-StaleCefFiles -PackageRoot $PackageRoot
 	New-ProtectedPrecompiledStore -PackageRoot $PackageRoot
 
+	# WebNativeJsonLibrary is a UCLASS Blueprint Function Library. UHT always
+	# regenerates its reflection code, so Fab's from-source compile requires its
+	# implementation to remain available. It only depends on the engine's Json /
+	# JsonUtilities modules and exposes no proprietary logic, so it is safe to
+	# ship in source form alongside the precompiled Core module.
+	$jsonLibrarySource = Join-Path $corePrivate 'WebNativeJsonLibrary.cpp'
+	$jsonLibraryText = $null
+	if (Test-Path -LiteralPath $jsonLibrarySource -PathType Leaf)
+	{
+		$jsonLibraryText = [System.IO.File]::ReadAllText($jsonLibrarySource)
+	}
+
 	if (Test-Path -LiteralPath $corePrivate)
 	{
 		Remove-DirectoryTree -Path $corePrivate
 	}
 	New-Item -ItemType Directory -Path $corePrivate -Force | Out-Null
+
+	if ($null -ne $jsonLibraryText)
+	{
+		[System.IO.File]::WriteAllText(
+			$jsonLibrarySource,
+			$jsonLibraryText,
+			[System.Text.UTF8Encoding]::new($false))
+	}
 
 	$coreStub = Join-Path $corePrivate 'WebNativeBrowserCorePrecompiled.cpp'
 	[System.IO.File]::WriteAllText(
@@ -538,9 +558,13 @@ function ConvertTo-ClosedPackage
 		-DescriptorPath $descriptorPath `
 		-TargetPlatforms $TargetPlatforms
 
-	$privateFiles = @(Get-ChildItem -LiteralPath $corePrivate -File)
-	if ($privateFiles.Count -ne 1 -or
-		$privateFiles[0].Name -ne 'WebNativeBrowserCorePrecompiled.cpp')
+	$allowedPrivateFiles = @(
+		'WebNativeBrowserCorePrecompiled.cpp',
+		'WebNativeJsonLibrary.cpp')
+	$unexpectedPrivateFiles = @(
+		Get-ChildItem -LiteralPath $corePrivate -File |
+			Where-Object { $_.Name -notin $allowedPrivateFiles })
+	if ($unexpectedPrivateFiles.Count -ne 0)
 	{
 		throw 'Unexpected implementation sources still present in the Core Private directory.'
 	}
