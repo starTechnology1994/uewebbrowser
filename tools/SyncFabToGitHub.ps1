@@ -23,7 +23,7 @@ $BranchMap = @{
     "main" = @{ Branch = "main";           Source = "UE5.8\WebNativeBrowser" }
 }
 
-$CommitPrefix = "sync Fab release - fix review issues (remove LICENSE, add PlatformAllowList, FilterPlugin, Bin-to-Binaries mapping, copyright header)"
+$CommitPrefix = "rebuild precompiled binaries - fix LNK2019 WebNativeJsonLibrary, add MarketplaceURL, add 3D widgets"
 
 # ── helpers ──────────────────────────────────────────────────
 
