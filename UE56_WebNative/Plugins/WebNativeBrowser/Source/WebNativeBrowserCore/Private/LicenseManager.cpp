@@ -25,6 +25,9 @@
 #include "GenericPlatform/GenericPlatformMisc.h"
 
 #if PLATFORM_WINDOWS
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <intrin.h>
 // windows.h 定义了 GetComputerName/GetEnvironmentVariable 宏, 与 UE API 冲突
