@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   将 FabRelease 中的插件 ZIP 包复制到 GitRelease 并推送到 Git 仓库 Release
 
@@ -46,8 +46,7 @@ param(
 $DefaultReleaseVersion = "v1.0.0"
 
 # Git 仓库信息（gh release 需要）
-#   格式: owner/repo   例如: sunrui19950401/webnativebrowser
-$GitHubRepo = "sunrui19950401/webnativebrowser"
+$GitHubRepo = "starTechnology1994/uewebbrowser"
 
 # 所有支持的 UE 版本
 $AllUEVersions = @("5.1", "5.2", "5.3", "5.4", "5.5", "5.6", "5.7", "5.8")
