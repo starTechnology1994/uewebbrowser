@@ -6356,6 +6356,7 @@ bool SWebNativeBrowser::IsInputSequenceActive() const
 	if (CapturedMouseButtonMask != 0
 		|| PressedTransparentScenePrimitives.Num() != 0
 		|| TransparentSceneViewportRoutes.Num() != 0
+		|| TransparentSceneWidgetComponentRoutes.Num() != 0
 		|| HasMouseCapture())
 	{
 		return true;
@@ -7143,7 +7144,55 @@ bool SWebNativeBrowser::BuildSceneWidgetComponentPath(const FVector2D& ScreenPos
 		return false;
 	}
 
-	FWidgetPath Path(HitPath);
+	// Match FHittestGrid's canonical 3D-widget path: the real application
+	// window hierarchy must lead to SViewport, followed by the virtual
+	// SVirtualWindow -> leaf extension returned by UWidgetComponent. Keeping
+	// the physical prefix is essential after mouse capture: FWeakWidgetPath
+	// uses SViewport::TranslateMouseCoordinateForCustomHitTestChild to rebuild
+	// the virtual pointer position for every subsequent Move and Up.
+	TSharedPtr<SViewport> SceneViewport;
+	if (APlayerController* PlayerController = TransparentScenePrimitivePlayer.Get())
+	{
+		if (ULocalPlayer* LocalPlayer = PlayerController->GetLocalPlayer())
+		{
+			if (UGameViewportClient* ViewportClient = LocalPlayer->ViewportClient)
+			{
+				SceneViewport = ViewportClient->GetGameViewportWidget();
+			}
+		}
+	}
+	if (!SceneViewport.IsValid() || !FSlateApplication::IsInitialized())
+	{
+		return false;
+	}
+	if (HitPath[0].Widget->GetParentWidget() != SceneViewport)
+	{
+		// Never splice a virtual path owned by another viewport into this
+		// player's physical window path.
+		return false;
+	}
+
+	FWidgetPath ViewportPath;
+	if (!FSlateApplication::Get().GeneratePathToWidgetUnchecked(
+		SceneViewport.ToSharedRef(),
+		ViewportPath,
+		EVisibility::All)
+		|| !ViewportPath.IsValid()
+		|| ViewportPath.Widgets.Num() == 0
+		|| ViewportPath.GetLastWidget() != SceneViewport)
+	{
+		return false;
+	}
+
+	TArray<FWidgetAndPointer> CompletePath;
+	CompletePath.Reserve(ViewportPath.Widgets.Num() + HitPath.Num());
+	for (int32 WidgetIndex = 0; WidgetIndex < ViewportPath.Widgets.Num(); ++WidgetIndex)
+	{
+		CompletePath.Emplace(ViewportPath.Widgets[WidgetIndex]);
+	}
+	CompletePath.Append(HitPath);
+
+	FWidgetPath Path(CompletePath);
 	if (!Path.IsValid())
 	{
 		return false;
@@ -8063,6 +8112,13 @@ void SWebNativeBrowser::Tick(const FGeometry& AllottedGeometry, const double InC
 	{
 		ReleaseCompletedTransparentSceneViewportRoutes();
 	}
+	if (TransparentSceneWidgetComponentRoutes.Num() > 0)
+	{
+		// Correct inner capture routes Up directly to the 3D widget, so the
+		// outer WebView may not receive OnMouseButtonUp. Retire the route once
+		// Slate reports that the physical sequence has completed.
+		ReleaseCompletedTransparentSceneWidgetComponentRoutes();
+	}
 	if (bEnableTransparentScenePrimitiveEvents)
 	{
 		TryActivateTransparentScenePrimitiveEventBridge();
@@ -8173,8 +8229,16 @@ FReply SWebNativeBrowser::OnMouseButtonDown(const FGeometry& MyGeometry, const F
 					Impl->ExecuteJavaScript(TEXT("window.dispatchEvent(new Event('blur'));document.dispatchEvent(new Event('focusout'));"));
 				}
 #endif
-				FReply WidgetReply = FSlateApplication::Get().RoutePointerDownEvent(WidgetPath, MouseEvent);
-				return WidgetReply.IsEventHandled() ? WidgetReply : FReply::Handled();
+				const FReply WidgetReply = FSlateApplication::Get().RoutePointerDownEvent(WidgetPath, MouseEvent);
+				// The inner route already applies focus/capture. Returning its reply
+				// from this outer WebView route would process it again against the
+				// wrong path and tear down the newly established capture.
+				FReply OuterReply = FReply::Handled();
+				if (!WidgetReply.ShouldThrottle())
+				{
+					OuterReply.PreventThrottling();
+				}
+				return OuterReply;
 			}
 			if (bWidgetComponentPointerOwned)
 			{
@@ -8293,8 +8357,8 @@ FReply SWebNativeBrowser::OnMouseButtonDoubleClick(const FGeometry& MyGeometry, 
 				{
 					AddTransparentSceneWidgetComponentRoute(MouseEvent);
 				}
-				FReply WidgetReply = FSlateApplication::Get().RoutePointerDoubleClickEvent(WidgetPath, MouseEvent);
-				return WidgetReply.IsEventHandled() ? WidgetReply : FReply::Handled();
+				FSlateApplication::Get().RoutePointerDoubleClickEvent(WidgetPath, MouseEvent);
+				return FReply::Handled();
 			}
 			if (bWidgetComponentPointerOwned)
 			{
@@ -8549,7 +8613,13 @@ FReply SWebNativeBrowser::OnMouseMove(const FGeometry& MyGeometry, const FPointe
 	}
 
 	SendMouseMove(MyGeometry, MouseEvent, false);
-	return CapturedMouseButtonMask != 0
+	// Capture only once. FSlateUser::SetPointerCaptor releases the existing
+	// captor even when it is the same widget; requesting CaptureMouse on every
+	// move would fire OnMouseCaptureLost and synthesize a CEF mouse-up, which
+	// breaks HTML slider/drag sequences after their first move.
+	const bool bNeedsMouseCapture = CapturedMouseButtonMask != 0
+		&& !HasMouseCaptureByUser(MouseEvent.GetUserIndex(), MouseEvent.GetPointerIndex());
+	return bNeedsMouseCapture
 		? FReply::Handled().CaptureMouse(AsShared())
 		: FReply::Handled();
 }
@@ -8619,8 +8689,8 @@ FReply SWebNativeBrowser::OnMouseWheel(const FGeometry& MyGeometry, const FPoint
 		UWidgetComponent* WidgetComponent = nullptr;
 		if (BuildSceneWidgetComponentPath(MouseEvent.GetScreenSpacePosition(), WidgetPath, WidgetComponent))
 		{
-			FReply Reply = FSlateApplication::Get().RouteMouseWheelOrGestureEvent(WidgetPath, MouseEvent);
-			return Reply.IsEventHandled() ? Reply : FReply::Handled();
+			FSlateApplication::Get().RouteMouseWheelOrGestureEvent(WidgetPath, MouseEvent);
+			return FReply::Handled();
 		}
 
 		if (GEngine && GEngine->GameViewport)
