@@ -2133,25 +2133,43 @@ public:
 
 	virtual TSharedPtr<FGenericWindow> GetWindow() override
 	{
-		if (CachedSlateWindow.IsValid())
-		{
-			return CachedSlateWindow.Pin()->GetNativeWindow();
-		}
-
 		if (!FSlateApplication::IsInitialized())
 		{
 			return nullptr;
 		}
 
+		// Resolve the owning Slate window. In 2D this is a real OS window; in 3D
+		// UWidgetComponent it is an SVirtualWindow, whose native window is an empty
+		// FGenericWindow with a null OS handle that cannot host an IME context.
 		const TSharedPtr<SWidget> Widget = OwnerWidget.Pin();
-		if (!Widget.IsValid())
+		if (Widget.IsValid())
 		{
-			return nullptr;
+			if (!CachedSlateWindow.IsValid())
+			{
+				CachedSlateWindow = FSlateApplication::Get().FindWidgetWindow(Widget.ToSharedRef());
+			}
+			if (const TSharedPtr<SWindow> SlateWindow = CachedSlateWindow.Pin())
+			{
+				const TSharedPtr<FGenericWindow> NativeWindow = SlateWindow->GetNativeWindow();
+				if (NativeWindow.IsValid() && NativeWindow->GetOSWindowHandle())
+				{
+					return NativeWindow;
+				}
+			}
 		}
 
-		TSharedPtr<SWindow> SlateWindow = FSlateApplication::Get().FindWidgetWindow(Widget.ToSharedRef());
-		CachedSlateWindow = SlateWindow;
-		return SlateWindow.IsValid() ? SlateWindow->GetNativeWindow() : nullptr;
+		// Fallback: bind the IME to the game viewport's real OS window so that
+		// Chinese IME activation works inside 3D widgets.
+		if (GEngine && GEngine->GameViewport)
+		{
+			const TSharedPtr<SWindow> ViewportWindow = GEngine->GameViewport->GetWindow();
+			if (ViewportWindow.IsValid())
+			{
+				return ViewportWindow->GetNativeWindow();
+			}
+		}
+
+		return nullptr;
 	}
 
 	virtual void BeginComposition() override
