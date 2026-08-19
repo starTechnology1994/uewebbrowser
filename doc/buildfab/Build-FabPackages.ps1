@@ -375,7 +375,12 @@ function New-ProtectedPrecompiledStore
 			Get-ChildItem -LiteralPath $intermediateRoot -Recurse -File |
 				Where-Object {
 					$segments = $_.FullName -split '[\\/]'
-					$segments -contains 'WebNativeBrowserCore'
+					# Fab 的 BuiltToScan 沙箱会把解压出的文件设为只读，UHT 重写已存在的
+					# Inc/<Module>/UHT/*.generated.h|*.gen.cpp 时 tmp+rename 覆盖失败
+					# （"Failed to rename exported file"）。排除 Inc 下的 UHT 输出，
+					# 让 Fab 编译环境在空目录中重新生成，避免与预编译产物冲突。
+					$segments -contains 'WebNativeBrowserCore' -and
+					$segments -notcontains 'Inc'
 				})
 	}
 

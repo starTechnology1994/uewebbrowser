@@ -18,6 +18,26 @@ public class WebNativeBrowserCore : ModuleRules
 		return SourceInfo.Length == DestinationInfo.Length;
 	}
 
+	// File.Copy preserves the source's read-only attribute. Fab's BuiltToScan
+	// sandbox marks every unpacked file read-only, so without clearing the
+	// attribute the restored Intermediate/Binaries files are read-only too and
+	// UHT / the compiler cannot overwrite them ("Failed to rename exported file").
+	private static void MakeWritable(string Path)
+	{
+		try
+		{
+			FileAttributes Attributes = File.GetAttributes(Path);
+			if ((Attributes & FileAttributes.ReadOnly) != 0)
+			{
+				File.SetAttributes(Path, Attributes & ~FileAttributes.ReadOnly);
+			}
+		}
+		catch (IOException)
+		{
+			// A concurrent UBT process may still be completing the same restore.
+		}
+	}
+
 	private static void RestoreProtectedFile(string Source, string Destination)
 	{
 		string DestinationDirectory = Path.GetDirectoryName(Destination);
@@ -30,6 +50,9 @@ public class WebNativeBrowserCore : ModuleRules
 		{
 			if (ProtectedFilesMatch(Source, Destination))
 			{
+				// Already present (possibly restored by a concurrent UBT process).
+				// Make sure it is writable too, not just when we copy it.
+				MakeWritable(Destination);
 				return;
 			}
 
@@ -53,6 +76,7 @@ public class WebNativeBrowserCore : ModuleRules
 
 				if (ProtectedFilesMatch(Source, Destination))
 				{
+					MakeWritable(Destination);
 					return;
 				}
 			}
@@ -130,6 +154,10 @@ public class WebNativeBrowserCore : ModuleRules
 				RestoreProtectedFile(Source, Destination);
 				++RestoredFiles;
 			}
+			// Fab's BuiltToScan marks unpacked files read-only; File.Copy inherits
+			// that attribute, leaving the restored artifact read-only. Clear it so
+			// UHT and the compiler can regenerate/overwrite these files in-place.
+			MakeWritable(Destination);
 		}
 
 		if (RestoredFiles > 0)
