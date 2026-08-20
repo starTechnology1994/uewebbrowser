@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿# WebNative Browser Plugin
 
 WebNativeBrowser 是面向 Unreal Engine 5 的高性能企业级跨平台 Web UI
 与 Chromium 浏览器解决方案拥有原生级别的性能，提供原生浏览器体验，支持 Windows 和Linux（x86\_64、ARM64）。Linux 最低要求   GLIBC 2.17  ，详见
@@ -10,9 +10,9 @@ WebNativeBrowser 是面向 Unreal Engine 5 的高性能企业级跨平台 Web UI
 > - 文档与 Wiki：<https://github.com/starTechnology1994/uewebbrowser/wiki>
 > - Bilibili 视频教程：<https://space.bilibili.com/3546688536971381>
 > - 问题反馈：<https://github.com/starTechnology1994/uewebbrowser/issues>
-> - 商务联系（授权、合作、技术支持）：：：<startechnology1994@163.com>：：
+> - 商务联系（合作、技术支持）：：：<startechnology1994@163.com>：：
 >
-> 闭源发行版（Fab）面向已购买授权的用户；二进制与该仓库内容保持一致，源码仓库仅做对外公开版本与文档维护。
+> 闭源发行版（Fab）面向已购买的用户；二进制与该仓库内容保持一致，源码仓库仅做对外公开版本与文档维护。
 
 ***
 
@@ -161,13 +161,11 @@ git lfs pull
 3. UI 控件库中拖入 `WebNative Browser` 控件
 4. 设置 `InitialURL` 即可加载网页
 
-### 商业授权
-
-商业授权流程请参考 [13-Licensing](https://github.com/starTechnology1994/uewebbrowser/wiki/13-Licensing)。
-
 ***
 
-## JS ↔ UE 双向通信
+## FAQ 与已知问题
+
+JS ↔ UE 双向通信
 
 插件通过 `functionName` + `messageBody` 消息通道实现 UE 与 JS 之间的双向通信。
 
@@ -418,7 +416,7 @@ WebNative.on('webNativeDownloadFailed', function(body) {
 
 Linux 对话框模块只依赖 Runtime Slate，不依赖 `DesktopPlatform`、`SlateFileDialogs`
 或 `DirectoryWatcher`，因此可以进入 Linux Shipping 包。选择结果会回到 CEF UI
-线程并继续使用 Chromium 的标准文件授权/下载流程。
+线程并继续使用 Chromium 的标准文件上传/下载流程。
 
 > 无桌面环境注意  ：独立 Slate 窗口仍需要可用的本机窗口与输入环境。
 > 纯 headless 或像素流送中的“远端用户本机文件选择”不是同一问题；后者需要浏览器端

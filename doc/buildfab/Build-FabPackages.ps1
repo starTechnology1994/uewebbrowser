@@ -359,11 +359,21 @@ function New-ProtectedPrecompiledStore
 {
 	param([Parameter(Mandatory = $true)][string]$PackageRoot)
 
-	$storeRoot = Join-Path $PackageRoot 'Resources\WebNativePrecompiled'
+	# 预编译受保护存储放在 Source/ThirdParty（Fab 认可第三方库位置），
+	# 构建时由 Build.cs 恢复到 Binaries/Intermediate。
+	$storeRoot = Join-Path $PackageRoot (
+		'Source\ThirdParty\WebNativeBrowserPrecompiled')
 	$payloadRoot = Join-Path $storeRoot 'Payload'
 	if (Test-Path -LiteralPath $storeRoot)
 	{
 		Remove-DirectoryTree -Path $storeRoot
+	}
+	# 清理旧版布局残留（Resources/WebNativePrecompiled），避免成品包同时包含
+	# 新旧两个预编译存储导致 Fab 再次识别为预编译二进制。
+	$legacyStoreRoot = Join-Path $PackageRoot 'Resources\WebNativePrecompiled'
+	if (Test-Path -LiteralPath $legacyStoreRoot)
+	{
+		Remove-DirectoryTree -Path $legacyStoreRoot
 	}
 	New-Item -ItemType Directory -Path $payloadRoot -Force | Out-Null
 
@@ -423,15 +433,19 @@ function New-ProtectedPrecompiledStore
 		$relativePath = $artifactFile.FullName.Substring(
 			$normalizedPackageRoot.Length).TrimStart('\', '/')
 		if ([string]::IsNullOrWhiteSpace($relativePath) -or
-			$relativePath.StartsWith('Resources\WebNativePrecompiled\'))
+			$relativePath.StartsWith('Source\ThirdParty\WebNativeBrowserPrecompiled\'))
 		{
 			throw "Invalid protected store source path: $($artifactFile.FullName)"
 		}
 
 		# Fab 扫描器会忽略 .o/.obj/.precompiled 等构建中间产物（目录因此被判为
-		# 空文件夹），并把 .dll/.lib 识别为库文件（要求位于 Source/ThirdParty）。
-		# 给所有受保护中间产物追加 .wnb 伪装后缀；Build.cs 恢复时逆映射回真实名称。
-		$destination = Join-Path $payloadRoot ($relativePath + '.wnb')
+		# 空文件夹），把 .dll/.lib 识别为库文件（要求位于 Source/ThirdParty），
+		# 并点名禁止 Binaries/Build/Intermediate/Saved 等本地生成目录。
+		# 给所有受保护中间产物追加 .wnb 伪装后缀，并把 Intermediate/Build 重命名
+		# 为 Intermediate/Wnb；Build.cs 恢复时逆映射回真实名称。
+		$storeRelative = $relativePath -replace
+			'^Intermediate\\Build', 'Intermediate\Wnb'
+		$destination = Join-Path $payloadRoot ($storeRelative + '.wnb')
 		$destinationDirectory = Split-Path -Parent $destination
 		New-Item -ItemType Directory -Path $destinationDirectory -Force |
 			Out-Null
@@ -444,7 +458,7 @@ function New-ProtectedPrecompiledStore
 
 		$totalBytes += $artifactFile.Length
 		$manifestFiles += [ordered]@{
-			Path = ($relativePath + '.wnb').Replace('\', '/')
+			Path = ($storeRelative + '.wnb').Replace('\', '/')
 			Bytes = $artifactFile.Length
 		}
 	}
@@ -648,9 +662,9 @@ function ConvertTo-ClosedPackage
 	}
 
 	$protectedManifest = Join-Path $PackageRoot (
-		'Resources\WebNativePrecompiled\Manifest.json')
+		'Source\ThirdParty\WebNativeBrowserPrecompiled\Manifest.json')
 	$protectedPayload = Join-Path $PackageRoot (
-		'Resources\WebNativePrecompiled\Payload')
+		'Source\ThirdParty\WebNativeBrowserPrecompiled\Payload')
 	if (-not (Test-Path -LiteralPath $protectedManifest -PathType Leaf) -or
 		-not (Test-Path -LiteralPath $protectedPayload -PathType Container))
 	{
@@ -933,7 +947,7 @@ foreach ($engineInfo in $availableVersions)
 
 		# Fab Code Plugin requirement: the package must not contain Binaries/
 		# or Intermediate/. Precompiled files are kept in
-		# Resources/WebNativePrecompiled/Payload/ and restored via the
+		# Source/ThirdParty/WebNativeBrowserPrecompiled/Payload/ and restored via the
 		# bUsePrecompiled mechanism when the user project compiles.
 		@('Binaries', 'Intermediate') | ForEach-Object {
 			$cleanPath = Join-Path $stagedPlugin $_

@@ -107,8 +107,9 @@ public class WebNativeBrowserCore : ModuleRules
 	{
 		string PayloadRoot = Path.Combine(
 			PluginDirectory,
-			"Resources",
-			"WebNativePrecompiled",
+			"Source",
+			"ThirdParty",
+			"WebNativeBrowserPrecompiled",
 			"Payload");
 		if (!Directory.Exists(PayloadRoot))
 		{
@@ -147,6 +148,12 @@ public class WebNativeBrowserCore : ModuleRules
 			{
 				RelativePath = "Intermediate" + RelativePath.Substring(3);
 			}
+
+			// Fab 点名禁止 Build 等本地生成目录；打包脚本把 Payload 内的
+			// Intermediate/Build 重命名为 Intermediate/Wnb，这里逆映射。
+			RelativePath = RelativePath.Replace(
+				"Intermediate" + Path.DirectorySeparatorChar + "Wnb",
+				"Intermediate" + Path.DirectorySeparatorChar + "Build");
 
 			// Fab 扫描器会忽略 .o/.obj/.precompiled 等构建中间产物（目录因此被判为
 			// 空文件夹），并把 .dll 识别为库文件（要求位于 Source/ThirdParty）。
