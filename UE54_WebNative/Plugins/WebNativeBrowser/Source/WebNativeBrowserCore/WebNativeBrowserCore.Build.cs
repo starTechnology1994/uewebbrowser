@@ -148,6 +148,14 @@ public class WebNativeBrowserCore : ModuleRules
 				RelativePath = "Intermediate" + RelativePath.Substring(3);
 			}
 
+			// Fab 扫描器会忽略 .o/.obj/.precompiled 等构建中间产物（目录因此被判为
+			// 空文件夹），并把 .dll 识别为库文件（要求位于 Source/ThirdParty）。
+			// 打包脚本为 Payload 内的受保护文件追加 .wnb 伪装后缀，这里逆映射。
+			if (RelativePath.EndsWith(".wnb", StringComparison.OrdinalIgnoreCase))
+			{
+				RelativePath = RelativePath.Substring(0, RelativePath.Length - 4);
+			}
+
 			string Destination = Path.Combine(PluginDirectory, RelativePath);
 			if (!ProtectedFilesMatch(Source, Destination))
 			{
@@ -165,6 +173,36 @@ public class WebNativeBrowserCore : ModuleRules
 			System.Console.WriteLine(
 				"WebNativeBrowser: restored {0} protected precompiled artifact(s) after Clean.",
 				RestoredFiles);
+		}
+
+		// Fab 要求 C++ 库文件位于 Source/ThirdParty，所以预编译模块 DLL 存储在
+		// Source/ThirdParty/WebNativeBrowserPrecompiled/Win64；运行时/编辑器需要它
+		// 位于 Binaries/Win64，这里在 UBT 规则解析阶段恢复到目标位置。
+		string ThirdPartyStore = Path.Combine(
+			PluginDirectory,
+			"Source",
+			"ThirdParty",
+			"WebNativeBrowserPrecompiled",
+			"Win64");
+		if (Directory.Exists(ThirdPartyStore))
+		{
+			foreach (string StoredDll in Directory.EnumerateFiles(
+				ThirdPartyStore,
+				"*.dll",
+				SearchOption.TopDirectoryOnly))
+			{
+				string DllDestination = Path.Combine(
+					PluginDirectory,
+					"Binaries",
+					"Win64",
+					Path.GetFileName(StoredDll));
+				if (!ProtectedFilesMatch(StoredDll, DllDestination))
+				{
+					RestoreProtectedFile(StoredDll, DllDestination);
+					++RestoredFiles;
+				}
+				MakeWritable(DllDestination);
+			}
 		}
 	}
 

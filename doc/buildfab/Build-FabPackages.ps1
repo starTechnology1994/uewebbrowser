@@ -384,15 +384,29 @@ function New-ProtectedPrecompiledStore
 				})
 	}
 
+	# Fab 要求 C++ 库文件位于 Source/ThirdParty。预编译模块 DLL 从 Binaries
+	# 复制到 Source/ThirdParty/WebNativeBrowserPrecompiled/Win64，消费端由
+	# Build.cs 在规则解析时恢复到 Binaries/Win64。
+	$thirdPartyBin = Join-Path $PackageRoot (
+		'Source\ThirdParty\WebNativeBrowserPrecompiled\Win64')
 	$binariesRoot = Join-Path $PackageRoot 'Binaries'
 	if (Test-Path -LiteralPath $binariesRoot)
 	{
-		$artifactFiles += @(
+		$precompiledDlls = @(
 			Get-ChildItem -LiteralPath $binariesRoot -Recurse -File |
 				Where-Object {
 					$_.Name -match 'WebNativeBrowserCore' -and
-					$_.Extension -ne '.pdb'
+					$_.Extension -eq '.dll'
 				})
+		foreach ($dll in $precompiledDlls)
+		{
+			New-Item -ItemType Directory -Path $thirdPartyBin -Force |
+				Out-Null
+			[System.IO.File]::Copy(
+				$dll.FullName,
+				(Join-Path $thirdPartyBin $dll.Name),
+				$true)
+		}
 	}
 
 	$artifactFiles = @($artifactFiles | Sort-Object FullName -Unique)
@@ -414,7 +428,10 @@ function New-ProtectedPrecompiledStore
 			throw "Invalid protected store source path: $($artifactFile.FullName)"
 		}
 
-		$destination = Join-Path $payloadRoot $relativePath
+		# Fab 扫描器会忽略 .o/.obj/.precompiled 等构建中间产物（目录因此被判为
+		# 空文件夹），并把 .dll/.lib 识别为库文件（要求位于 Source/ThirdParty）。
+		# 给所有受保护中间产物追加 .wnb 伪装后缀；Build.cs 恢复时逆映射回真实名称。
+		$destination = Join-Path $payloadRoot ($relativePath + '.wnb')
 		$destinationDirectory = Split-Path -Parent $destination
 		New-Item -ItemType Directory -Path $destinationDirectory -Force |
 			Out-Null
@@ -427,7 +444,7 @@ function New-ProtectedPrecompiledStore
 
 		$totalBytes += $artifactFile.Length
 		$manifestFiles += [ordered]@{
-			Path = $relativePath.Replace('\', '/')
+			Path = ($relativePath + '.wnb').Replace('\', '/')
 			Bytes = $artifactFile.Length
 		}
 	}
@@ -475,6 +492,30 @@ function New-ProtectedPrecompiledStore
 			}
 			Move-Item -LiteralPath $oldDir -Destination $newDir
 		}
+	}
+
+	# Fab 不允许包内存在空文件夹（例如 DLL 移入 Source/ThirdParty 后遗留的 Bin）。
+	Remove-EmptyDirectories -Root $payloadRoot
+}
+
+function Remove-EmptyDirectories
+{
+	param([Parameter(Mandatory = $true)][string]$Root)
+
+	if (-not (Test-Path -LiteralPath $Root -PathType Container))
+	{
+		return
+	}
+
+	$emptyDirs = @(
+		Get-ChildItem -LiteralPath $Root -Recurse -Directory |
+			Where-Object {
+				@(Get-ChildItem -LiteralPath $_.FullName -Recurse -Force).Count -eq 0
+			} |
+			Sort-Object { $_.FullName.Length } -Descending)
+	foreach ($emptyDir in $emptyDirs)
+	{
+		Remove-DirectoryTree -Path $emptyDir.FullName
 	}
 }
 
@@ -902,6 +943,9 @@ foreach ($engineInfo in $availableVersions)
 				Write-Host "[UE $engineVersion] Removed Fab-disabled directory: $_"
 			}
 		}
+
+		# Fab 不允许包内存在空文件夹，删除 Binaries/Intermediate 后清理残留空目录。
+		Remove-EmptyDirectories -Root $stagedPlugin
 
 		$manifest = [ordered]@{
 			Product = 'WebNativeBrowser'
