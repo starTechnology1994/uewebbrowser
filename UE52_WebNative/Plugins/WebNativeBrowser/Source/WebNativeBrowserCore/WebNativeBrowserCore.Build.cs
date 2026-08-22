@@ -109,7 +109,7 @@ public class WebNativeBrowserCore : ModuleRules
 			PluginDirectory,
 			"Source",
 			"ThirdParty",
-			"WebNativeBrowserPrecompiled",
+			"WnbPrecompiled",
 			"Payload");
 		if (!Directory.Exists(PayloadRoot))
 		{
@@ -183,13 +183,13 @@ public class WebNativeBrowserCore : ModuleRules
 		}
 
 		// Fab 要求 C++ 库文件位于 Source/ThirdParty，所以预编译模块 DLL 存储在
-		// Source/ThirdParty/WebNativeBrowserPrecompiled/Win64；运行时/编辑器需要它
+		// Source/ThirdParty/WnbPrecompiled/Win64；运行时/编辑器需要它
 		// 位于 Binaries/Win64，这里在 UBT 规则解析阶段恢复到目标位置。
 		string ThirdPartyStore = Path.Combine(
 			PluginDirectory,
 			"Source",
 			"ThirdParty",
-			"WebNativeBrowserPrecompiled",
+			"WnbPrecompiled",
 			"Win64");
 		if (Directory.Exists(ThirdPartyStore))
 		{

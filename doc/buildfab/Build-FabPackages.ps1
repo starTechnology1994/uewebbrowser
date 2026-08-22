@@ -362,7 +362,7 @@ function New-ProtectedPrecompiledStore
 	# 预编译受保护存储放在 Source/ThirdParty（Fab 认可第三方库位置），
 	# 构建时由 Build.cs 恢复到 Binaries/Intermediate。
 	$storeRoot = Join-Path $PackageRoot (
-		'Source\ThirdParty\WebNativeBrowserPrecompiled')
+		'Source\ThirdParty\WnbPrecompiled')
 	$payloadRoot = Join-Path $storeRoot 'Payload'
 	if (Test-Path -LiteralPath $storeRoot)
 	{
@@ -395,10 +395,10 @@ function New-ProtectedPrecompiledStore
 	}
 
 	# Fab 要求 C++ 库文件位于 Source/ThirdParty。预编译模块 DLL 从 Binaries
-	# 复制到 Source/ThirdParty/WebNativeBrowserPrecompiled/Win64，消费端由
+	# 复制到 Source/ThirdParty/WnbPrecompiled/Win64，消费端由
 	# Build.cs 在规则解析时恢复到 Binaries/Win64。
 	$thirdPartyBin = Join-Path $PackageRoot (
-		'Source\ThirdParty\WebNativeBrowserPrecompiled\Win64')
+		'Source\ThirdParty\WnbPrecompiled\Win64')
 	$binariesRoot = Join-Path $PackageRoot 'Binaries'
 	if (Test-Path -LiteralPath $binariesRoot)
 	{
@@ -433,7 +433,7 @@ function New-ProtectedPrecompiledStore
 		$relativePath = $artifactFile.FullName.Substring(
 			$normalizedPackageRoot.Length).TrimStart('\', '/')
 		if ([string]::IsNullOrWhiteSpace($relativePath) -or
-			$relativePath.StartsWith('Source\ThirdParty\WebNativeBrowserPrecompiled\'))
+			$relativePath.StartsWith('Source\ThirdParty\WnbPrecompiled\'))
 		{
 			throw "Invalid protected store source path: $($artifactFile.FullName)"
 		}
@@ -662,9 +662,9 @@ function ConvertTo-ClosedPackage
 	}
 
 	$protectedManifest = Join-Path $PackageRoot (
-		'Source\ThirdParty\WebNativeBrowserPrecompiled\Manifest.json')
+		'Source\ThirdParty\WnbPrecompiled\Manifest.json')
 	$protectedPayload = Join-Path $PackageRoot (
-		'Source\ThirdParty\WebNativeBrowserPrecompiled\Payload')
+		'Source\ThirdParty\WnbPrecompiled\Payload')
 	if (-not (Test-Path -LiteralPath $protectedManifest -PathType Leaf) -or
 		-not (Test-Path -LiteralPath $protectedPayload -PathType Container))
 	{
@@ -947,7 +947,7 @@ foreach ($engineInfo in $availableVersions)
 
 		# Fab Code Plugin requirement: the package must not contain Binaries/
 		# or Intermediate/. Precompiled files are kept in
-		# Source/ThirdParty/WebNativeBrowserPrecompiled/Payload/ and restored via the
+		# Source/ThirdParty/WnbPrecompiled/Payload/ and restored via the
 		# bUsePrecompiled mechanism when the user project compiles.
 		@('Binaries', 'Intermediate') | ForEach-Object {
 			$cleanPath = Join-Path $stagedPlugin $_
