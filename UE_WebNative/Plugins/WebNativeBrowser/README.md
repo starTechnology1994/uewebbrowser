@@ -10,9 +10,9 @@ WebNativeBrowser 是面向 Unreal Engine 5 的高性能企业级跨平台 Web UI
 > - 文档与 Wiki：<https://github.com/starTechnology1994/uewebbrowser/wiki>
 > - Bilibili 视频教程：<https://space.bilibili.com/3546688536971381>
 > - 问题反馈：<https://github.com/starTechnology1994/uewebbrowser/issues>
-> - 商务联系（授权、合作、技术支持）：：：<startechnology1994@163.com>：：
+> - 商务联系（合作、技术支持）：：：<startechnology1994@163.com>：：
 >
-> 闭源发行版（Fab）面向已购买授权的用户；二进制与该仓库内容保持一致，源码仓库仅做对外公开版本与文档维护。
+> 闭源发行版（Fab）面向已购买的用户；二进制与该仓库内容保持一致，源码仓库仅做对外公开版本与文档维护。
 
 ***
 
@@ -127,20 +127,45 @@ WebNativeBrowser 特别适用于数字孪生：让成熟 Web 技术承载数据�
 
 ## 快速开始
 
+### 获取插件
+
+插件有两种获取方式，任选其一。
+
+#### 方式一：下载预编译发布包（推荐）
+
+1. 打开 [Releases 页面](https://github.com/starTechnology1994/uewebbrowser/releases)
+2. 下载对应引擎版本的压缩包（例如 `WebNativeBrowser-UE5.1.zip`）
+3. 解压后得到 `WebNativeBrowser` 文件夹
+
+#### 方式二：Git LFS 克隆源码仓库
+
+插件包含 CEF 大文件（数百 MB），必须通过 Git LFS 拉取：
+
+```bash
+# 1. 安装 Git LFS（仅首次需要）
+git lfs install
+
+# 2. 克隆仓库（按引擎版本选择分支，UE5.1 对应 UE51_WebNative）
+git clone -b UE51_WebNative https://github.com/starTechnology1994/uewebbrowser.git
+
+# 3. 克隆后若仍缺少大文件，补拉 LFS 文件
+git lfs pull
+```
+
+> 分支对应关系：UE5.1 → `UE51_WebNative`，UE5.2 → `UE52_WebNative`，……，UE5.8 → `UE58_WebNative`，`main` 对应 UE5.8。
+
 ### 安装
 
-1. 将插件放入项目的 `Plugins/` 目录
-2. 启动引擎，启用插件
-3. UI 控件库中拖入   WebNative Browser   控件
+1. 将 `WebNativeBrowser` 文件夹放入项目的 `Plugins/` 目录
+2. 启动引擎，启用插件（Edit → Plugins → 搜索 "WebNative Browser"）
+3. UI 控件库中拖入 `WebNative Browser` 控件
 4. 设置 `InitialURL` 即可加载网页
-
-### 商业授权
-
-商业授权流程请参考 [13-Licensing](https://github.com/starTechnology1994/uewebbrowser/wiki/13-Licensing)。
 
 ***
 
-## JS ↔ UE 双向通信
+## FAQ 与已知问题
+
+JS ↔ UE 双向通信
 
 插件通过 `functionName` + `messageBody` 消息通道实现 UE 与 JS 之间的双向通信。
 
@@ -391,7 +416,7 @@ WebNative.on('webNativeDownloadFailed', function(body) {
 
 Linux 对话框模块只依赖 Runtime Slate，不依赖 `DesktopPlatform`、`SlateFileDialogs`
 或 `DirectoryWatcher`，因此可以进入 Linux Shipping 包。选择结果会回到 CEF UI
-线程并继续使用 Chromium 的标准文件授权/下载流程。
+线程并继续使用 Chromium 的标准文件上传/下载流程。
 
 > 无桌面环境注意  ：独立 Slate 窗口仍需要可用的本机窗口与输入环境。
 > 纯 headless 或像素流送中的“远端用户本机文件选择”不是同一问题；后者需要浏览器端

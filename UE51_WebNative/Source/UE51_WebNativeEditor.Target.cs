@@ -3,6 +3,7 @@
 using UnrealBuildTool;
 using System.Collections.Generic;
 
+[SupportedPlatforms("Win64", "Linux", "Mac", "LinuxArm64")]
 public class UE51_WebNativeEditorTarget : TargetRules
 {
 	public UE51_WebNativeEditorTarget( TargetInfo Target) : base(Target)

@@ -10,9 +10,12 @@
     "DocsURL":  "https://github.com/starTechnology1994/uewebbrowser/wiki",
     "MarketplaceURL":  "https://www.fab.com/listings/4f480d4e-869a-4ebb-bafa-6bbb55b5b8a8",
     "SupportURL":  "https://github.com/starTechnology1994/uewebbrowser/issues",
-    "EngineVersion":  "5.1.0",
     "CanContainContent":  true,
+    "IsBetaVersion":  false,
     "Installed":  true,
+    "Plugins":  [
+
+                ],
     "SupportedTargetPlatforms":  [
                                      "Win64",
                                      "Linux",
