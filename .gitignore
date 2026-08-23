@@ -66,6 +66,7 @@ __pycache__/
 /Downloads
 /backup
 /FabRelease/
+/FabV2Release/
 
 # Local Git scratch area (used to create new repositories outside this repo)
 /GitHub/

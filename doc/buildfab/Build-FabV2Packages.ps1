@@ -1,0 +1,1458 @@
+﻿[CmdletBinding()]
+param(
+	[string]$Version = 'All',
+	[string]$Platform = 'All',
+	[string]$RepositoryRoot = '',
+	[string]$OutputRoot = '',
+	[string]$EngineBaseDirectory = 'E:\Program Files\Epic Games',
+	[switch]$ToTest,
+	[switch]$Force,
+	[switch]$BuildLinuxEditorLib
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+# ============================================================
+#  WebNativeBrowser Fab V2 package builder (closed static-library mode)
+#
+#  The plugin ships UE-layer implementation as prebuilt static libraries
+#  (Win64 .lib / Linux .a) plus public headers and a thin link shim.
+#  No UE module precompiled DLLs / Binaries / Intermediate are included.
+#
+#  This builder:
+#    1. Rebuilds the closed libraries before packaging: Win64
+#       WebNativeCoreUe.lib / WebNativeCoreUeGame.lib via UBT -NoPCH
+#       (core_src sources staged into the module dir, then restored),
+#       WebNativeEngine.lib/.a from src/. Linux UE-layer libs are only
+#       verified (their build needs a special manual UBT flow).
+#    2. robocopy's the source plugin, excluding dev/build/reserved sources
+#       (core_src, WebNativeEngine/src, WebNativeEngine/build, Binaries,
+#        Intermediate, helper sources, test artifacts).
+#    3. Prunes unselected platform payloads (CEF + engine libs).
+#    4. Finalizes the uplugin (Installed=true), writes BuildManifest.json,
+#       packs WebNativeBrowser-UE5.x.zip + .sha256.
+#  Output layout mirrors FabRelease:
+#      FabV2Release\
+#        UE5.1\
+#          BuildManifest.json
+#          WebNativeBrowser\
+#          WebNativeBrowser-UE5.1.zip
+#          WebNativeBrowser-UE5.1.zip.sha256
+#        BuildSummary.json
+# ============================================================
+
+function Get-NormalizedPath
+{
+	param([Parameter(Mandatory = $true)][string]$Path)
+
+	return [System.IO.Path]::GetFullPath($Path).TrimEnd(
+		[System.IO.Path]::DirectorySeparatorChar,
+		[System.IO.Path]::AltDirectorySeparatorChar)
+}
+
+function Test-IsChildPath
+{
+	param(
+		[Parameter(Mandatory = $true)][string]$Candidate,
+		[Parameter(Mandatory = $true)][string]$Parent
+	)
+
+	$normalizedCandidate = Get-NormalizedPath $Candidate
+	$normalizedParent = Get-NormalizedPath $Parent
+	$prefix = $normalizedParent + [System.IO.Path]::DirectorySeparatorChar
+	return $normalizedCandidate.StartsWith(
+		$prefix,
+		[System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Remove-DirectoryTree
+{
+	param([Parameter(Mandatory = $true)][string]$Path)
+
+	if (-not (Test-Path -LiteralPath $Path))
+	{
+		return
+	}
+
+	try
+	{
+		Remove-Item -LiteralPath $Path -Recurse -Force
+		return
+	}
+	catch
+	{
+		$normalizedPath = Get-NormalizedPath $Path
+		$extendedPath = if ($normalizedPath.StartsWith('\\'))
+		{
+			'\\?\UNC\' + $normalizedPath.TrimStart('\')
+		}
+		else
+		{
+			'\\?\' + $normalizedPath
+		}
+		[System.IO.Directory]::Delete($extendedPath, $true)
+	}
+}
+
+function Remove-EmptyDirectories
+{
+	param([Parameter(Mandatory = $true)][string]$Root)
+
+	if (-not (Test-Path -LiteralPath $Root -PathType Container))
+	{
+		return
+	}
+
+	$emptyDirs = @(
+		Get-ChildItem -LiteralPath $Root -Recurse -Directory |
+			Where-Object {
+				@(Get-ChildItem -LiteralPath $_.FullName -Recurse -Force).Count -eq 0
+			} |
+			Sort-Object { $_.FullName.Length } -Descending)
+	foreach ($emptyDir in $emptyDirs)
+	{
+		Remove-DirectoryTree -Path $emptyDir.FullName
+	}
+}
+
+function ConvertTo-VersionList
+{
+	param([Parameter(Mandatory = $true)][string]$Value)
+
+	$normalized = $Value.Trim().ToLowerInvariant()
+	if ([string]::IsNullOrWhiteSpace($normalized) -or $normalized -eq 'all')
+	{
+		return @(1..8 | ForEach-Object { "5.$_" })
+	}
+
+	if ($normalized -match '^(?:ue)?(5[1-8])$')
+	{
+		return @("5.$($Matches[1].Substring(1))")
+	}
+	if ($normalized -match '^5\.([1-8])$')
+	{
+		return @("5.$($Matches[1])")
+	}
+
+	throw "Invalid UE version '$Value'. Allowed values: UE51-UE58, 51-58, 5.1-5.8 or All."
+}
+
+function ConvertTo-PlatformList
+{
+	param([Parameter(Mandatory = $true)][string]$Value)
+
+	$normalized = $Value.Trim().ToLowerInvariant()
+	if ([string]::IsNullOrWhiteSpace($normalized) -or $normalized -eq 'all')
+	{
+		return @('Win64', 'Linux', 'LinuxArm64')
+	}
+
+	switch ($normalized)
+	{
+		'win64' { return @('Win64') }
+		'windows' { return @('Win64') }
+		'linux' { return @('Linux') }
+		'linuxarm64' { return @('LinuxArm64') }
+		'arm64' { return @('LinuxArm64') }
+		default
+		{
+			throw "Invalid platform '$Value'. Allowed values: Win64, Linux, LinuxArm64 or All."
+		}
+	}
+}
+
+function Get-PlatformLibraries
+{
+	param([Parameter(Mandatory = $true)][string]$Platform)
+
+	switch ($Platform)
+	{
+		'Win64'
+		{
+			return [pscustomobject]@{
+				RelativeDir = 'Win64'
+				Libraries = @('WebNativeEngine.lib', 'WebNativeCoreUe.lib', 'WebNativeCoreUeGame.lib')
+			}
+		}
+		'Linux'
+		{
+			return [pscustomobject]@{
+				RelativeDir = 'Linux\x86_64'
+				Libraries = @('libWebNativeEngine.a', 'libWebNativeCoreUe.a', 'libWebNativeCoreUeEditor.a')
+			}
+		}
+		'LinuxArm64'
+		{
+			return [pscustomobject]@{
+				RelativeDir = 'Linux\arm64'
+				Libraries = @('libWebNativeEngine.a', 'libWebNativeCoreUe.a', 'libWebNativeCoreUeEditor.a')
+			}
+		}
+		default { throw "Unknown platform: $Platform" }
+	}
+}
+
+function Test-PlatformLibraries
+{
+	param(
+		[Parameter(Mandatory = $true)][string]$PluginPath,
+		[Parameter(Mandatory = $true)][string[]]$Platforms
+	)
+
+	$webEngineRoot = Join-Path $PluginPath 'Source\ThirdParty\WebNativeEngine'
+	foreach ($platform in $Platforms)
+	{
+		$info = Get-PlatformLibraries -Platform $platform
+		$libDir = Join-Path $webEngineRoot $info.RelativeDir
+		$missing = @($info.Libraries | Where-Object {
+			-not (Test-Path -LiteralPath (Join-Path $libDir $_) -PathType Leaf)
+		})
+		if ($missing.Count -gt 0)
+		{
+			return $false, "Missing closed-core libraries for ${platform}: $($missing -join ', ')"
+		}
+	}
+	return $true, $null
+}
+
+function Invoke-Robocopy
+{
+	param(
+		[Parameter(Mandatory = $true)][string]$Source,
+		[Parameter(Mandatory = $true)][string]$Destination
+	)
+
+	# Absolute paths so name-based exclusion cannot touch unrelated dirs.
+	$excludeDirs = @(
+		(Join-Path $Source '.git'),
+		(Join-Path $Source 'Binaries'),
+		(Join-Path $Source 'Intermediate'),
+		(Join-Path $Source 'Saved'),
+		(Join-Path $Source '.vs'),
+		(Join-Path $Source 'Source\WebNativeBrowserHelper'),
+		(Join-Path $Source 'Source\ThirdParty\WebNativeEngine\src'),
+		(Join-Path $Source 'Source\ThirdParty\WebNativeEngine\build'),
+		(Join-Path $Source 'Source\ThirdParty\WebNativeEngine\core_src'))
+
+	$args = @($Source, $Destination, '/MIR')
+	foreach ($dir in $excludeDirs)
+	{
+		$args += @('/XD', $dir)
+	}
+	$args += @(
+		'/XF', '*.bak', 'test_wnb.*', '*.pdb', '*.sln', '*.slnx',
+		'/NFL', '/NDL', '/NJH', '/NP', '/R:1', '/W:1')
+
+	& robocopy.exe @args | Out-Null
+	$exitCode = $LASTEXITCODE
+	if ($exitCode -ge 8)
+	{
+		throw "robocopy failed with exit code $exitCode."
+	}
+}
+
+function Remove-UnselectedPlatforms
+{
+	param(
+		[Parameter(Mandatory = $true)][string]$PackageRoot,
+		[Parameter(Mandatory = $true)][string[]]$Platforms
+	)
+
+	$cefRoot = Join-Path $PackageRoot 'Source\ThirdParty\CEF'
+	if (Test-Path -LiteralPath $cefRoot -PathType Container)
+	{
+		if (-not ($Platforms -contains 'Win64'))
+		{
+			Remove-DirectoryTree -Path (Join-Path $cefRoot 'Win64')
+		}
+
+		$linuxCef = Join-Path $cefRoot 'Linux'
+		if (-not ($Platforms -contains 'Linux') -and
+			-not ($Platforms -contains 'LinuxArm64'))
+		{
+			Remove-DirectoryTree -Path $linuxCef
+		}
+		else
+		{
+			if (-not ($Platforms -contains 'Linux'))
+			{
+				Remove-DirectoryTree -Path (Join-Path $linuxCef 'x86_64')
+			}
+			if (-not ($Platforms -contains 'LinuxArm64'))
+			{
+				Remove-DirectoryTree -Path (Join-Path $linuxCef 'arm64')
+			}
+		}
+	}
+
+	$webEngineRoot = Join-Path $PackageRoot 'Source\ThirdParty\WebNativeEngine'
+	if (Test-Path -LiteralPath $webEngineRoot -PathType Container)
+	{
+		if (-not ($Platforms -contains 'Win64'))
+		{
+			Remove-DirectoryTree -Path (Join-Path $webEngineRoot 'Win64')
+		}
+
+		$linuxEngine = Join-Path $webEngineRoot 'Linux'
+		if (-not ($Platforms -contains 'Linux') -and
+			-not ($Platforms -contains 'LinuxArm64'))
+		{
+			Remove-DirectoryTree -Path $linuxEngine
+		}
+		else
+		{
+			if (-not ($Platforms -contains 'Linux'))
+			{
+				Remove-DirectoryTree -Path (Join-Path $linuxEngine 'x86_64')
+			}
+			if (-not ($Platforms -contains 'LinuxArm64'))
+			{
+				Remove-DirectoryTree -Path (Join-Path $linuxEngine 'arm64')
+			}
+		}
+	}
+}
+
+function Set-InstalledDescriptor
+{
+	param(
+		[Parameter(Mandatory = $true)][string]$DescriptorPath,
+		[Parameter(Mandatory = $true)][string[]]$TargetPlatforms
+	)
+
+	$descriptor = Get-Content -LiteralPath $DescriptorPath -Raw -Encoding UTF8 |
+		ConvertFrom-Json
+	$descriptor.Installed = $true
+	$descriptor.SupportedTargetPlatforms = @($TargetPlatforms)
+	$json = $descriptor | ConvertTo-Json -Depth 20
+	[System.IO.File]::WriteAllText(
+		$DescriptorPath,
+		$json + [System.Environment]::NewLine,
+		[System.Text.UTF8Encoding]::new($false))
+}
+
+function New-PackageZip
+{
+	param(
+		[Parameter(Mandatory = $true)][string]$SourceDirectory,
+		[Parameter(Mandatory = $true)][string]$ZipPath
+	)
+
+	Add-Type -AssemblyName System.IO.Compression
+	Add-Type -AssemblyName System.IO.Compression.FileSystem
+	if (Test-Path -LiteralPath $ZipPath)
+	{
+		Remove-Item -LiteralPath $ZipPath -Force
+	}
+
+	$normalizedSource = Get-NormalizedPath $SourceDirectory
+	$sourcePrefix = $normalizedSource +
+		[System.IO.Path]::DirectorySeparatorChar
+	$zipStream = [System.IO.File]::Open(
+		$ZipPath,
+		[System.IO.FileMode]::CreateNew,
+		[System.IO.FileAccess]::ReadWrite,
+		[System.IO.FileShare]::None)
+	try
+	{
+		$archive = [System.IO.Compression.ZipArchive]::new(
+			$zipStream,
+			[System.IO.Compression.ZipArchiveMode]::Create,
+			$false)
+		try
+		{
+			foreach ($file in Get-ChildItem `
+				-LiteralPath $normalizedSource `
+				-Recurse -File)
+			{
+				$entryName = $file.FullName.Substring(
+					$sourcePrefix.Length).Replace('\', '/')
+				$entry = $archive.CreateEntry(
+					$entryName,
+					[System.IO.Compression.CompressionLevel]::Fastest)
+				$entry.LastWriteTime = $file.LastWriteTime
+
+				$inputStream = $file.OpenRead()
+				$outputStream = $entry.Open()
+				try
+				{
+					$inputStream.CopyTo($outputStream)
+				}
+				finally
+				{
+					$outputStream.Dispose()
+					$inputStream.Dispose()
+				}
+			}
+		}
+		finally
+		{
+			$archive.Dispose()
+		}
+	}
+	finally
+	{
+		$zipStream.Dispose()
+	}
+}
+
+# ============================================================
+#  Library build helpers (formerly build_win64.bat / build_linux.bat)
+#  Compile WebNativeEngine/src into the prebuilt static libraries
+#  that the Fab V2 package ships.
+# ============================================================
+
+function Invoke-WebNativeEngineWin64Build
+{
+	param([Parameter(Mandatory = $true)][string]$PluginRoot)
+
+	$engineRoot = Join-Path $PluginRoot 'Source\ThirdParty\WebNativeEngine'
+	$srcDir = Join-Path $engineRoot 'src'
+	$incDir = Join-Path $engineRoot 'include'
+	$outDir = Join-Path $engineRoot 'Win64'
+	$cefRoot = Join-Path $PluginRoot 'Source\ThirdParty\CEF\Win64'
+	New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+	if (-not (Test-Path -LiteralPath (Join-Path $srcDir 'wnb_browser.cpp') -PathType Leaf))
+	{
+		throw "WebNativeEngine sources not found: $srcDir"
+	}
+
+	$vsWhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+	if (-not (Test-Path -LiteralPath $vsWhere))
+	{
+		$vsWhere = Join-Path ${env:ProgramFiles} 'Microsoft Visual Studio\Installer\vswhere.exe'
+	}
+	$vsRoot = & $vsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+	if ([string]::IsNullOrWhiteSpace($vsRoot))
+	{
+		throw 'Visual Studio C++ tools not found (vswhere).'
+	}
+	$vcvars = Join-Path $vsRoot 'VC\Auxiliary\Build\vcvars64.bat'
+	if (-not (Test-Path -LiteralPath $vcvars))
+	{
+		throw "vcvars64.bat not found: $vcvars"
+	}
+
+	$msvcRoot = Get-ChildItem (Join-Path $vsRoot 'VC\Tools\MSVC') -Directory |
+		Sort-Object Name -Descending | Select-Object -First 1
+	$clExe = Join-Path $msvcRoot.FullName 'bin\Hostx64\x64\cl.exe'
+	$libExe = Join-Path $msvcRoot.FullName 'bin\Hostx64\x64\lib.exe'
+	if (-not (Test-Path -LiteralPath $clExe) -or -not (Test-Path -LiteralPath $libExe))
+	{
+		throw "MSVC cl.exe/lib.exe not found under $($msvcRoot.FullName)"
+	}
+
+	# Import the vcvars64 environment (INCLUDE/LIB/PATH) into this process.
+	$vcvarsOutput = & $env:ComSpec /s /c "`"$vcvars`" >nul && set" 2>&1
+	foreach ($line in $vcvarsOutput)
+	{
+		if ($line -match '^([^=]+)=(.*)$')
+		{
+			Set-Item -Path "env:$($matches[1])" -Value $matches[2]
+		}
+	}
+
+	$hasCef = Test-Path -LiteralPath (Join-Path $cefRoot 'include\cef_version.h') -PathType Leaf
+	$coreSrcs = @('wnb_license.cpp', 'wnb_platform.cpp', 'wnb_browser.cpp')
+	$cefSrcs = @('wnb_engine_cef.cpp', 'wnb_renderer.cpp')
+	$allSrcs = @($coreSrcs) + @($cefSrcs)
+	$srcPaths = $allSrcs | ForEach-Object { Join-Path $srcDir $_ }
+
+	$commonArgs = @(
+		'/nologo', '/c', '/O2', '/EHsc', '/MD', '/std:c++17', '/W3',
+		'/utf-8', '/D_CRT_SECURE_NO_WARNINGS',
+		"/I$incDir", "/I$srcDir", "/Fo$outDir\")
+	if ($hasCef)
+	{
+		$commonArgs += "/I$cefRoot"
+	}
+
+	Write-Host '  [Win64] Compiling WebNativeEngine.lib ...'
+	& $clExe @commonArgs @srcPaths
+	if ($LASTEXITCODE -ne 0)
+	{
+		throw "Win64 compile failed (exit code $LASTEXITCODE)."
+	}
+
+	$objPaths = $allSrcs | ForEach-Object {
+		Join-Path $outDir ($_.Replace('.cpp', '.obj'))
+	}
+	& $libExe /nologo "/OUT:$outDir\WebNativeEngine.lib" @objPaths
+	if ($LASTEXITCODE -ne 0)
+	{
+		throw "Win64 lib packaging failed (exit code $LASTEXITCODE)."
+	}
+
+	Remove-Item -Path (Join-Path $outDir '*.obj') -Force -ErrorAction SilentlyContinue
+	Write-Host "  [Win64] Built $outDir\WebNativeEngine.lib"
+}
+
+function Invoke-WebNativeCoreUeWindowsBuild
+{
+	param(
+		[Parameter(Mandatory = $true)][string]$ProjectRoot,
+		[Parameter(Mandatory = $true)][string]$PluginRoot,
+		[Parameter(Mandatory = $true)][string]$EngineBase,
+		[Parameter(Mandatory = $true)][string]$ProjectName
+	)
+
+	# 构建 UE 层闭源库（WebNativeCoreUe.lib / WebNativeCoreUeGame.lib）：
+	# SWebNativeBrowser / WebNativeBrowserCoreModule / WebNativeBrowserRHIHelper /
+	# LicenseManager 的实现保存在 core_src（不参与交付，打包时被排除）。
+	# 流程：临时把 4 个核心 cpp 复制回模块 Private 目录 → 用 UBT -NoPCH 编译
+	# Editor/Game 目标生成 obj（-NoPCH 使 obj 不携带共享 PCH 签名，避免跨项目
+	# 链接时 PCH 对象签名不匹配报 LNK2011）→ lib.exe 打包成静态库。
+	# 无论成败 finally 都恢复模块目录，保证目录始终是交付形态（只留 .h + 链接壳）。
+	$coreSrcDir = Join-Path $PluginRoot 'Source\ThirdParty\WebNativeEngine\core_src'
+	$modulePrivate = Join-Path $PluginRoot 'Source\WebNativeBrowserCore\Private'
+	$libDir = Join-Path $PluginRoot 'Source\ThirdParty\WebNativeEngine\Win64'
+	$uproject = Join-Path $ProjectRoot "$ProjectName.uproject"
+	$buildBat = Join-Path $EngineBase 'Engine\Build\BatchFiles\Build.bat'
+	$coreFiles = @(
+		'SWebNativeBrowser.cpp',
+		'WebNativeBrowserCoreModule.cpp',
+		'WebNativeBrowserRHIHelper.cpp',
+		'LicenseManager.cpp')
+
+	if (-not (Test-Path -LiteralPath $buildBat -PathType Leaf))
+	{
+		throw "UE build script not found: $buildBat"
+	}
+	foreach ($file in $coreFiles)
+	{
+		if (-not (Test-Path -LiteralPath (Join-Path $coreSrcDir $file) -PathType Leaf))
+		{
+			throw "Closed-core source missing: $coreSrcDir\$file"
+		}
+	}
+
+	$vsWhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+	if (-not (Test-Path -LiteralPath $vsWhere))
+	{
+		$vsWhere = Join-Path ${env:ProgramFiles} 'Microsoft Visual Studio\Installer\vswhere.exe'
+	}
+	$vsRoot = & $vsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+	if ([string]::IsNullOrWhiteSpace($vsRoot))
+	{
+		throw 'Visual Studio C++ tools not found (vswhere).'
+	}
+	$msvcRoot = Get-ChildItem (Join-Path $vsRoot 'VC\Tools\MSVC') -Directory |
+		Sort-Object Name -Descending | Select-Object -First 1
+	$libExe = Join-Path $msvcRoot.FullName 'bin\Hostx64\x64\lib.exe'
+	if (-not (Test-Path -LiteralPath $libExe))
+	{
+		throw "MSVC lib.exe not found under $($msvcRoot.FullName)"
+	}
+
+	# 1. 临时复制核心源码到模块目录（供 UBT 编译）
+	$staged = @()
+	foreach ($file in $coreFiles)
+	{
+		$dst = Join-Path $modulePrivate $file
+		Copy-Item -LiteralPath (Join-Path $coreSrcDir $file) -Destination $dst -Force
+		$staged += $dst
+	}
+
+	try
+	{
+		# 2. UBT -NoPCH 编译 Editor 目标（只编译本模块；链接失败不影响 obj 生成）
+		$editorArgs = @(
+			($ProjectName + 'Editor'), 'Win64', 'Development',
+			"-Project=$uproject",
+			'-Module=WebNativeBrowserCore',
+			'-NoPCH', '-NoHotReloadFromIDE')
+		Write-Host '  [Win64] Compiling WebNativeCoreUe.lib (-NoPCH, Editor target) ...'
+		& $buildBat @editorArgs
+		Write-Host "         UBT exit: $LASTEXITCODE (link may fail; obj is what matters)"
+
+		# 3. 打包 Editor 库（obj 落在插件的 Intermediate）
+		$editorObjDir = Join-Path $PluginRoot 'Intermediate\Build\Win64\UnrealEditor\Development\WebNativeBrowserCore'
+		$editorObjs = $coreFiles | ForEach-Object { Join-Path $editorObjDir ($_ + '.obj') }
+		$missingEditor = @($editorObjs | Where-Object { -not (Test-Path -LiteralPath $_) })
+		if ($missingEditor.Count -gt 0)
+		{
+			throw "Editor obj not generated: $($missingEditor -join ', ')"
+		}
+		& $libExe /nologo "/OUT:$libDir\WebNativeCoreUe.lib" @editorObjs
+		if ($LASTEXITCODE -ne 0)
+		{
+			throw "WebNativeCoreUe.lib packaging failed (exit code $LASTEXITCODE)."
+		}
+		Write-Host "  [Win64] Built $libDir\WebNativeCoreUe.lib"
+
+		# 4. UBT -NoPCH 编译 Game 目标
+		$gameArgs = @(
+			$ProjectName, 'Win64', 'Development',
+			"-Project=$uproject",
+			'-Module=WebNativeBrowserCore',
+			'-NoPCH', '-NoHotReloadFromIDE')
+		Write-Host '  [Win64] Compiling WebNativeCoreUeGame.lib (-NoPCH, Game target) ...'
+		& $buildBat @gameArgs
+		Write-Host "         UBT exit: $LASTEXITCODE (link may fail; obj is what matters)"
+
+		# 5. 打包 Game 库（obj 落在插件的 Intermediate）
+		$gameObjDir = Join-Path $PluginRoot 'Intermediate\Build\Win64\UnrealGame\Development\WebNativeBrowserCore'
+		$gameObjs = $coreFiles | ForEach-Object { Join-Path $gameObjDir ($_ + '.obj') }
+		$missingGame = @($gameObjs | Where-Object { -not (Test-Path -LiteralPath $_) })
+		if ($missingGame.Count -gt 0)
+		{
+			throw "Game obj not generated: $($missingGame -join ', ')"
+		}
+		& $libExe /nologo "/OUT:$libDir\WebNativeCoreUeGame.lib" @gameObjs
+		if ($LASTEXITCODE -ne 0)
+		{
+			throw "WebNativeCoreUeGame.lib packaging failed (exit code $LASTEXITCODE)."
+		}
+		Write-Host "  [Win64] Built $libDir\WebNativeCoreUeGame.lib"
+
+		# 4b. UBT -NoPCH 编译 Game Shipping 目标（打包发布用；Shipping 下引擎
+		#     不提供 ensure/check/LLM/Trace 辅助符号，Game 库必须用 Shipping
+		#     配置重编，否则链接 Shipping exe 时批量 LNK2001）
+		$gameShippingArgs = @(
+			$ProjectName, 'Win64', 'Shipping',
+			"-Project=$uproject",
+			'-Module=WebNativeBrowserCore',
+			'-NoPCH', '-NoHotReloadFromIDE')
+		Write-Host '  [Win64] Compiling WebNativeCoreUeShipping.lib (-NoPCH, Game Shipping) ...'
+		& $buildBat @gameShippingArgs
+		Write-Host "         UBT exit: $LASTEXITCODE (link may fail; obj is what matters)"
+
+		# 5b. 打包 Game Shipping 库（obj 落在插件的 Intermediate）
+		$gameShippingObjDir = Join-Path $PluginRoot 'Intermediate\Build\Win64\UnrealGame\Shipping\WebNativeBrowserCore'
+		$gameShippingObjs = $coreFiles | ForEach-Object { Join-Path $gameShippingObjDir ($_ + '.obj') }
+		$missingGameShipping = @($gameShippingObjs | Where-Object { -not (Test-Path -LiteralPath $_) })
+		if ($missingGameShipping.Count -gt 0)
+		{
+			throw "Game Shipping obj not generated: $($missingGameShipping -join ', ')"
+		}
+		& $libExe /nologo "/OUT:$libDir\WebNativeCoreUeShipping.lib" @gameShippingObjs
+		if ($LASTEXITCODE -ne 0)
+		{
+			throw "WebNativeCoreUeShipping.lib packaging failed (exit code $LASTEXITCODE)."
+		}
+		Write-Host "  [Win64] Built $libDir\WebNativeCoreUeShipping.lib"
+	}
+	finally
+	{
+		# 6. 恢复模块目录：删除临时复制的核心源码（无论成败）
+		foreach ($file in $staged)
+		{
+			Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+		}
+		Write-Host '  [Win64] Restored WebNativeBrowserCore/Private (core sources removed)'
+	}
+}
+
+function Invoke-WebNativeCoreUeLinuxBuild
+{
+	param(
+		[Parameter(Mandatory = $true)][string]$ProjectRoot,
+		[Parameter(Mandatory = $true)][string]$PluginRoot,
+		[Parameter(Mandatory = $true)][string]$EngineBase,
+		[Parameter(Mandatory = $true)][string]$ProjectName,
+		[Parameter(Mandatory = $true)][string]$EngineVersion,
+		[Parameter(Mandatory = $true)][string[]]$Arches
+	)
+
+	# 构建 Linux UE 层闭源库（libWebNativeCoreUe.a Development / libWebNativeCoreUeShipping.a
+	# Shipping）：临时把 core_src 的 4 个核心 cpp 复制回模块目录 → UBT -NoPCH 编译
+	# Game 目标（Linux / LinuxArm64，Development + Shipping）→ llvm-ar 打包。
+	# Shipping 下引擎不提供 LLM/Trace 辅助符号，必须用 Shipping 配置重编，否则链接
+	# Shipping 目标报 ld.lld undefined symbol。Editor 库（libWebNativeCoreUeEditor.a）
+	# 因本机引擎限制需特殊流程，保持手动构建（Build.cs 已回退到 Game 库兜底）。
+	$coreSrcDir = Join-Path $PluginRoot 'Source\ThirdParty\WebNativeEngine\core_src'
+	$modulePrivate = Join-Path $PluginRoot 'Source\WebNativeBrowserCore\Private'
+	$libDir = Join-Path $PluginRoot 'Source\ThirdParty\WebNativeEngine\Linux'
+	$uproject = Join-Path $ProjectRoot "$ProjectName.uproject"
+	$buildBat = Join-Path $EngineBase 'Engine\Build\BatchFiles\Build.bat'
+	$coreFiles = @(
+		'SWebNativeBrowser.cpp',
+		'WebNativeBrowserCoreModule.cpp',
+		'WebNativeBrowserRHIHelper.cpp',
+		'LicenseManager.cpp')
+
+	if (-not (Test-Path -LiteralPath $buildBat -PathType Leaf))
+	{
+		throw "UE build script not found: $buildBat"
+	}
+	foreach ($file in $coreFiles)
+	{
+		if (-not (Test-Path -LiteralPath (Join-Path $coreSrcDir $file) -PathType Leaf))
+		{
+			throw "Closed-core source missing: $coreSrcDir\$file"
+		}
+	}
+
+	$toolchainVersions = @{
+		'5.1' = 20; '5.2' = 21; '5.3' = 22; '5.4' = 22
+		'5.5' = 23; '5.6' = 25; '5.7' = 26; '5.8' = 26
+	}
+	$toolchainVersion = $toolchainVersions[$EngineVersion]
+	if (-not $toolchainVersion)
+	{
+		throw "No Linux toolchain mapping for engine version $EngineVersion"
+	}
+	$toolchainBase = Get-ChildItem 'C:\UnrealToolchains' -Directory -ErrorAction SilentlyContinue |
+		Where-Object { $_.Name -match "^v${toolchainVersion}_clang" } |
+		Select-Object -First 1 -ExpandProperty FullName
+	if (-not $toolchainBase)
+	{
+		throw "Linux toolchain v${toolchainVersion} not found under C:\UnrealToolchains (required for engine $EngineVersion)"
+	}
+
+	# 1. 临时复制核心源码到模块目录（供 UBT 编译）
+	$staged = @()
+	foreach ($file in $coreFiles)
+	{
+		$dst = Join-Path $modulePrivate $file
+		Copy-Item -LiteralPath (Join-Path $coreSrcDir $file) -Destination $dst -Force
+		$staged += $dst
+	}
+
+	try
+	{
+		foreach ($arch in $Arches)
+		{
+			$ubtPlatform = if ($arch -eq 'x86_64') { 'Linux' } else { 'LinuxArm64' }
+			$triple = if ($arch -eq 'x86_64')
+			{
+				'x86_64-unknown-linux-gnu'
+			}
+			else
+			{
+				'aarch64-unknown-linux-gnueabi'
+			}
+			$ar = Join-Path $toolchainBase "$triple\bin\llvm-ar.exe"
+			if (-not (Test-Path -LiteralPath $ar))
+			{
+				throw "llvm-ar not found: $ar"
+			}
+
+			foreach ($config in @('Development', 'Shipping'))
+			{
+				$libName = if ($config -eq 'Shipping')
+				{
+					'libWebNativeCoreUeShipping.a'
+				}
+				else
+				{
+					'libWebNativeCoreUe.a'
+				}
+				$ubtArgs = @(
+					$ProjectName, $ubtPlatform, $config,
+					"-Project=$uproject",
+					'-Module=WebNativeBrowserCore',
+					'-NoPCH', '-NoHotReloadFromIDE')
+				Write-Host "  [$arch/$config] Compiling UE-layer core (-NoPCH) ..."
+				& $buildBat @ubtArgs
+				Write-Host "         UBT exit: $LASTEXITCODE (link may fail; obj is what matters)"
+
+				# 2. 定位 obj：<Plugin>\Intermediate\Build\<plat>\<hash>\UnrealGame\<config>\WebNativeBrowserCore
+				$objDir = Get-ChildItem (
+					Join-Path $PluginRoot "Intermediate\Build\$ubtPlatform") -Recurse -Directory `
+					-ErrorAction SilentlyContinue |
+					Where-Object {
+						$_.FullName -match "\\UnrealGame\\$config\\WebNativeBrowserCore$"
+					} |
+					Select-Object -First 1 -ExpandProperty FullName
+				if (-not $objDir)
+				{
+					throw "obj dir not found for [$arch/$config]"
+				}
+				$objs = $coreFiles | ForEach-Object { Join-Path $objDir ($_ + '.o') }
+				$missing = @($objs | Where-Object { -not (Test-Path -LiteralPath $_) })
+				if ($missing.Count -gt 0)
+				{
+					throw "obj not generated for [$arch/$config]: $($missing -join ', ')"
+				}
+
+				# 3. llvm-ar 打包
+				$outLib = Join-Path $libDir "$arch\$libName"
+				& $ar rcs $outLib @objs
+				if ($LASTEXITCODE -ne 0)
+				{
+					throw "llvm-ar failed for $outLib (exit code $LASTEXITCODE)."
+				}
+				Write-Host "  [$arch/$config] Built $outLib"
+			}
+		}
+	}
+	finally
+	{
+		# 4. 恢复模块目录（无论成败）
+		foreach ($file in $staged)
+		{
+			Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+		}
+		Write-Host '  [Linux] Restored WebNativeBrowserCore/Private (core sources removed)'
+	}
+}
+
+function Invoke-WebNativeCoreUeLinuxEditorBuild
+{
+	param(
+		[Parameter(Mandatory = $true)][string]$ProjectRoot,
+		[Parameter(Mandatory = $true)][string]$PluginRoot,
+		[Parameter(Mandatory = $true)][string]$EngineBase,
+		[Parameter(Mandatory = $true)][string]$ProjectName,
+		[Parameter(Mandatory = $true)][string]$EngineVersion,
+		[Parameter(Mandatory = $true)][string[]]$Arches
+	)
+
+	# Linux Editor 库（libWebNativeCoreUeEditor.a）：链接进 Linux 编辑器目标，
+	# WITH_EDITOR 分支（机器码绑定文件生成、Slate 徽标）与 Game 库不同。
+	# 本机引擎未把 Linux/LinuxArm64 声明为 Editor 平台，需临时修改
+	# Engine\Config\BaseEngine.ini 的 [InstalledPlatforms] 追加 Editor 条目，
+	# 并确保 UnrealEditor 生成头存在，之后 UBT -NoPCH 编译 Editor 目标再打包。
+	# 修改引擎配置有风险：备份原文件，finally 必须还原并做 SHA256 校验。
+	# 仅当 -BuildLinuxEditorLib 显式传入时调用；默认关闭避免每次打包动引擎。
+	$coreSrcDir = Join-Path $PluginRoot 'Source\ThirdParty\WebNativeEngine\core_src'
+	$modulePrivate = Join-Path $PluginRoot 'Source\WebNativeBrowserCore\Private'
+	$libDir = Join-Path $PluginRoot 'Source\ThirdParty\WebNativeEngine\Linux'
+	$uproject = Join-Path $ProjectRoot "$ProjectName.uproject"
+	$buildBat = Join-Path $EngineBase 'Engine\Build\BatchFiles\Build.bat'
+	$baseEngineIni = Join-Path $EngineBase 'Engine\Config\BaseEngine.ini'
+	$winEditorInc = Join-Path $EngineBase 'Engine\Intermediate\Build\Win64\UnrealEditor\Inc'
+	$coreFiles = @(
+		'SWebNativeBrowser.cpp',
+		'WebNativeBrowserCoreModule.cpp',
+		'WebNativeBrowserRHIHelper.cpp',
+		'LicenseManager.cpp')
+
+	if (-not (Test-Path -LiteralPath $buildBat -PathType Leaf))
+	{
+		throw "UE build script not found: $buildBat"
+	}
+	if (-not (Test-Path -LiteralPath $baseEngineIni -PathType Leaf))
+	{
+		throw "BaseEngine.ini not found: $baseEngineIni"
+	}
+	foreach ($file in $coreFiles)
+	{
+		if (-not (Test-Path -LiteralPath (Join-Path $coreSrcDir $file) -PathType Leaf))
+		{
+			throw "Closed-core source missing: $coreSrcDir\$file"
+		}
+	}
+
+	$toolchainVersions = @{
+		'5.1' = 20; '5.2' = 21; '5.3' = 22; '5.4' = 22
+		'5.5' = 23; '5.6' = 25; '5.7' = 26; '5.8' = 26
+	}
+	$toolchainVersion = $toolchainVersions[$EngineVersion]
+	if (-not $toolchainVersion)
+	{
+		throw "No Linux toolchain mapping for engine version $EngineVersion"
+	}
+	$toolchainBase = Get-ChildItem 'C:\UnrealToolchains' -Directory -ErrorAction SilentlyContinue |
+		Where-Object { $_.Name -match "^v${toolchainVersion}_clang" } |
+		Select-Object -First 1 -ExpandProperty FullName
+	if (-not $toolchainBase)
+	{
+		throw "Linux toolchain v${toolchainVersion} not found under C:\UnrealToolchains (required for engine $EngineVersion)"
+	}
+
+	# 1. 临时复制核心源码到模块目录（供 UBT 编译）
+	$staged = @()
+	foreach ($file in $coreFiles)
+	{
+		$dst = Join-Path $modulePrivate $file
+		Copy-Item -LiteralPath (Join-Path $coreSrcDir $file) -Destination $dst -Force
+		$staged += $dst
+	}
+
+	# 2. 备份并修改 BaseEngine.ini（追加 Linux/LinuxArm64 Editor 平台条目）
+	$backupPath = $baseEngineIni + '.wnb_bak'
+	$iniLines = @(Get-Content -LiteralPath $baseEngineIni)
+	$editorEntries = @(
+		'+InstalledPlatformConfigurations=(PlatformName="Linux", Configuration="Development", PlatformType="Editor", bCanBeDisplayed=False)',
+		'+InstalledPlatformConfigurations=(PlatformName="Linux", Configuration="DebugGame", PlatformType="Editor", bCanBeDisplayed=False)',
+		'+InstalledPlatformConfigurations=(PlatformName="LinuxArm64", Configuration="Development", PlatformType="Editor", bCanBeDisplayed=False)',
+		'+InstalledPlatformConfigurations=(PlatformName="LinuxArm64", Configuration="DebugGame", PlatformType="Editor", bCanBeDisplayed=False)')
+	$needIniPatch = -not ($iniLines -match 'PlatformName="Linux", Configuration="Development", PlatformType="Editor"')
+	if ($needIniPatch)
+	{
+		Copy-Item -LiteralPath $baseEngineIni -Destination $backupPath -Force
+		$beforeHash = (Get-FileHash -LiteralPath $baseEngineIni -Algorithm SHA256).Hash
+		$insertAt = -1
+		for ($i = 0; $i -lt $iniLines.Count; $i++)
+		{
+			if ($iniLines[$i] -match '^\[InstalledPlatforms\]')
+			{
+				$insertAt = $i + 1
+				break
+			}
+		}
+		if ($insertAt -lt 0)
+		{
+			throw "Cannot find [InstalledPlatforms] section in BaseEngine.ini"
+		}
+		$newLines = [System.Collections.Generic.List[string]]::new()
+		for ($i = 0; $i -lt $iniLines.Count; $i++)
+		{
+			$newLines.Add($iniLines[$i])
+			if ($i -eq ($insertAt - 1))
+			{
+				foreach ($entry in $editorEntries) { $newLines.Add($entry) }
+			}
+		}
+		[System.IO.File]::WriteAllLines($baseEngineIni, $newLines, [System.Text.Encoding]::UTF8)
+		Write-Host '  [Engine] BaseEngine.ini 已临时添加 Linux/LinuxArm64 Editor 平台声明'
+	}
+
+	try
+	{
+		foreach ($arch in $Arches)
+		{
+			$ubtPlatform = if ($arch -eq 'x86_64') { 'Linux' } else { 'LinuxArm64' }
+			$triple = if ($arch -eq 'x86_64')
+			{
+				'x86_64-unknown-linux-gnu'
+			}
+			else
+			{
+				'aarch64-unknown-linux-gnueabi'
+			}
+			$ar = Join-Path $toolchainBase "$triple\bin\llvm-ar.exe"
+			if (-not (Test-Path -LiteralPath $ar))
+			{
+				throw "llvm-ar not found: $ar"
+			}
+
+			# 3. 确保 UnrealEditor 生成头存在（缺失时从 Win64 复制）
+			$editorInc = Get-ChildItem (
+				Join-Path $EngineBase "Engine\Intermediate\Build\$ubtPlatform") -Directory -Recurse `
+				-ErrorAction SilentlyContinue |
+				Where-Object { $_.FullName -match "\\UnrealEditor\\Inc$" } |
+				Select-Object -First 1 -ExpandProperty FullName
+			if (-not $editorInc)
+			{
+				if (-not (Test-Path -LiteralPath $winEditorInc -PathType Container))
+				{
+					throw "Win64 UnrealEditor Inc not found: $winEditorInc"
+				}
+				$hashDir = Get-ChildItem (
+					Join-Path $EngineBase "Engine\Intermediate\Build\$ubtPlatform") -Directory `
+					-ErrorAction SilentlyContinue |
+					Select-Object -First 1 -ExpandProperty FullName
+				if (-not $hashDir)
+				{
+					$hashDir = Join-Path $EngineBase "Engine\Intermediate\Build\$ubtPlatform"
+					New-Item -ItemType Directory -Path $hashDir -Force | Out-Null
+				}
+				$editorInc = Join-Path $hashDir 'UnrealEditor\Inc'
+				robocopy $winEditorInc $editorInc /MIR /NFL /NDL /NJH /NP /R:1 /W:1 | Out-Null
+				Write-Host "  [Engine] UnrealEditor Inc 已复制到 $ubtPlatform"
+			}
+
+			# 4. UBT -NoPCH 编译 Editor 目标（链接必然失败，只需 obj）
+			$ubtArgs = @(
+				($ProjectName + 'Editor'), $ubtPlatform, 'Development',
+				"-Project=$uproject",
+				'-Module=WebNativeBrowserCore',
+				'-NoPCH', '-NoHotReloadFromIDE')
+			Write-Host "  [$arch/Editor] Compiling UE-layer core (-NoPCH) ..."
+			& $buildBat @ubtArgs
+			Write-Host "         UBT exit: $LASTEXITCODE (link may fail; obj is what matters)"
+
+			# 5. 定位 obj：<Plugin>\Intermediate\Build\<plat>\<hash>\UnrealEditor\Development\WebNativeBrowserCore
+			$objDir = Get-ChildItem (
+				Join-Path $PluginRoot "Intermediate\Build\$ubtPlatform") -Recurse -Directory `
+				-ErrorAction SilentlyContinue |
+				Where-Object {
+					$_.FullName -match "\\UnrealEditor\\Development\\WebNativeBrowserCore$"
+				} |
+				Select-Object -First 1 -ExpandProperty FullName
+			if (-not $objDir)
+			{
+				throw "obj dir not found for [$arch/Editor]"
+			}
+			$objs = $coreFiles | ForEach-Object { Join-Path $objDir ($_ + '.o') }
+			$missing = @($objs | Where-Object { -not (Test-Path -LiteralPath $_) })
+			if ($missing.Count -gt 0)
+			{
+				throw "obj not generated for [$arch/Editor]: $($missing -join ', ')"
+			}
+
+			# 6. llvm-ar 打包
+			$outLib = Join-Path $libDir "$arch\libWebNativeCoreUeEditor.a"
+			& $ar rcs $outLib @objs
+			if ($LASTEXITCODE -ne 0)
+			{
+				throw "llvm-ar failed for $outLib (exit code $LASTEXITCODE)."
+			}
+			Write-Host "  [$arch/Editor] Built $outLib"
+		}
+	}
+	finally
+	{
+		# 7. 恢复模块目录
+		foreach ($file in $staged)
+		{
+			Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+		}
+		Write-Host '  [Linux/Editor] Restored WebNativeBrowserCore/Private (core sources removed)'
+
+		# 8. 还原 BaseEngine.ini 并校验
+		if ($needIniPatch -and (Test-Path -LiteralPath $backupPath))
+		{
+			Copy-Item -LiteralPath $backupPath -Destination $baseEngineIni -Force
+			Remove-Item -LiteralPath $backupPath -Force
+			$afterHash = (Get-FileHash -LiteralPath $baseEngineIni -Algorithm SHA256).Hash
+			if ($afterHash -ne $beforeHash)
+			{
+				throw "BaseEngine.ini 还原校验失败！SHA256 不一致"
+			}
+			Write-Host '  [Engine] BaseEngine.ini 已还原（SHA256 校验通过）'
+		}
+	}
+}
+
+function Invoke-WebNativeEngineLinuxBuild
+{
+	param(
+		[Parameter(Mandatory = $true)][string]$PluginRoot,
+		[Parameter(Mandatory = $true)][string[]]$Arches,
+		[Parameter(Mandatory = $true)][string]$EngineBase,
+		[Parameter(Mandatory = $true)][string]$EngineVersion
+	)
+
+	$engineRoot = Join-Path $PluginRoot 'Source\ThirdParty\WebNativeEngine'
+	$srcDir = Join-Path $engineRoot 'src'
+	$incDir = Join-Path $engineRoot 'include'
+	$cefBase = Join-Path $PluginRoot 'Source\ThirdParty\CEF\Linux'
+
+	# UE version -> bundled clang toolchain version (matches C:\UnrealToolchains).
+	$toolchainVersions = @{
+		'5.1' = 20; '5.2' = 21; '5.3' = 22; '5.4' = 22
+		'5.5' = 23; '5.6' = 25; '5.7' = 26; '5.8' = 26
+	}
+	$toolchainVersion = $toolchainVersions[$EngineVersion]
+	if (-not $toolchainVersion)
+	{
+		throw "No Linux toolchain mapping for engine version $EngineVersion"
+	}
+	$toolchainBase = Get-ChildItem 'C:\UnrealToolchains' -Directory -ErrorAction SilentlyContinue |
+		Where-Object { $_.Name -match "^v${toolchainVersion}_clang" } |
+		Select-Object -First 1 -ExpandProperty FullName
+	if (-not $toolchainBase)
+	{
+		throw "Linux toolchain v${toolchainVersion} not found under C:\UnrealToolchains (required for engine $EngineVersion)"
+	}
+
+	$coreSrcs = @('wnb_license.cpp', 'wnb_platform.cpp', 'wnb_browser.cpp')
+	$cefSrcs = @('wnb_engine_cef.cpp', 'wnb_renderer.cpp')
+
+	foreach ($arch in $Arches)
+	{
+		$triple = if ($arch -eq 'x86_64')
+		{
+			'x86_64-unknown-linux-gnu'
+		}
+		else
+		{
+			'aarch64-unknown-linux-gnueabi'
+		}
+		$outDir = Join-Path $engineRoot "Linux\$arch"
+		$cefInc = Join-Path $cefBase $arch
+		$clang = Join-Path $toolchainBase "$triple\bin\clang++.exe"
+		$ar = Join-Path $toolchainBase "$triple\bin\llvm-ar.exe"
+		New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+		# libc++ headers: prefer the target engine's bundled Unix/LibCxx,
+		# otherwise fall back to the bundled libc++ shipped inside the toolchain
+		# itself (UE 5.7/5.8 do not ship Engine/Source/ThirdParty/Unix/LibCxx,
+		# but their clang SDK carries a complete libc++ under include\c++\v1).
+		# Paths containing spaces are fine: PowerShell passes each array element
+		# as a single argv to clang, so no junction is needed.
+		$libcxxEngine = Join-Path $EngineBase 'Engine\Source\ThirdParty\Unix\LibCxx\include\c++\v1'
+		$libcxxToolchain = Join-Path $toolchainBase "$triple\include\c++\v1"
+		if (Test-Path -LiteralPath $libcxxEngine -PathType Container)
+		{
+			$libcxxInc = $libcxxEngine
+		}
+		elseif (Test-Path -LiteralPath $libcxxToolchain -PathType Container)
+		{
+			$libcxxInc = $libcxxToolchain
+		}
+		else
+		{
+			throw "No libc++ headers found for [$arch] (checked engine LibCxx and toolchain bundled libc++)"
+		}
+
+		$hasCef = Test-Path -LiteralPath (Join-Path $cefInc 'include\cef_version.h') -PathType Leaf
+		$allSrcs = @($coreSrcs) + @($cefSrcs)
+		$srcPaths = $allSrcs | ForEach-Object { Join-Path $srcDir $_ }
+
+		Write-Host "  [$arch] Compiling libWebNativeEngine.a ..."
+		$commonArgs = @(
+			'-c', '-O2', '-fPIC', '-std=c++17',
+			'-Wno-unused-parameter', '-Wno-deprecated-declarations',
+			'-nostdinc++',
+			"--target=$triple",
+			"--sysroot=$toolchainBase\$triple",
+			"-I$libcxxInc",
+			"-I$incDir",
+			"-I$srcDir")
+		if ($hasCef)
+		{
+			$commonArgs += "-I$cefInc"
+		}
+		$commonArgs += $srcPaths
+
+		Push-Location $outDir
+		try
+		{
+			& $clang @commonArgs
+			if ($LASTEXITCODE -ne 0)
+			{
+				throw "[$arch] compile failed (exit code $LASTEXITCODE)."
+			}
+
+			$objects = $allSrcs | ForEach-Object {
+				Join-Path $outDir ($_.Replace('.cpp', '.o'))
+			}
+			& $ar rcs (Join-Path $outDir 'libWebNativeEngine.a') @objects
+			if ($LASTEXITCODE -ne 0)
+			{
+				throw "[$arch] llvm-ar failed (exit code $LASTEXITCODE)."
+			}
+		}
+		finally
+		{
+			Pop-Location
+			Remove-Item -Path (Join-Path $outDir '*.o') -Force -ErrorAction SilentlyContinue
+		}
+		Write-Host "  [$arch] Built $outDir\libWebNativeEngine.a"
+	}
+}
+
+# ------------------------------------------------------------
+#  Resolve root paths
+# ------------------------------------------------------------
+$scriptDir = Get-NormalizedPath (Split-Path -Parent $MyInvocation.MyCommand.Path)
+if ([string]::IsNullOrWhiteSpace($RepositoryRoot))
+{
+	$RepositoryRoot = Get-NormalizedPath (Split-Path -Parent (Split-Path -Parent $scriptDir))
+}
+if ([string]::IsNullOrWhiteSpace($OutputRoot))
+{
+	$OutputRoot = Join-Path $RepositoryRoot 'FabV2Release'
+}
+
+$repositoryRootPath = Get-NormalizedPath $RepositoryRoot
+$outputRootPath = Get-NormalizedPath $OutputRoot
+$engineBasePath = Get-NormalizedPath $EngineBaseDirectory
+New-Item -ItemType Directory -Path $outputRootPath -Force | Out-Null
+
+$versions = @(ConvertTo-VersionList -Value $Version)
+$platforms = @(ConvertTo-PlatformList -Value $Platform)
+$isAllVersions = $versions.Count -gt 1
+
+Write-Host ''
+Write-Host '============================================================'
+Write-Host ' WebNativeBrowser Fab V2 (Closed Static-Library) Package'
+Write-Host '============================================================'
+Write-Host " Repository  : $repositoryRootPath"
+Write-Host " Output      : $outputRootPath"
+Write-Host " Platforms   : $($platforms -join ', ')"
+Write-Host " Versions    : $($versions -join ', ')"
+Write-Host '============================================================'
+Write-Host ''
+
+$skippedVersions = [System.Collections.Generic.List[object]]::new()
+$results = [System.Collections.Generic.List[object]]::new()
+
+foreach ($engineVersion in $versions)
+{
+	$minor = $engineVersion.Replace('.', '')
+	$projectName = "UE${minor}_WebNative"
+	$sourcePlugin = Join-Path $repositoryRootPath (
+		"$projectName\Plugins\WebNativeBrowser")
+	$descriptorPath = Join-Path $sourcePlugin 'WebNativeBrowser.uplugin'
+	$finalVersionDirectory = Join-Path $outputRootPath "UE$engineVersion"
+
+	Write-Host "[UE $engineVersion] Checking $sourcePlugin ..."
+
+	if (-not (Test-Path -LiteralPath $descriptorPath -PathType Leaf))
+	{
+		$reason = "Source plugin not found: $sourcePlugin"
+		if ($isAllVersions)
+		{
+			$skippedVersions.Add([pscustomobject]@{
+				Version = $engineVersion
+				Reason = $reason
+			})
+			Write-Host "   Skipped - $reason"
+			continue
+		}
+		throw $reason
+	}
+
+	$librariesOk = $null
+	$libraryReason = $null
+	$librariesOk, $libraryReason = Test-PlatformLibraries `
+		-PluginPath $sourcePlugin `
+		-Platforms $platforms
+	if (-not $librariesOk)
+	{
+		if ($isAllVersions)
+		{
+			$skippedVersions.Add([pscustomobject]@{
+				Version = $engineVersion
+				Reason = $libraryReason
+			})
+			Write-Host "   Skipped - $libraryReason"
+			continue
+		}
+		throw $libraryReason
+	}
+
+	$engineRoot = Join-Path $engineBasePath "UE_$engineVersion"
+
+	# 每次打包前默认重新编译 WebNativeEngine 闭源库（源有改动时保证
+	# 打包用的是最新代码）。按目标平台编译 Win64 .lib / Linux .a。
+	Write-Host "[UE $engineVersion] Building closed libraries ..."
+	$needWin64 = $platforms -contains 'Win64'
+	$linuxArches = @()
+	if ($platforms -contains 'Linux') { $linuxArches += 'x86_64' }
+	if ($platforms -contains 'LinuxArm64') { $linuxArches += 'arm64' }
+	if ($needWin64)
+	{
+		Invoke-WebNativeCoreUeWindowsBuild `
+			-ProjectRoot (Join-Path $repositoryRootPath $projectName) `
+			-PluginRoot $sourcePlugin `
+			-EngineBase $engineRoot `
+			-ProjectName $projectName
+		Invoke-WebNativeEngineWin64Build -PluginRoot $sourcePlugin
+	}
+	if ($linuxArches.Count -gt 0)
+	{
+		Invoke-WebNativeCoreUeLinuxBuild `
+			-ProjectRoot (Join-Path $repositoryRootPath $projectName) `
+			-PluginRoot $sourcePlugin `
+			-EngineBase $engineRoot `
+			-ProjectName $projectName `
+			-EngineVersion $engineVersion `
+			-Arches $linuxArches
+		if ($BuildLinuxEditorLib)
+		{
+			Invoke-WebNativeCoreUeLinuxEditorBuild `
+				-ProjectRoot (Join-Path $repositoryRootPath $projectName) `
+				-PluginRoot $sourcePlugin `
+				-EngineBase $engineRoot `
+				-ProjectName $projectName `
+				-EngineVersion $engineVersion `
+				-Arches $linuxArches
+		}
+		Invoke-WebNativeEngineLinuxBuild -PluginRoot $sourcePlugin -Arches $linuxArches -EngineBase $engineRoot -EngineVersion $engineVersion
+	}
+
+	$stagingRoot = Join-Path $outputRootPath (
+		".staging-$([System.Guid]::NewGuid().ToString('N'))")
+	$stagedPlugin = Join-Path $stagingRoot 'WebNativeBrowser'
+
+	try
+	{
+		New-Item -ItemType Directory -Path $stagedPlugin -Force | Out-Null
+		Write-Host "[UE $engineVersion] Copying plugin (excluding dev/build artifacts) ..."
+		Invoke-Robocopy `
+			-Source $sourcePlugin `
+			-Destination $stagedPlugin
+
+		# Defense in depth: drop any dev/build leftovers that robocopy
+		# exclusions may have missed.
+		@('Binaries', 'Intermediate', 'Saved', '.vs') | ForEach-Object {
+			Remove-DirectoryTree -Path (Join-Path $stagedPlugin $_)
+		}
+		Get-ChildItem -LiteralPath $stagedPlugin -Recurse -File -Filter 'test_wnb.*' |
+			Remove-Item -Force -ErrorAction SilentlyContinue
+		Get-ChildItem -LiteralPath $stagedPlugin -Recurse -File -Filter '*.bak' |
+			Remove-Item -Force -ErrorAction SilentlyContinue
+		Get-ChildItem -LiteralPath $stagedPlugin -Recurse -File -Filter '*.pdb' |
+			Remove-Item -Force -ErrorAction SilentlyContinue
+		Get-ChildItem -LiteralPath $stagedPlugin -Recurse -File -Filter '.gitignore' |
+			Remove-Item -Force -ErrorAction SilentlyContinue
+
+		Write-Host "[UE $engineVersion] Pruning unselected platform payloads ..."
+		Remove-UnselectedPlatforms `
+			-PackageRoot $stagedPlugin `
+			-Platforms $platforms
+		Remove-EmptyDirectories -Root $stagedPlugin
+
+		Write-Host "[UE $engineVersion] Finalizing uplugin ..."
+		Set-InstalledDescriptor `
+			-DescriptorPath (Join-Path $stagedPlugin 'WebNativeBrowser.uplugin') `
+			-TargetPlatforms $platforms
+
+		$manifest = [ordered]@{
+			Product = 'WebNativeBrowser'
+			EngineVersion = $engineVersion
+			Platforms = $platforms
+			EngineRoot = $engineRoot
+			SourcePlugin = $sourcePlugin
+			GeneratedAt = [System.DateTimeOffset]::Now.ToString('o')
+			Installed = $true
+			ClosedCore = $true
+		}
+		$manifestPath = Join-Path $stagingRoot 'BuildManifest.json'
+		[System.IO.File]::WriteAllText(
+			$manifestPath,
+			($manifest | ConvertTo-Json -Depth 10) +
+				[System.Environment]::NewLine,
+			[System.Text.UTF8Encoding]::new($false))
+
+		$zipName = "WebNativeBrowser-UE$engineVersion.zip"
+		$zipStaging = Join-Path $outputRootPath (
+			".zip-$([System.Guid]::NewGuid().ToString('N')).zip")
+		Write-Host "[UE $engineVersion] Creating ZIP ..."
+		New-PackageZip `
+			-SourceDirectory $stagingRoot `
+			-ZipPath $zipStaging
+
+		if (Test-Path -LiteralPath $finalVersionDirectory)
+		{
+			if (-not $Force)
+			{
+				throw "Output already exists, use -Force: $finalVersionDirectory"
+			}
+			if (-not (Test-IsChildPath `
+				-Candidate $finalVersionDirectory `
+				-Parent $outputRootPath))
+			{
+				throw "Refusing to clean unsafe output path: $finalVersionDirectory"
+			}
+			Remove-DirectoryTree -Path $finalVersionDirectory
+		}
+
+		Move-Item `
+			-LiteralPath $stagingRoot `
+			-Destination $finalVersionDirectory
+
+		$finalZip = Join-Path $finalVersionDirectory $zipName
+		Move-Item -LiteralPath $zipStaging -Destination $finalZip
+		$zipHash = (Get-FileHash -LiteralPath $finalZip -Algorithm SHA256).Hash
+		[System.IO.File]::WriteAllText(
+			$finalZip + '.sha256',
+			$zipHash + '  ' + $zipName +
+				[System.Environment]::NewLine,
+			[System.Text.UTF8Encoding]::new($false))
+
+		$results.Add([pscustomobject]@{
+			Version = $engineVersion
+			Status = 'Success'
+			Platforms = $platforms
+			Output = $finalVersionDirectory
+			Zip = $finalZip
+			SHA256 = $zipHash
+			Error = $null
+		})
+		Write-Host "[UE $engineVersion] Done: $finalVersionDirectory"
+	}
+	catch
+	{
+		$results.Add([pscustomobject]@{
+			Version = $engineVersion
+			Status = 'Failed'
+			Platforms = $platforms
+			Output = $null
+			Zip = $null
+			SHA256 = $null
+			Error = $_.Exception.Message
+		})
+		Write-Host `
+			-ForegroundColor Red `
+			"[UE $engineVersion] Build failed: $($_.Exception.Message)"
+	}
+	finally
+	{
+		if (Test-Path -LiteralPath $stagingRoot)
+		{
+			Remove-DirectoryTree -Path $stagingRoot
+		}
+		if (Test-Path -LiteralPath $zipStaging)
+		{
+			Remove-Item -LiteralPath $zipStaging -Force
+		}
+	}
+}
+
+# ------------------------------------------------------------
+#  Optional: sync to the UE_WebNative test project plugin
+# ------------------------------------------------------------
+if ($ToTest)
+{
+	$testPlugin = Join-Path $repositoryRootPath 'UE_WebNative\Plugins\WebNativeBrowser'
+	if (Test-Path -LiteralPath $testPlugin)
+	{
+		$firstSource = Join-Path $repositoryRootPath (
+			"UE$($versions[0].Replace('.', ''))_WebNative\Plugins\WebNativeBrowser")
+		if (Test-Path -LiteralPath $firstSource)
+		{
+			Write-Host ''
+			Write-Host 'Syncing plugin to UE_WebNative test project ...'
+			Remove-DirectoryTree -Path $testPlugin
+			Invoke-Robocopy -Source $firstSource -Destination $testPlugin
+			@('Binaries', 'Intermediate', 'Saved', '.vs') | ForEach-Object {
+				Remove-DirectoryTree -Path (Join-Path $testPlugin $_)
+			}
+			Write-Host 'Done.'
+		}
+	}
+	else
+	{
+		Write-Warning "Test project plugin not found, skipped: $testPlugin"
+	}
+}
+
+$summary = [ordered]@{
+	Product = 'WebNativeBrowser'
+	GeneratedAt = [System.DateTimeOffset]::Now.ToString('o')
+	RequestedVersion = $Version
+	RequestedPlatform = $Platform
+	SourcePlugin = (Join-Path $repositoryRootPath (
+		"UE$($versions[0].Replace('.', ''))_WebNative\Plugins\WebNativeBrowser"))
+	EngineBaseDirectory = $engineBasePath
+	Skipped = @($skippedVersions)
+	Results = @($results)
+}
+$summaryPath = Join-Path $outputRootPath 'BuildSummary.json'
+[System.IO.File]::WriteAllText(
+	$summaryPath,
+	($summary | ConvertTo-Json -Depth 20) +
+		[System.Environment]::NewLine,
+	[System.Text.UTF8Encoding]::new($false))
+
+Write-Host ''
+Write-Host '====================== Build Results ============================'
+foreach ($result in $results)
+{
+	Write-Host " UE $($result.Version): $($result.Status)"
+	if ($result.Output)
+	{
+		Write-Host "   Output: $($result.Output)"
+	}
+	if ($result.Zip)
+	{
+		Write-Host "   ZIP:   $($result.Zip)"
+		Write-Host "   SHA:   $($result.SHA256)"
+	}
+	if ($result.Error)
+	{
+		Write-Host "   Error: $($result.Error)"
+	}
+}
+foreach ($skipped in $skippedVersions)
+{
+	Write-Host " UE $($skipped.Version): Skipped - $($skipped.Reason)"
+}
+Write-Host " Summary: $summaryPath"
+Write-Host '============================================================'
+
+$failedCount = @($results | Where-Object { $_.Status -eq 'Failed' }).Count
+if ($failedCount -gt 0)
+{
+	exit 1
+}
