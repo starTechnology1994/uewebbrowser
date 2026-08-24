@@ -218,6 +218,100 @@ public class WebNativeBrowserCore : ModuleRules
 		UseProtectedPrecompiledArtifacts();
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 
+		// 预编译核心库（WebNativeEngine）：外部构建（MSVC/Clang），位于 Source/ThirdParty。
+		string WebNativeEngineRoot = Path.Combine(
+			ModuleDirectory, "..", "ThirdParty", "WebNativeEngine");
+		PublicSystemIncludePaths.Add(Path.Combine(WebNativeEngineRoot, "include"));
+		if (Target.Platform == UnrealTargetPlatform.Win64)
+		{
+			PublicAdditionalLibraries.Add(Path.Combine(
+				WebNativeEngineRoot, "Win64", "WebNativeEngine.lib"));
+			// UE 层闭源实现库（预编译 .obj 打包，含 RHIHelper/CoreModule/SWebNativeBrowser 实现）。
+			// WITH_EDITOR 宏差异导致 Editor/Game 需各自独立的库；Shipping 下引擎不提供
+			// ensure/check/LLM/Trace 辅助符号，Game 库必须按 Shipping 配置重编，否则
+			// 链接 Shipping 目标时批量 LNK2001。
+			string CoreLibName;
+			if (Target.bBuildEditor)
+			{
+				CoreLibName = "WebNativeCoreUe.lib";
+			}
+			else if (Target.Configuration == UnrealTargetConfiguration.Shipping)
+			{
+				CoreLibName = "WebNativeCoreUeShipping.lib";
+			}
+			else
+			{
+				CoreLibName = "WebNativeCoreUeGame.lib";
+			}
+			string WebNativeCoreUeLib = Path.Combine(
+				WebNativeEngineRoot, "Win64", CoreLibName);
+			if (File.Exists(WebNativeCoreUeLib))
+			{
+				PublicAdditionalLibraries.Add(WebNativeCoreUeLib);
+			}
+			PublicSystemLibraries.Add("advapi32.lib");
+
+			// 把预编译静态库拷贝到 Binaries/ThirdParty/WebNativeEngine/Win64/
+			// （同 CEF 的 RuntimeDependencies 模式），便于打包产物完整保留。
+			foreach (string LibName in new[] { "WebNativeEngine.lib", "WebNativeCoreUe.lib", "WebNativeCoreUeGame.lib", "WebNativeCoreUeShipping.lib" })
+			{
+				string SourceLib = Path.Combine(WebNativeEngineRoot, "Win64", LibName);
+				if (File.Exists(SourceLib))
+				{
+					RuntimeDependencies.Add(
+						Path.Combine("$(PluginDir)", "Binaries", "ThirdParty", "WebNativeEngine", "Win64", LibName),
+						SourceLib,
+						StagedFileType.NonUFS);
+				}
+			}
+		}
+		else if (Target.Platform == UnrealTargetPlatform.Linux ||
+			Target.Platform == UnrealTargetPlatform.LinuxArm64)
+		{
+			// Linux/Arm64 库由 build_linux*.sh 编译后追加
+			string WebNativeEngineArch = Target.Platform == UnrealTargetPlatform.LinuxArm64
+				? "arm64" : "x86_64";
+			string WebNativeEngineLinuxLib = Path.Combine(
+				WebNativeEngineRoot, "Linux", WebNativeEngineArch, "libWebNativeEngine.a");
+			if (File.Exists(WebNativeEngineLinuxLib))
+			{
+				PublicAdditionalLibraries.Add(WebNativeEngineLinuxLib);
+			}
+			// UE 层闭源实现库（预编译 .o 打包，含 RHIHelper/CoreModule/SWebNativeBrowser/LicenseManager 实现）。
+			// WITH_EDITOR / Shipping 宏差异需各自独立库；Editor/Shipping 库未提供时回退 Game 版。
+			string WebNativeCoreUeLinuxLibName = Target.bBuildEditor
+				? "libWebNativeCoreUeEditor.a"
+				: (Target.Configuration == UnrealTargetConfiguration.Shipping
+					? "libWebNativeCoreUeShipping.a"
+					: "libWebNativeCoreUe.a");
+			string WebNativeCoreUeLinuxLib = Path.Combine(
+				WebNativeEngineRoot, "Linux", WebNativeEngineArch, WebNativeCoreUeLinuxLibName);
+			if (!File.Exists(WebNativeCoreUeLinuxLib))
+			{
+				WebNativeCoreUeLinuxLib = Path.Combine(
+					WebNativeEngineRoot, "Linux", WebNativeEngineArch, "libWebNativeCoreUe.a");
+			}
+			if (File.Exists(WebNativeCoreUeLinuxLib))
+			{
+				PublicAdditionalLibraries.Add(WebNativeCoreUeLinuxLib);
+			}
+
+			// 把预编译静态库拷贝到 Binaries/ThirdParty/WebNativeEngine/Linux/{arch}/
+			// （同 CEF/Win64 的 RuntimeDependencies 模式）。
+			string[] LinuxLibs = new[] { "libWebNativeEngine.a", "libWebNativeCoreUe.a", "libWebNativeCoreUeEditor.a", "libWebNativeCoreUeShipping.a" };
+			foreach (string LibName in LinuxLibs)
+			{
+				string SourceLib = Path.Combine(WebNativeEngineRoot, "Linux", WebNativeEngineArch, LibName);
+				if (File.Exists(SourceLib))
+				{
+					RuntimeDependencies.Add(
+						Path.Combine("$(PluginDir)", "Binaries", "ThirdParty", "WebNativeEngine", "Linux", WebNativeEngineArch, LibName),
+						SourceLib,
+						StagedFileType.NonUFS);
+				}
+			}
+		}
+
 		// UE PCH includes Windows.h (via MinWindows.h), which pulls in winsock.h (not winsock2.h).
 		// _WINSOCKAPI_ prevents winsock.h from being included, so we can include winsock2.h in our .cpp files.
 		if (Target.Platform == UnrealTargetPlatform.Win64)

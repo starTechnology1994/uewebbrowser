@@ -567,8 +567,18 @@ function Invoke-WebNativeCoreUeWindowsBuild
 		& $buildBat @editorArgs
 		Write-Host "         UBT exit: $LASTEXITCODE (link may fail; obj is what matters)"
 
-		# 3. 打包 Editor 库（obj 落在插件的 Intermediate）
-		$editorObjDir = Join-Path $PluginRoot 'Intermediate\Build\Win64\UnrealEditor\Development\WebNativeBrowserCore'
+		# 3. 打包 Editor 库（obj 落在插件的 Intermediate；UE5.1 无 x64 层，UE5.2+ 有）
+		$editorObjDir = Get-ChildItem (
+			Join-Path $PluginRoot 'Intermediate\Build\Win64') -Recurse -Directory `
+			-ErrorAction SilentlyContinue |
+			Where-Object {
+				$_.FullName -match '\\UnrealEditor\\Development\\WebNativeBrowserCore$'
+			} |
+			Select-Object -First 1 -ExpandProperty FullName
+		if (-not $editorObjDir)
+		{
+			throw 'Editor obj dir not found under Intermediate\Build\Win64'
+		}
 		$editorObjs = $coreFiles | ForEach-Object { Join-Path $editorObjDir ($_ + '.obj') }
 		$missingEditor = @($editorObjs | Where-Object { -not (Test-Path -LiteralPath $_) })
 		if ($missingEditor.Count -gt 0)
@@ -592,8 +602,18 @@ function Invoke-WebNativeCoreUeWindowsBuild
 		& $buildBat @gameArgs
 		Write-Host "         UBT exit: $LASTEXITCODE (link may fail; obj is what matters)"
 
-		# 5. 打包 Game 库（obj 落在插件的 Intermediate）
-		$gameObjDir = Join-Path $PluginRoot 'Intermediate\Build\Win64\UnrealGame\Development\WebNativeBrowserCore'
+		# 5. 打包 Game 库（obj 落在插件的 Intermediate；UE5.1 无 x64 层，UE5.2+ 有）
+		$gameObjDir = Get-ChildItem (
+			Join-Path $PluginRoot 'Intermediate\Build\Win64') -Recurse -Directory `
+			-ErrorAction SilentlyContinue |
+			Where-Object {
+				$_.FullName -match '\\UnrealGame\\Development\\WebNativeBrowserCore$'
+			} |
+			Select-Object -First 1 -ExpandProperty FullName
+		if (-not $gameObjDir)
+		{
+			throw 'Game obj dir not found under Intermediate\Build\Win64'
+		}
 		$gameObjs = $coreFiles | ForEach-Object { Join-Path $gameObjDir ($_ + '.obj') }
 		$missingGame = @($gameObjs | Where-Object { -not (Test-Path -LiteralPath $_) })
 		if ($missingGame.Count -gt 0)
@@ -619,8 +639,18 @@ function Invoke-WebNativeCoreUeWindowsBuild
 		& $buildBat @gameShippingArgs
 		Write-Host "         UBT exit: $LASTEXITCODE (link may fail; obj is what matters)"
 
-		# 5b. 打包 Game Shipping 库（obj 落在插件的 Intermediate）
-		$gameShippingObjDir = Join-Path $PluginRoot 'Intermediate\Build\Win64\UnrealGame\Shipping\WebNativeBrowserCore'
+		# 5b. 打包 Game Shipping 库（obj 落在插件的 Intermediate；UE5.1 无 x64 层，UE5.2+ 有）
+		$gameShippingObjDir = Get-ChildItem (
+			Join-Path $PluginRoot 'Intermediate\Build\Win64') -Recurse -Directory `
+			-ErrorAction SilentlyContinue |
+			Where-Object {
+				$_.FullName -match '\\UnrealGame\\Shipping\\WebNativeBrowserCore$'
+			} |
+			Select-Object -First 1 -ExpandProperty FullName
+		if (-not $gameShippingObjDir)
+		{
+			throw 'Game Shipping obj dir not found under Intermediate\Build\Win64'
+		}
 		$gameShippingObjs = $coreFiles | ForEach-Object { Join-Path $gameShippingObjDir ($_ + '.obj') }
 		$missingGameShipping = @($gameShippingObjs | Where-Object { -not (Test-Path -LiteralPath $_) })
 		if ($missingGameShipping.Count -gt 0)
@@ -701,6 +731,11 @@ function Invoke-WebNativeCoreUeLinuxBuild
 	{
 		throw "Linux toolchain v${toolchainVersion} not found under C:\UnrealToolchains (required for engine $EngineVersion)"
 	}
+
+	# 设置进程级 LINUX_MULTIARCH_ROOT（UBT 按此环境变量选工具链；
+	# 不改用户/系统变量，finally 中恢复原值）
+	$prevLinuxMultiarchRoot = $env:LINUX_MULTIARCH_ROOT
+	$env:LINUX_MULTIARCH_ROOT = $toolchainBase
 
 	# 1. 临时复制核心源码到模块目录（供 UBT 编译）
 	$staged = @()
@@ -787,6 +822,9 @@ function Invoke-WebNativeCoreUeLinuxBuild
 			Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
 		}
 		Write-Host '  [Linux] Restored WebNativeBrowserCore/Private (core sources removed)'
+
+		# 恢复进程级 LINUX_MULTIARCH_ROOT
+		$env:LINUX_MULTIARCH_ROOT = $prevLinuxMultiarchRoot
 	}
 }
 
@@ -853,6 +891,11 @@ function Invoke-WebNativeCoreUeLinuxEditorBuild
 	{
 		throw "Linux toolchain v${toolchainVersion} not found under C:\UnrealToolchains (required for engine $EngineVersion)"
 	}
+
+	# 设置进程级 LINUX_MULTIARCH_ROOT（UBT 按此环境变量选工具链；
+	# 不改用户/系统变量，finally 中恢复原值）
+	$prevLinuxMultiarchRoot = $env:LINUX_MULTIARCH_ROOT
+	$env:LINUX_MULTIARCH_ROOT = $toolchainBase
 
 	# 1. 临时复制核心源码到模块目录（供 UBT 编译）
 	$staged = @()
@@ -995,6 +1038,9 @@ function Invoke-WebNativeCoreUeLinuxEditorBuild
 		}
 		Write-Host '  [Linux/Editor] Restored WebNativeBrowserCore/Private (core sources removed)'
 
+		# 恢复进程级 LINUX_MULTIARCH_ROOT
+		$env:LINUX_MULTIARCH_ROOT = $prevLinuxMultiarchRoot
+
 		# 8. 还原 BaseEngine.ini 并校验
 		if ($needIniPatch -and (Test-Path -LiteralPath $backupPath))
 		{
@@ -1041,6 +1087,11 @@ function Invoke-WebNativeEngineLinuxBuild
 	{
 		throw "Linux toolchain v${toolchainVersion} not found under C:\UnrealToolchains (required for engine $EngineVersion)"
 	}
+
+	# 设置进程级 LINUX_MULTIARCH_ROOT（UBT 按此环境变量选工具链；
+	# 不改用户/系统变量，finally 中恢复原值）
+	$prevLinuxMultiarchRoot = $env:LINUX_MULTIARCH_ROOT
+	$env:LINUX_MULTIARCH_ROOT = $toolchainBase
 
 	$coreSrcs = @('wnb_license.cpp', 'wnb_platform.cpp', 'wnb_browser.cpp')
 	$cefSrcs = @('wnb_engine_cef.cpp', 'wnb_renderer.cpp')

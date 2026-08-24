@@ -9,9 +9,6 @@
 #include "Styling/SlateBrush.h"
 #include "Widgets/SLeafWidget.h"
 #include "Engine/Texture2D.h"
-#if PLATFORM_LINUX
-#include "WNBMessageBridge.h"
-#endif
 
 class FWebNativeBrowserRHIHelper;
 class FSlateTexture2DRHIRef;
@@ -169,12 +166,6 @@ public:
 	bool IsWidgetComponentMode() const { return bUse3DWidgetComponentMode; }
 
 private:
-#if PLATFORM_LINUX
-	// Allow the single-process bridge function to access FImpl.
-	friend bool WNBTryEnqueueMessagesBatchForBrowser(
-		int32 BrowserIdentifier,
-		const std::vector<std::pair<std::string, std::string>>& Messages);
-#endif
 	struct FImpl;
 
 	void CreateTexture(int32 InWidth, int32 InHeight);
@@ -238,7 +229,7 @@ private:
 	void SendMouseClick(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent, bool bMouseUp, int32 ClickCount);
 	FReply MakeInputHandledReply();
 	void DrawPerformanceOverlay(const FGeometry& AllottedGeometry, FSlateWindowElementList& OutDrawElements, int32& LayerId) const;
-	void DrawLicenseWatermark(const FGeometry& AllottedGeometry, FSlateWindowElementList& OutDrawElements, int32& LayerId) const;
+	void RenderDeviceDiagnostics(const FGeometry& AllottedGeometry, FSlateWindowElementList& OutDrawElements, int32& LayerId) const;
 
 	FImpl* Impl = nullptr;
 	mutable FSlateBrush Brush;

@@ -1,4 +1,6 @@
-﻿// Stub d3dx12.h for WebNativeBrowser plugin.
+// Copyright (c) 2026 StarTechnology. All rights reserved.
+//
+// Stub d3dx12.h for WebNativeBrowser plugin.
 //
 // UE 5.1-5.4: D3D12RHI's public header ID3D12DynamicRHI.h includes
 // WindowsD3D12ThirdParty.h which includes <d3dx12.h>. The real d3dx12.h
