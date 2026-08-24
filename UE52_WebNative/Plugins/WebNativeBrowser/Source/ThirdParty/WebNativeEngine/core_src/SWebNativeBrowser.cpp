@@ -6132,7 +6132,7 @@ void SWebNativeBrowser::RenderDeviceDiagnostics(const FGeometry& AllottedGeometr
 				Text,
 				Font,
 				ESlateDrawEffect::None,
-				FLinearColor(1.0f, 0.0f, 0.0f, 0.16f));
+				FLinearColor(1.0f, 0.0f, 0.0f, 0.45f));
 		}
 	}
 	++LayerId;

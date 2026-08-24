@@ -673,8 +673,10 @@ void BrowserEngine::OnLoadEnd(CefRefPtr<CefBrowser> InBrowser, CefRefPtr<CefFram
 {
 	if (Frame && Frame->IsMain())
 	{
-		// 打包且未授权时注入页面角标（渲染层合成，CPU/GPU 路径均可见）。
-		// 编辑器进程（IsEditorProcess）不注入；授权用户不注入。
+		// [DISABLED] DOM 角标注入已停用：用户可一句 document.getElementById 摘掉，
+		// 且与 Slate 层水印重复。当前只保留 SWebNativeBrowser::RenderDeviceDiagnostics
+		// 在渲染层合成的水印。如需恢复：取消下面 if 块的注释即可。
+		/*
 		if (!IsEditorProcess())
 		{
 			const LicenseStatus LicenseState = LicenseGetStatus();
@@ -684,6 +686,7 @@ void BrowserEngine::OnLoadEnd(CefRefPtr<CefBrowser> InBrowser, CefRefPtr<CefFram
 				Frame->ExecuteJavaScript(kPageMarkupScript, Frame->GetURL(), 0);
 			}
 		}
+		*/
 
 		const std::string FrameUrl = Frame->GetURL().ToString();
 		if (Cbs.OnLoadEnd)
