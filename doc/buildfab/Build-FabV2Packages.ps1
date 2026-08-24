@@ -4,7 +4,10 @@ param(
 	[string]$Platform = 'All',
 	[string]$RepositoryRoot = '',
 	[string]$OutputRoot = '',
-	[string]$EngineBaseDirectory = 'E:\Program Files\Epic Games',
+	[string[]]$EngineBaseDirectory = @(
+		'E:\Program Files\Epic Games',
+		'C:\Program Files\Epic Games',
+		'D:\Program Files\Epic Games'),
 	[switch]$ToTest,
 	[switch]$Force,
 	[switch]$BuildLinuxEditorLib
@@ -162,6 +165,29 @@ function ConvertTo-PlatformList
 	}
 }
 
+function Get-EngineRoot
+{
+	param(
+		[Parameter(Mandatory = $true)][string]$EngineVersion,
+		[Parameter(Mandatory = $true)][string[]]$EngineBaseDirectories
+	)
+
+	# 在不同电脑上 UE 各版本可能装在不同的盘/目录（如 E 盘全装、
+	# 本机 5.1/5.2/5.3/5.8 在 C 盘、5.4-5.7 在 D 盘）。
+	# 按 UE_<版本> 逐个候选目录探测，返回第一个存在 Build.bat 的引擎根目录。
+	foreach ($base in $EngineBaseDirectories)
+	{
+		$candidate = Join-Path $base "UE_$EngineVersion"
+		$buildBat = Join-Path $candidate 'Engine\Build\BatchFiles\Build.bat'
+		if (Test-Path -LiteralPath $buildBat -PathType Leaf)
+		{
+			return $candidate
+		}
+	}
+
+	throw "UE $EngineVersion engine not found. Searched: $($EngineBaseDirectories -join '; ')"
+}
+
 function Get-PlatformLibraries
 {
 	param([Parameter(Mandatory = $true)][string]$Platform)
@@ -205,7 +231,23 @@ function Test-PlatformLibraries
 	{
 		$info = Get-PlatformLibraries -Platform $platform
 		$libDir = Join-Path $webEngineRoot $info.RelativeDir
-		$missing = @($info.Libraries | Where-Object {
+		# Linux Editor 库（libWebNativeCoreUeEditor.a）走特殊手动流程（仅
+		# -BuildLinuxEditorLib 时重建），且 Build.cs 已回退到 Game 库兜底，
+		# 因此只提示缺失、不作为硬性门槛，避免整版本被跳过。
+		$optionalLibs = @()
+		if ($platform -eq 'Linux' -or $platform -eq 'LinuxArm64')
+		{
+			$optionalLibs = @('libWebNativeCoreUeEditor.a')
+		}
+		$requiredLibraries = @($info.Libraries | Where-Object { $_ -notin $optionalLibs })
+		$missingOptional = @($optionalLibs | Where-Object {
+			-not (Test-Path -LiteralPath (Join-Path $libDir $_) -PathType Leaf)
+		})
+		if ($missingOptional.Count -gt 0)
+		{
+			Write-Warning "Editor library missing, Game lib fallback will be used: $($missingOptional -join ', ')"
+		}
+		$missing = @($requiredLibraries | Where-Object {
 			-not (Test-Path -LiteralPath (Join-Path $libDir $_) -PathType Leaf)
 		})
 		if ($missing.Count -gt 0)
@@ -318,14 +360,41 @@ function Set-InstalledDescriptor
 {
 	param(
 		[Parameter(Mandatory = $true)][string]$DescriptorPath,
+		[Parameter(Mandatory = $true)][string]$EngineVersion,
 		[Parameter(Mandatory = $true)][string[]]$TargetPlatforms
 	)
 
 	$descriptor = Get-Content -LiteralPath $DescriptorPath -Raw -Encoding UTF8 |
 		ConvertFrom-Json
-	$descriptor.Installed = $true
+	# Installed 必须保持 false：本插件是"源码壳模块 + 预编译静态库"分发，
+	# 用户项目里 UBT 需要编译壳模块来链接静态库。若 Installed=true，
+	# UBT 会把插件当作已预编译的引擎级插件而跳过编译 → 用户构建直接缺二进制失败。
+	$descriptor.Installed = $false
+	# Fab launcher 按 .uplugin 的 EngineVersion 匹配可安装的引擎版本。
+	# 与旧版 FabRelease 一致采用完整版本号 "5.1.0"（带 .0），
+	# 避免某些工具按字符串精确匹配时与 "5.1" 不一致。
+	# 注意：源 .uplugin 不含该字段，且脚本开了 Set-StrictMode，
+	# 对不存在的属性直接赋值会抛异常，必须用 Add-Member -Force（可覆盖已存在值）。
+	$descriptor | Add-Member -NotePropertyName 'EngineVersion' `
+		-NotePropertyValue "$EngineVersion.0" -Force
+	# FabURL：Fab 商店官方商品链接；MarketplaceURL 保留以兼容旧版 launcher。
+	$descriptor | Add-Member -NotePropertyName 'FabURL' `
+		-NotePropertyValue 'https://www.fab.com/listings/4f480d4e-869a-4ebb-bafa-6bbb55b5b8a8' -Force
 	$descriptor.SupportedTargetPlatforms = @($TargetPlatforms)
-	$json = $descriptor | ConvertTo-Json -Depth 20
+	# ConvertTo-Json 按属性添加顺序输出，Add-Member 追加的 EngineVersion/FabURL
+	# 会落在文件末尾，观感奇怪。这里重排属性顺序，把这两个字段放到最前面，
+	# 与源 .uplugin 的手工编辑风格一致（位置不影响 Fab launcher/UBT 解析）。
+	$orderedProperties = [ordered]@{}
+	$orderedProperties['EngineVersion'] = "$EngineVersion.0"
+	$orderedProperties['FabURL'] = $descriptor.FabURL
+	foreach ($prop in $descriptor.PSObject.Properties)
+	{
+		if ($prop.Name -ne 'EngineVersion' -and $prop.Name -ne 'FabURL')
+		{
+			$orderedProperties[$prop.Name] = $prop.Value
+		}
+	}
+	$json = [pscustomobject]$orderedProperties | ConvertTo-Json -Depth 20
 	[System.IO.File]::WriteAllText(
 		$DescriptorPath,
 		$json + [System.Environment]::NewLine,
@@ -403,9 +472,64 @@ function New-PackageZip
 #  that the Fab V2 package ships.
 # ============================================================
 
+function Get-MsvcToolsetForEngine
+{
+	param(
+		[Parameter(Mandatory = $true)][string]$VsRoot,
+		[Parameter(Mandatory = $true)][string]$EngineVersion
+	)
+
+	# 引擎版本 -> UBT 允许使用的最大 MSVC 工具集。
+	# 各引擎 UBT 启动时会打印 "Using Visual Studio ... toolchain ..."，
+	# 以下映射是实测各版本本机输出得到的：
+	#   5.1 -> 14.29, 5.2 -> 14.34, 5.3 -> 14.36,
+	#   5.4/5.5/5.6 -> 14.38, 5.7/5.8 -> 14.44
+	# 闭源库必须用与目标引擎 UBT 相同的工具集编译：用更新的 MSVC 编译的
+	# 库会引用旧工具链 STL 不存在的辅助符号（__std_find_trivial_4、
+	# __std_remove_4、__std_search_1 等），旧工具链链接时报 LNK2019。
+	$maxMinor = @{
+		'5.1' = 29; '5.2' = 34; '5.3' = 36;
+		'5.4' = 38; '5.5' = 38; '5.6' = 38;
+		'5.7' = 44; '5.8' = 44
+	}[$EngineVersion]
+	if ($null -eq $maxMinor)
+	{
+		throw "No MSVC toolset mapping for engine version $EngineVersion"
+	}
+
+	$toolsets = Get-ChildItem (Join-Path $VsRoot 'VC\Tools\MSVC') -Directory |
+		ForEach-Object {
+			try { [pscustomobject]@{ FullName = $_.FullName; Version = [version]$_.Name } }
+			catch { $null }
+		} |
+		Where-Object { $null -ne $_ }
+
+	# 优先取"版本不高于引擎上限"的最新工具集（与 UBT 的选择一致）；
+	# 若本机没有不高于上限的工具集，则退而取最新（UBT 也是这么回退的）。
+	$compatible = $toolsets |
+		Where-Object { $_.Version.Major -eq 14 -and $_.Version.Minor -le $maxMinor } |
+		Sort-Object Version -Descending |
+		Select-Object -First 1
+	if ($null -ne $compatible)
+	{
+		return $compatible.FullName
+	}
+	$fallback = $toolsets |
+		Sort-Object Version -Descending |
+		Select-Object -First 1
+	if ($null -eq $fallback)
+	{
+		throw "No MSVC toolset found under $(Join-Path $VsRoot 'VC\Tools\MSVC')"
+	}
+	return $fallback.FullName
+}
+
 function Invoke-WebNativeEngineWin64Build
 {
-	param([Parameter(Mandatory = $true)][string]$PluginRoot)
+	param(
+		[Parameter(Mandatory = $true)][string]$PluginRoot,
+		[Parameter(Mandatory = $true)][string]$EngineVersion
+	)
 
 	$engineRoot = Join-Path $PluginRoot 'Source\ThirdParty\WebNativeEngine'
 	$srcDir = Join-Path $engineRoot 'src'
@@ -435,17 +559,30 @@ function Invoke-WebNativeEngineWin64Build
 		throw "vcvars64.bat not found: $vcvars"
 	}
 
-	$msvcRoot = Get-ChildItem (Join-Path $vsRoot 'VC\Tools\MSVC') -Directory |
-		Sort-Object Name -Descending | Select-Object -First 1
-	$clExe = Join-Path $msvcRoot.FullName 'bin\Hostx64\x64\cl.exe'
-	$libExe = Join-Path $msvcRoot.FullName 'bin\Hostx64\x64\lib.exe'
+	# 用与目标引擎 UBT 相同的 MSVC 工具集编译（见 Get-MsvcToolsetForEngine 注释，
+	# 防止新 STL 符号在旧工具链链接时报 LNK2019）。
+	$msvcRoot = Get-MsvcToolsetForEngine `
+		-VsRoot $vsRoot `
+		-EngineVersion $EngineVersion
+	$clExe = Join-Path $msvcRoot 'bin\Hostx64\x64\cl.exe'
+	$libExe = Join-Path $msvcRoot 'bin\Hostx64\x64\lib.exe'
 	if (-not (Test-Path -LiteralPath $clExe) -or -not (Test-Path -LiteralPath $libExe))
 	{
-		throw "MSVC cl.exe/lib.exe not found under $($msvcRoot.FullName)"
+		throw "MSVC cl.exe/lib.exe not found under $msvcRoot"
 	}
 
 	# Import the vcvars64 environment (INCLUDE/LIB/PATH) into this process.
-	$vcvarsOutput = & $env:ComSpec /s /c "`"$vcvars`" >nul && set" 2>&1
+	# vcvars64.bat 默认把 INCLUDE/LIB 指向本机【最新】工具集（14.44），
+	# 若不传 -vcvars_ver 锁定，就会出现"14.29 的 cl.exe 配 14.44 的
+	# STL 头文件/运行时库"的混用，等价于没修复 LNK2019。
+	# 因此 -vcvars_ver 必须与上面选定的 cl.exe 所属工具集目录名完全一致
+	# （如 14.29.30133），使 INCLUDE/LIB 与 cl.exe 版本匹配。
+	# vcvars64.bat 还会向 PATH 追加 VS 目录；All 模式连续打包多版本会让 PATH
+	# 越积越长，最终超过 cmd 8191 字符上限报 "The input line is too long"，
+	# 因此导入前先把 PATH 恢复为脚本启动时的原始值，避免累积。
+	$toolsetVer = Split-Path $msvcRoot -Leaf
+	$env:PATH = $script:OriginalPath
+	$vcvarsOutput = & $env:ComSpec /s /c "`"$vcvars`" -vcvars_ver=$toolsetVer >nul && set" 2>&1
 	foreach ($line in $vcvarsOutput)
 	{
 		if ($line -match '^([^=]+)=(.*)$')
@@ -495,7 +632,8 @@ function Invoke-WebNativeCoreUeWindowsBuild
 		[Parameter(Mandatory = $true)][string]$ProjectRoot,
 		[Parameter(Mandatory = $true)][string]$PluginRoot,
 		[Parameter(Mandatory = $true)][string]$EngineBase,
-		[Parameter(Mandatory = $true)][string]$ProjectName
+		[Parameter(Mandatory = $true)][string]$ProjectName,
+		[Parameter(Mandatory = $true)][string]$EngineVersion
 	)
 
 	# 构建 UE 层闭源库（WebNativeCoreUe.lib / WebNativeCoreUeGame.lib）：
@@ -508,6 +646,8 @@ function Invoke-WebNativeCoreUeWindowsBuild
 	$coreSrcDir = Join-Path $PluginRoot 'Source\ThirdParty\WebNativeEngine\core_src'
 	$modulePrivate = Join-Path $PluginRoot 'Source\WebNativeBrowserCore\Private'
 	$libDir = Join-Path $PluginRoot 'Source\ThirdParty\WebNativeEngine\Win64'
+	# 输出目录可能尚不存在（新机器/首次打包），先创建，否则 lib.exe 报 LNK1104
+	New-Item -ItemType Directory -Path $libDir -Force | Out-Null
 	$uproject = Join-Path $ProjectRoot "$ProjectName.uproject"
 	$buildBat = Join-Path $EngineBase 'Engine\Build\BatchFiles\Build.bat'
 	$coreFiles = @(
@@ -538,12 +678,13 @@ function Invoke-WebNativeCoreUeWindowsBuild
 	{
 		throw 'Visual Studio C++ tools not found (vswhere).'
 	}
-	$msvcRoot = Get-ChildItem (Join-Path $vsRoot 'VC\Tools\MSVC') -Directory |
-		Sort-Object Name -Descending | Select-Object -First 1
-	$libExe = Join-Path $msvcRoot.FullName 'bin\Hostx64\x64\lib.exe'
+	$msvcRoot = Get-MsvcToolsetForEngine `
+		-VsRoot $vsRoot `
+		-EngineVersion $EngineVersion
+	$libExe = Join-Path $msvcRoot 'bin\Hostx64\x64\lib.exe'
 	if (-not (Test-Path -LiteralPath $libExe))
 	{
-		throw "MSVC lib.exe not found under $($msvcRoot.FullName)"
+		throw "MSVC lib.exe not found under $msvcRoot"
 	}
 
 	# 1. 临时复制核心源码到模块目录（供 UBT 编译）
@@ -765,6 +906,10 @@ function Invoke-WebNativeCoreUeLinuxBuild
 				throw "llvm-ar not found: $ar"
 			}
 
+			# 输出目录可能尚不存在（新机器/首次打包），先创建，否则 llvm-ar 无法写 .a
+			$archLibDir = Join-Path $libDir $arch
+			New-Item -ItemType Directory -Path $archLibDir -Force | Out-Null
+
 			foreach ($config in @('Development', 'Shipping'))
 			{
 				$libName = if ($config -eq 'Shipping')
@@ -963,6 +1108,9 @@ function Invoke-WebNativeCoreUeLinuxEditorBuild
 			{
 				throw "llvm-ar not found: $ar"
 			}
+
+			# 输出目录可能尚不存在（新机器/首次打包），先创建，否则 llvm-ar 无法写 .a
+			New-Item -ItemType Directory -Path (Join-Path $libDir $arch) -Force | Out-Null
 
 			# 3. 确保 UnrealEditor 生成头存在（缺失时从 Win64 复制）
 			$editorInc = Get-ChildItem (
@@ -1195,8 +1343,11 @@ if ([string]::IsNullOrWhiteSpace($OutputRoot))
 
 $repositoryRootPath = Get-NormalizedPath $RepositoryRoot
 $outputRootPath = Get-NormalizedPath $OutputRoot
-$engineBasePath = Get-NormalizedPath $EngineBaseDirectory
+$engineBaseDirectories = @($EngineBaseDirectory | ForEach-Object { Get-NormalizedPath $_ })
 New-Item -ItemType Directory -Path $outputRootPath -Force | Out-Null
+
+# 保存启动时的原始 PATH，供各库编译函数导入 vcvars 前恢复（避免多版本累积）
+$script:OriginalPath = $env:PATH
 
 $versions = @(ConvertTo-VersionList -Value $Version)
 $platforms = @(ConvertTo-PlatformList -Value $Platform)
@@ -1242,26 +1393,27 @@ foreach ($engineVersion in $versions)
 		throw $reason
 	}
 
-	$librariesOk = $null
-	$libraryReason = $null
-	$librariesOk, $libraryReason = Test-PlatformLibraries `
-		-PluginPath $sourcePlugin `
-		-Platforms $platforms
-	if (-not $librariesOk)
+	# 解析该版本的引擎根目录（多候选目录自动探测，找不到则跳过该版本）
+	try
 	{
+		$engineRoot = Get-EngineRoot `
+			-EngineVersion $engineVersion `
+			-EngineBaseDirectories $engineBaseDirectories
+	}
+	catch
+	{
+		$reason = $_.Exception.Message
 		if ($isAllVersions)
 		{
 			$skippedVersions.Add([pscustomobject]@{
 				Version = $engineVersion
-				Reason = $libraryReason
+				Reason = $reason
 			})
-			Write-Host "   Skipped - $libraryReason"
+			Write-Host "   Skipped - $reason"
 			continue
 		}
-		throw $libraryReason
+		throw
 	}
-
-	$engineRoot = Join-Path $engineBasePath "UE_$engineVersion"
 
 	# 每次打包前默认重新编译 WebNativeEngine 闭源库（源有改动时保证
 	# 打包用的是最新代码）。按目标平台编译 Win64 .lib / Linux .a。
@@ -1276,8 +1428,11 @@ foreach ($engineVersion in $versions)
 			-ProjectRoot (Join-Path $repositoryRootPath $projectName) `
 			-PluginRoot $sourcePlugin `
 			-EngineBase $engineRoot `
-			-ProjectName $projectName
-		Invoke-WebNativeEngineWin64Build -PluginRoot $sourcePlugin
+			-ProjectName $projectName `
+			-EngineVersion $engineVersion
+		Invoke-WebNativeEngineWin64Build `
+			-PluginRoot $sourcePlugin `
+			-EngineVersion $engineVersion
 	}
 	if ($linuxArches.Count -gt 0)
 	{
@@ -1299,6 +1454,26 @@ foreach ($engineVersion in $versions)
 				-Arches $linuxArches
 		}
 		Invoke-WebNativeEngineLinuxBuild -PluginRoot $sourcePlugin -Arches $linuxArches -EngineBase $engineRoot -EngineVersion $engineVersion
+	}
+
+	# 重编译完成后校验闭源库是否齐全（缺失则跳过/报错）
+	$librariesOk = $null
+	$libraryReason = $null
+	$librariesOk, $libraryReason = Test-PlatformLibraries `
+		-PluginPath $sourcePlugin `
+		-Platforms $platforms
+	if (-not $librariesOk)
+	{
+		if ($isAllVersions)
+		{
+			$skippedVersions.Add([pscustomobject]@{
+				Version = $engineVersion
+				Reason = $libraryReason
+			})
+			Write-Host "   Skipped - $libraryReason"
+			continue
+		}
+		throw $libraryReason
 	}
 
 	$stagingRoot = Join-Path $outputRootPath (
@@ -1336,6 +1511,7 @@ foreach ($engineVersion in $versions)
 		Write-Host "[UE $engineVersion] Finalizing uplugin ..."
 		Set-InstalledDescriptor `
 			-DescriptorPath (Join-Path $stagedPlugin 'WebNativeBrowser.uplugin') `
+			-EngineVersion $engineVersion `
 			-TargetPlatforms $platforms
 
 		$manifest = [ordered]@{
@@ -1359,9 +1535,22 @@ foreach ($engineVersion in $versions)
 		$zipStaging = Join-Path $outputRootPath (
 			".zip-$([System.Guid]::NewGuid().ToString('N')).zip")
 		Write-Host "[UE $engineVersion] Creating ZIP ..."
-		New-PackageZip `
-			-SourceDirectory $stagingRoot `
-			-ZipPath $zipStaging
+		# BuildManifest.json 是本地打包记录（含本机路径、Installed 等），
+		# 不得随 Fab 分发的 zip 流出。打包前临时移出 stagingRoot，
+		# zip 生成后再移回（随后随目录 Move 到最终输出目录保留）。
+		$manifestTemp = Join-Path $outputRootPath (
+			".manifest-$([System.Guid]::NewGuid().ToString('N')).json")
+		Move-Item -LiteralPath $manifestPath -Destination $manifestTemp
+		try
+		{
+			New-PackageZip `
+				-SourceDirectory $stagingRoot `
+				-ZipPath $zipStaging
+		}
+		finally
+		{
+			Move-Item -LiteralPath $manifestTemp -Destination $manifestPath -Force
+		}
 
 		if (Test-Path -LiteralPath $finalVersionDirectory)
 		{
@@ -1465,7 +1654,7 @@ $summary = [ordered]@{
 	RequestedPlatform = $Platform
 	SourcePlugin = (Join-Path $repositoryRootPath (
 		"UE$($versions[0].Replace('.', ''))_WebNative\Plugins\WebNativeBrowser"))
-	EngineBaseDirectory = $engineBasePath
+	EngineBaseDirectories = $engineBaseDirectories -join '; '
 	Skipped = @($skippedVersions)
 	Results = @($results)
 }
