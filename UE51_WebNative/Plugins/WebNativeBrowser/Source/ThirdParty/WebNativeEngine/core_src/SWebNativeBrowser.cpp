@@ -6136,6 +6136,54 @@ void SWebNativeBrowser::RenderDeviceDiagnostics(const FGeometry& AllottedGeometr
 		}
 	}
 	++LayerId;
+
+	// --- 右下角授权状态框（实时取库内状态，周期重检后文字同步更新） ---
+	const wnb::LicenseStatus LiveStatus = wnb::LicenseGetStatus();
+	FString StatusText;
+	switch (LiveStatus)
+	{
+	case wnb::LicenseStatus::Expired:
+		StatusText = TEXT("授权已到期");
+		break;
+	case wnb::LicenseStatus::NoLicense:
+		StatusText = TEXT("未授权");
+		break;
+	case wnb::LicenseStatus::Invalid:
+		StatusText = TEXT("授权文件无效");
+		break;
+	case wnb::LicenseStatus::TimeTampered:
+		StatusText = TEXT("检测到时间篡改");
+		break;
+	default:
+		StatusText = TEXT("未授权");
+		break;
+	}
+
+	const FSlateFontInfo BoldFont = FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 9);
+	constexpr float BoxW = 280.0f;
+	constexpr float BoxH = 24.0f;
+	const FVector2D BoxPos(
+		FMath::Max(4.0f, LocalSize.X - BoxW - 6.0f),
+		FMath::Max(4.0f, LocalSize.Y - BoxH - 6.0f));
+
+	FSlateDrawElement::MakeBox(
+		OutDrawElements,
+		LayerId,
+		AllottedGeometry.ToPaintGeometry(FVector2D(BoxW, BoxH), FSlateLayoutTransform(BoxPos)),
+		FCoreStyle::Get().GetDefaultBrush(),
+		ESlateDrawEffect::None,
+		FLinearColor(0.0f, 0.0f, 0.0f, 0.75f));
+	++LayerId;
+
+	FSlateDrawElement::MakeText(
+		OutDrawElements,
+		LayerId,
+		AllottedGeometry.ToPaintGeometry(FVector2D(BoxW - 12.0f, BoxH - 12.0f), FSlateLayoutTransform(BoxPos + FVector2D(6.0f, 6.0f))),
+		StatusText,
+		BoldFont,
+		ESlateDrawEffect::None,
+		FLinearColor(1.0f, 0.8f, 0.0f, 1.0f));
+	++LayerId;
 #endif
 }
 

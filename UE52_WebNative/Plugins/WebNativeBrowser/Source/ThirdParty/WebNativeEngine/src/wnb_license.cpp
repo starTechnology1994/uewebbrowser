@@ -158,7 +158,7 @@ int64_t ParseIso8601UnixSeconds(const std::string& Text)
 		return 0;
 	}
 
-	// days_from_civil（Howard Hinnant）
+	// days_from_civil（Howard Hinnant）：March-based year, m>2 偏移 -3
 	const unsigned M = static_cast<unsigned>(Mo);
 	unsigned Ym = static_cast<unsigned>(Y);
 	if (M <= 2)
@@ -167,7 +167,8 @@ int64_t ParseIso8601UnixSeconds(const std::string& Text)
 	}
 	const int Era = (Ym >= 0 ? static_cast<int>(Ym) : static_cast<int>(Ym) - 399) / 400;
 	const unsigned Yoe = static_cast<unsigned>(static_cast<int>(Ym) - Era * 400);
-	const unsigned DoY = (153u * (M + (M > 2 ? 0u : 9u)) + 2u) / 5u + static_cast<unsigned>(D) - 1u;
+	const unsigned AdjM = M > 2 ? (M - 3u) : (M + 9u);
+	const unsigned DoY = (153u * AdjM + 2u) / 5u + static_cast<unsigned>(D) - 1u;
 	const unsigned DoE = Yoe * 365u + Yoe / 4u - Yoe / 100u + DoY;
 	const int64_t Days = static_cast<int64_t>(Era) * 146097 + static_cast<int64_t>(DoE) - 719468;
 
