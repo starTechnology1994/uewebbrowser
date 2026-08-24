@@ -33,8 +33,8 @@ Set-StrictMode -Version Latest
 #       (core_src, WebNativeEngine/src, WebNativeEngine/build, Binaries,
 #        Intermediate, helper sources, test artifacts).
 #    3. Prunes unselected platform payloads (CEF + engine libs).
-#    4. Finalizes the uplugin (Installed=true), writes BuildManifest.json,
-#       packs WebNativeBrowser-UE5.x.zip + .sha256.
+#    4. Finalizes the uplugin (Installed=false by design), writes
+#       BuildManifest.json, packs WebNativeBrowser-UE5.x.zip + .sha256.
 #  Output layout mirrors FabRelease:
 #      FabV2Release\
 #        UE5.1\
@@ -373,8 +373,11 @@ function Set-InstalledDescriptor
 	# Fab launcher 按 .uplugin 的 EngineVersion 匹配可安装的引擎版本。
 	# 与旧版 FabRelease 一致采用完整版本号 "5.1.0"（带 .0），
 	# 避免某些工具按字符串精确匹配时与 "5.1" 不一致。
-	# 注意：源 .uplugin 不含该字段，且脚本开了 Set-StrictMode，
-	# 对不存在的属性直接赋值会抛异常，必须用 Add-Member -Force（可覆盖已存在值）。
+	# 注意：源 .uplugin 现已包含 EngineVersion/FabURL 字段（本仓库
+	# UE51~UE58_WebNative 的插件描述文件均已手工维护），此处的
+	# Add-Member -Force 仅为幂等兜底：即使源里缺失或写错，产物也
+	# 一定携带正确的值；脚本开了 Set-StrictMode，对不存在的属性
+	# 直接赋值会抛异常，因此必须用 Add-Member -Force。
 	$descriptor | Add-Member -NotePropertyName 'EngineVersion' `
 		-NotePropertyValue "$EngineVersion.0" -Force
 	# FabURL：Fab 商店官方商品链接；MarketplaceURL 保留以兼容旧版 launcher。
