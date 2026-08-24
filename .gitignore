@@ -58,7 +58,13 @@ __pycache__/
 /DerivedDataCache/
 
 # Large third-party binaries (CEF SDK, etc.)
-**/Source/ThirdParty/
+**/Source/ThirdParty/*
+# ...but keep WebNativeEngine source code tracked
+!**/Source/ThirdParty/WebNativeEngine/
+**/Source/ThirdParty/WebNativeEngine/*
+!**/Source/ThirdParty/WebNativeEngine/core_src/
+!**/Source/ThirdParty/WebNativeEngine/include/
+!**/Source/ThirdParty/WebNativeEngine/src/
 
 # Repo misc
 /*.dat
