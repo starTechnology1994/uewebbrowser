@@ -597,9 +597,14 @@ function Invoke-WebNativeEngineWin64Build
 	$allSrcs = @($coreSrcs) + @($cefSrcs)
 	$srcPaths = $allSrcs | ForEach-Object { Join-Path $srcDir $_ }
 
+	# _USE_STD_VECTOR_ALGORITHMS=0：禁用 MSVC STL 的矢量化算法辅助符号
+	# （__std_find_end_2 / __std_search_1 / __std_remove_4 等）。这些符号的
+	# 实现编译在"编译该库的工具集"配套运行库里；若链接方用更旧的工具链
+	# （如 UE5.1 用 14.33 链接 14.34+ 编译的库）会报 LNK2019 无法解析。
+	# 显式关闭后，库不再引用任何 __std_* 符号，任何工具链都可链接。
 	$commonArgs = @(
 		'/nologo', '/c', '/O2', '/EHsc', '/MD', '/std:c++17', '/W3',
-		'/utf-8', '/D_CRT_SECURE_NO_WARNINGS',
+		'/utf-8', '/D_CRT_SECURE_NO_WARNINGS', '/D_USE_STD_VECTOR_ALGORITHMS=0',
 		"/I$incDir", "/I$srcDir", "/Fo$outDir\")
 	if ($hasCef)
 	{
