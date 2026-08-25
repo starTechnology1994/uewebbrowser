@@ -4,8 +4,7 @@
 
 https://www.github.com/starTechnology1994/uewebbrowser/releases/tag/v1.0.0
 
-This plugin uses UE's standard bUsePrecompiled mechanism. The Core module ( WebNativeBrowserCore ) ships precompiled binaries in Resources/WebNativePrecompiled/Payload/ , 
-restored at UBT evaluation time. Source stubs are present and compile successfully;
+This plugin ships a closed-source precompiled core as static libraries (Win64 .lib / Linux .a) in Source/ThirdParty/WebNativeEngine, linked via the public module rules. Public headers and light source stubs are included and compile successfully in any UE 5.1-5.8 project.
 
 
 ## Direct Download Links

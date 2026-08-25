@@ -46,6 +46,8 @@ from flask import (
     session, g, abort, make_response
 )
 
+from urllib.parse import quote
+
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa, padding
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -96,6 +98,23 @@ app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 app.config['PERMANENT_SESSION_LIFETIME'] = SESSION_LIFETIME
 app.config['SESSION_COOKIE_SECURE'] = False  # False for HTTP, True for production HTTPS
+
+
+def _content_disposition_header(filename, fallback='download'):
+    """构建 Content-Disposition 头，兼容中文文件名。
+
+    HTTP 头的 latin-1 限制无法直接携带中文，中文文件名如果直接拼进
+    filename= 会导致 UnicodeEncodeError，浏览器无响应。
+    这里用 ASCII 兜底名 + RFC 5987 filename*（UTF-8 百分号编码）实现中文显示。
+    """
+    try:
+        filename.encode('ascii')
+        ascii_name = filename
+    except UnicodeEncodeError:
+        ascii_name = fallback
+    quoted = quote(filename, safe='')
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quoted}"
+
 
 # Logging configuration
 logging.basicConfig(
@@ -1096,6 +1115,14 @@ def customer_edit(cid):
 @login_required
 @csrf_protect
 def customer_delete(cid):
+    # 防误删：需验证管理员登录密码
+    password = request.form.get('password', '')
+    admin_password = get_admin_password()
+    if not secrets.compare_digest(password, admin_password):
+        audit_log('customer_delete_denied', 'customer', cid, '密码错误')
+        flash('密码错误，删除已取消', 'error')
+        return redirect(url_for('customers'))
+
     db = get_db()
     client_count = db.execute('SELECT COUNT(*) FROM clients WHERE customer_id=?', (cid,)).fetchone()[0]
     if client_count > 0:
@@ -1278,12 +1305,20 @@ def client_download(cid, client_id):
     download_name = f"{safe_computer}_{safe_user}_license.license"
 
     audit_log('client_download', 'client', client_id, f'LicenseKey={client["license_key"]}, File={download_name}')
-    return send_from_directory(
-        os.path.dirname(filepath),
-        os.path.basename(filepath),
-        as_attachment=True,
-        download_name=download_name
-    )
+
+    # 手动构造响应，避免 send_from_directory 的 download_name 在文件名含中文时
+    # 触发 Content-Disposition 头 latin-1 编码崩溃（UnicodeEncodeError）
+    try:
+        with open(filepath, 'rb') as f:
+            data = f.read()
+    except OSError:
+        flash('授权文件读取失败', 'error')
+        return redirect(url_for('customer_detail', cid=cid))
+
+    response = make_response(data)
+    response.headers['Content-Type'] = 'application/octet-stream'
+    response.headers['Content-Disposition'] = _content_disposition_header(download_name, 'license.license')
+    return response
 
 
 @app.route('/customers/<int:cid>/clients/<int:client_id>/regenerate', methods=['POST'])
@@ -1316,12 +1351,67 @@ def client_regenerate(cid, client_id):
     return redirect(url_for('customer_detail', cid=cid))
 
 
+def regenerate_all_client_licenses(cid):
+    """用数据库最新客户信息重新生成该客户下所有活跃客户端的授权文件。
+    返回 (成功数, 错误消息)；错误消息为空表示成功。
+    """
+    db = get_db()
+    customer = db.execute('SELECT * FROM customers WHERE id=?', (cid,)).fetchone()
+    if not customer:
+        return 0, '公司不存在'
+
+    if not customer['license_expire_date']:
+        return 0, '该客户未设置授权到期时间，请先在「修改授权信息」中填写后再下载'
+
+    clients = db.execute('SELECT * FROM clients WHERE customer_id=? AND is_active=1', (cid,)).fetchall()
+    if not clients:
+        return 0, '没有可重新生成的客户端'
+
+    admin_password = get_admin_password()
+    private_key = load_private_key(admin_password)
+    if not private_key:
+        return 0, 'RSA私钥未找到或解密失败'
+
+    ok_count = 0
+    for client in clients:
+        try:
+            filepath = create_client_license_file(client, customer, private_key)
+            db.execute('UPDATE clients SET file_path=? WHERE id=?', (filepath, client['id']))
+            ok_count += 1
+        except Exception as e:
+            print(f"[regenerate_all] client {client['id']} failed: {e}")
+    db.commit()
+    return ok_count, ''
+
+
+@app.route('/customers/<int:cid>/clients/regenerate_all', methods=['POST'])
+@login_required
+@csrf_protect
+def client_regenerate_all(cid):
+    """一键批量重新生成该客户下所有客户端的授权文件"""
+    ok_count, err = regenerate_all_client_licenses(cid)
+    if err:
+        flash(err, 'error')
+    else:
+        audit_log('client_regenerate_all', 'customer', cid, f'Count={ok_count}')
+        flash(f'已批量重新生成 {ok_count} 个授权文件', 'success')
+    return redirect(url_for('customer_detail', cid=cid))
+
+
 @app.route('/customers/<int:cid>/clients/download_all')
 @login_required
 def client_download_all(cid):
-    """Download all client license files as a ZIP archive"""
+    """Download all client license files as a ZIP archive.
+    下载前自动用数据库最新到期时间重新生成所有授权文件，保证下载即最新。
+    """
     import zipfile
     import io
+
+    # 自动重新生成（续费改期后下载即最新）；失败则中止下载并提示
+    _, regen_err = regenerate_all_client_licenses(cid)
+    if regen_err:
+        flash(regen_err, 'error')
+        return redirect(url_for('customer_detail', cid=cid))
 
     db = get_db()
     customer = db.execute('SELECT * FROM customers WHERE id=?', (cid,)).fetchone()
@@ -1356,7 +1446,7 @@ def client_download_all(cid):
 
     response = make_response(memory_file.read())
     response.headers['Content-Type'] = 'application/zip'
-    response.headers['Content-Disposition'] = f'attachment; filename={zip_filename}'
+    response.headers['Content-Disposition'] = _content_disposition_header(zip_filename, 'licenses.zip')
     return response
 
 
