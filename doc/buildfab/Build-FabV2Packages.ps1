@@ -716,14 +716,13 @@ function Invoke-WebNativeCoreUeWindowsBuild
 		& $buildBat @editorArgs
 		Write-Host "         UBT exit: $LASTEXITCODE (link may fail; obj is what matters)"
 
-		# 3. 打包 Editor 库（obj 落在插件的 Intermediate；UE5.1 无 x64 层，UE5.2+ 有）
-		$editorObjDir = Get-ChildItem (
-			Join-Path $PluginRoot 'Intermediate\Build\Win64') -Recurse -Directory `
-			-ErrorAction SilentlyContinue |
-			Where-Object {
-				$_.FullName -match '\\UnrealEditor\\Development\\WebNativeBrowserCore$'
-			} |
-			Select-Object -First 1 -ExpandProperty FullName
+		# 3. 打包 Editor 库（obj 落在插件的 Intermediate；UE5.1 无 x64 层，UE5.2+ 有）。
+		#    必须按引擎版本确定目录，不能用 -First 1 猜：历史遗留的无 x64 旧目录
+		#    （由其他引擎版本编译，含错误的引擎 API 引用）会被递归遍历先命中，
+		#    导致打包出的 .lib 混入不匹配的 obj，最终链接 DLL 时批量 LNK2019。
+		$archSub = if ([version]$EngineVersion -ge [version]'5.2') { 'x64\' } else { '' }
+		$editorObjDir = Join-Path $PluginRoot (
+			"Intermediate\Build\Win64\$archSub" + 'UnrealEditor\Development\WebNativeBrowserCore')
 		if (-not $editorObjDir)
 		{
 			throw 'Editor obj dir not found under Intermediate\Build\Win64'
@@ -752,13 +751,9 @@ function Invoke-WebNativeCoreUeWindowsBuild
 		Write-Host "         UBT exit: $LASTEXITCODE (link may fail; obj is what matters)"
 
 		# 5. 打包 Game 库（obj 落在插件的 Intermediate；UE5.1 无 x64 层，UE5.2+ 有）
-		$gameObjDir = Get-ChildItem (
-			Join-Path $PluginRoot 'Intermediate\Build\Win64') -Recurse -Directory `
-			-ErrorAction SilentlyContinue |
-			Where-Object {
-				$_.FullName -match '\\UnrealGame\\Development\\WebNativeBrowserCore$'
-			} |
-			Select-Object -First 1 -ExpandProperty FullName
+		$archSub = if ([version]$EngineVersion -ge [version]'5.2') { 'x64\' } else { '' }
+		$gameObjDir = Join-Path $PluginRoot (
+			"Intermediate\Build\Win64\$archSub" + 'UnrealGame\Development\WebNativeBrowserCore')
 		if (-not $gameObjDir)
 		{
 			throw 'Game obj dir not found under Intermediate\Build\Win64'
@@ -789,13 +784,9 @@ function Invoke-WebNativeCoreUeWindowsBuild
 		Write-Host "         UBT exit: $LASTEXITCODE (link may fail; obj is what matters)"
 
 		# 5b. 打包 Game Shipping 库（obj 落在插件的 Intermediate；UE5.1 无 x64 层，UE5.2+ 有）
-		$gameShippingObjDir = Get-ChildItem (
-			Join-Path $PluginRoot 'Intermediate\Build\Win64') -Recurse -Directory `
-			-ErrorAction SilentlyContinue |
-			Where-Object {
-				$_.FullName -match '\\UnrealGame\\Shipping\\WebNativeBrowserCore$'
-			} |
-			Select-Object -First 1 -ExpandProperty FullName
+		$archSub = if ([version]$EngineVersion -ge [version]'5.2') { 'x64\' } else { '' }
+		$gameShippingObjDir = Join-Path $PluginRoot (
+			"Intermediate\Build\Win64\$archSub" + 'UnrealGame\Shipping\WebNativeBrowserCore')
 		if (-not $gameShippingObjDir)
 		{
 			throw 'Game Shipping obj dir not found under Intermediate\Build\Win64'
@@ -937,15 +928,30 @@ function Invoke-WebNativeCoreUeLinuxBuild
 				& $buildBat @ubtArgs
 				Write-Host "         UBT exit: $LASTEXITCODE (link may fail; obj is what matters)"
 
-				# 2. 定位 obj：<Plugin>\Intermediate\Build\<plat>\<hash>\UnrealGame\<config>\WebNativeBrowserCore
-				$objDir = Get-ChildItem (
-					Join-Path $PluginRoot "Intermediate\Build\$ubtPlatform") -Recurse -Directory `
-					-ErrorAction SilentlyContinue |
-					Where-Object {
-						$_.FullName -match "\\UnrealGame\\$config\\WebNativeBrowserCore$"
-					} |
-					Select-Object -First 1 -ExpandProperty FullName
-				if (-not $objDir)
+				# 2. 定位 obj：<Plugin>\Intermediate\Build\<plat>\<arch>\UnrealGame\<config>\WebNativeBrowserCore。
+				#    UE5.2+ 的输出带架构层（Linux\x64、LinuxArm64\arm64），UE5.1 无架构层
+				#    （直接 <hash>\UnrealGame\...）。5.2+ 用确定性路径：递归 -First 1 会先命中
+				#    历史遗留的旧 hash 目录（如 B4D820EA，由其他引擎版本编译），把旧 obj
+				#    混入 .a 导致链接 undefined symbol；5.1 无法预知 hash，则取最新写入的目录
+				#    （刚被 UBT 编译的 obj 目录 LastWriteTime 最新）。
+				$archDir = if ($arch -eq 'x86_64') { 'x64' } else { 'arm64' }
+				if ([version]$EngineVersion -ge [version]'5.2')
+				{
+					$objDir = Join-Path $PluginRoot (
+						"Intermediate\Build\$ubtPlatform\$archDir\UnrealGame\$config\WebNativeBrowserCore")
+				}
+				else
+				{
+					$objDir = Get-ChildItem (
+						Join-Path $PluginRoot "Intermediate\Build\$ubtPlatform") -Recurse -Directory `
+						-ErrorAction SilentlyContinue |
+						Where-Object {
+							$_.FullName -match "\\UnrealGame\\$config\\WebNativeBrowserCore$"
+						} |
+						Sort-Object LastWriteTime -Descending |
+						Select-Object -First 1 -ExpandProperty FullName
+				}
+				if (-not $objDir -or -not (Test-Path -LiteralPath $objDir -PathType Container))
 				{
 					throw "obj dir not found for [$arch/$config]"
 				}
@@ -1120,22 +1126,41 @@ function Invoke-WebNativeCoreUeLinuxEditorBuild
 			# 输出目录可能尚不存在（新机器/首次打包），先创建，否则 llvm-ar 无法写 .a
 			New-Item -ItemType Directory -Path (Join-Path $libDir $arch) -Force | Out-Null
 
-			# 3. 确保 UnrealEditor 生成头存在（缺失时从 Win64 复制）
-			$editorInc = Get-ChildItem (
-				Join-Path $EngineBase "Engine\Intermediate\Build\$ubtPlatform") -Directory -Recurse `
-				-ErrorAction SilentlyContinue |
-				Where-Object { $_.FullName -match "\\UnrealEditor\\Inc$" } |
-				Select-Object -First 1 -ExpandProperty FullName
+			# 3. 确保 UnrealEditor 生成头存在（缺失时从 Win64 复制）。
+			#    UE5.2+ 引擎的 Linux 输出带架构层（Linux\x64\UnrealEditor\Inc），
+			#    UE5.1 无架构层；5.2+ 用确定性路径，5.1 取最新写入目录。
+			$archDir = if ($arch -eq 'x86_64') { 'x64' } else { 'arm64' }
+			if ([version]$EngineVersion -ge [version]'5.2')
+			{
+				$editorInc = Join-Path $EngineBase (
+					"Engine\Intermediate\Build\$ubtPlatform\$archDir\UnrealEditor\Inc")
+				$hashDir = Join-Path $EngineBase (
+					"Engine\Intermediate\Build\$ubtPlatform\$archDir")
+			}
+			else
+			{
+				$editorInc = Get-ChildItem (
+					Join-Path $EngineBase "Engine\Intermediate\Build\$ubtPlatform") -Directory -Recurse `
+					-ErrorAction SilentlyContinue |
+					Where-Object { $_.FullName -match "\\UnrealEditor\\Inc$" } |
+					Sort-Object LastWriteTime -Descending |
+					Select-Object -First 1 -ExpandProperty FullName
+				$hashDir = $null
+			}
 			if (-not $editorInc)
 			{
 				if (-not (Test-Path -LiteralPath $winEditorInc -PathType Container))
 				{
 					throw "Win64 UnrealEditor Inc not found: $winEditorInc"
 				}
-				$hashDir = Get-ChildItem (
-					Join-Path $EngineBase "Engine\Intermediate\Build\$ubtPlatform") -Directory `
-					-ErrorAction SilentlyContinue |
-					Select-Object -First 1 -ExpandProperty FullName
+				if (-not $hashDir)
+				{
+					$hashDir = Get-ChildItem (
+						Join-Path $EngineBase "Engine\Intermediate\Build\$ubtPlatform") -Directory `
+						-ErrorAction SilentlyContinue |
+						Sort-Object LastWriteTime -Descending |
+						Select-Object -First 1 -ExpandProperty FullName
+				}
 				if (-not $hashDir)
 				{
 					$hashDir = Join-Path $EngineBase "Engine\Intermediate\Build\$ubtPlatform"
@@ -1156,15 +1181,27 @@ function Invoke-WebNativeCoreUeLinuxEditorBuild
 			& $buildBat @ubtArgs
 			Write-Host "         UBT exit: $LASTEXITCODE (link may fail; obj is what matters)"
 
-			# 5. 定位 obj：<Plugin>\Intermediate\Build\<plat>\<hash>\UnrealEditor\Development\WebNativeBrowserCore
-			$objDir = Get-ChildItem (
-				Join-Path $PluginRoot "Intermediate\Build\$ubtPlatform") -Recurse -Directory `
-				-ErrorAction SilentlyContinue |
-				Where-Object {
-					$_.FullName -match "\\UnrealEditor\\Development\\WebNativeBrowserCore$"
-				} |
-				Select-Object -First 1 -ExpandProperty FullName
-			if (-not $objDir)
+			# 5. 定位 obj：<Plugin>\Intermediate\Build\<plat>\<arch>\UnrealEditor\Development\WebNativeBrowserCore。
+			#    UE5.2+ 带架构层（Linux\x64、LinuxArm64\arm64），UE5.1 无架构层（<hash>\...）；
+			#    5.2+ 用确定性路径避免递归 -First 1 命中旧 hash 目录，5.1 取最新写入目录。
+			$archDir = if ($arch -eq 'x86_64') { 'x64' } else { 'arm64' }
+			if ([version]$EngineVersion -ge [version]'5.2')
+			{
+				$objDir = Join-Path $PluginRoot (
+					"Intermediate\Build\$ubtPlatform\$archDir\UnrealEditor\Development\WebNativeBrowserCore")
+			}
+			else
+			{
+				$objDir = Get-ChildItem (
+					Join-Path $PluginRoot "Intermediate\Build\$ubtPlatform") -Recurse -Directory `
+					-ErrorAction SilentlyContinue |
+					Where-Object {
+						$_.FullName -match "\\UnrealEditor\\Development\\WebNativeBrowserCore$"
+					} |
+					Sort-Object LastWriteTime -Descending |
+					Select-Object -First 1 -ExpandProperty FullName
+			}
+			if (-not $objDir -or -not (Test-Path -LiteralPath $objDir -PathType Container))
 			{
 				throw "obj dir not found for [$arch/Editor]"
 			}
