@@ -286,7 +286,7 @@ function Invoke-Robocopy
 		$args += @('/XD', $dir)
 	}
 	$args += @(
-		'/XF', '*.bak', 'test_wnb.*', '*.pdb', '*.sln', '*.slnx',
+		'/XF', '*.bak', 'test_wnb.*', '*.pdb', '*.sln', '*.slnx', 'webnative_bridge.dat',
 		'/NFL', '/NDL', '/NJH', '/NP', '/R:1', '/W:1')
 
 	& robocopy.exe @args | Out-Null
@@ -1547,6 +1547,9 @@ foreach ($engineVersion in $versions)
 		Get-ChildItem -LiteralPath $stagedPlugin -Recurse -File -Filter 'test_wnb.*' |
 			Remove-Item -Force -ErrorAction SilentlyContinue
 		Get-ChildItem -LiteralPath $stagedPlugin -Recurse -File -Filter '*.bak' |
+			Remove-Item -Force -ErrorAction SilentlyContinue
+		# 构建环境元数据不进交付包（含构建机机器码，客户侧运行时自行生成）
+		Get-ChildItem -LiteralPath $stagedPlugin -Recurse -File -Filter 'webnative_bridge.dat' |
 			Remove-Item -Force -ErrorAction SilentlyContinue
 		Get-ChildItem -LiteralPath $stagedPlugin -Recurse -File -Filter '*.pdb' |
 			Remove-Item -Force -ErrorAction SilentlyContinue

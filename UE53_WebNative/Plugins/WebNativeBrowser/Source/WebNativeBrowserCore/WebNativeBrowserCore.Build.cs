@@ -508,6 +508,17 @@ public class WebNativeBrowserCore : ModuleRules
 				}
 			}
 
+			// 构建环境元数据：进 pak（UFS）。运行时校验"授权文件绑定机器 == 构建机"。
+			// 文件由编辑器在授权有效时生成（伪装为 bridge 数据混在 webnative 资源中）；
+			// 不存在（未授权/盗用）则产物不带标记 → 运行时水印。
+			string BuildMetaFile = Path.Combine(PluginDirectory, "Content", "webnative", "webnative_bridge.dat");
+			if (File.Exists(BuildMetaFile))
+			{
+				RuntimeDependencies.Add(
+					Path.Combine("$(PluginDir)", "Content", "webnative", "webnative_bridge.dat"),
+					StagedFileType.UFS);
+			}
+
 		}
 	}
 }

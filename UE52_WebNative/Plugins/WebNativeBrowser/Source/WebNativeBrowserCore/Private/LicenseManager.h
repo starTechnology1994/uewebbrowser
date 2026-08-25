@@ -41,7 +41,7 @@ struct FWNBLicenseInfo
 /**
  * WebNativeBrowser 授权管理器
  *
- * 管理本地授权文件（查找 / 解析 / 状态查询）。判定逻辑位于预编译核心库内。
+ * 管理本地授权文件（查找 / 解析 / 状态查询）。
  */
 class FWebNativeBrowserLicenseManager
 {
@@ -63,6 +63,12 @@ public:
 
     // 生成机器码文件到插件目录 (供用户复制发送给授权方)
     static void GenerateMachineIdFile();
+
+    // 编辑器下：授权有效时把当前机器码固化为打包标记 build_meta.wnb（随包分发）
+    bool GenerateBuildMetaFile();
+
+    // 获取打包机固化标记文件路径（打包版从 pak 逻辑路径读取）
+    FString GetBuildMetaFilePath() const;
 
     // 获取授权状态描述文字 (用于UI显示)
     FString GetStatusDescription() const;

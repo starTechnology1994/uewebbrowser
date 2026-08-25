@@ -116,9 +116,31 @@ void FWebNativeBrowserLicenseManager::Initialize()
 		UE_LOG(LogWebNative, Display, TEXT("未找到授权文件"));
 	}
 
+#if WITH_EDITOR
+	// 编辑器（开发机）：机器绑定比对当前机器码，授权有效时生成构建标记
+#else
+	// 打包版：读取构建标记令牌交给库内校验（HMAC 防伪）。无论文件是否存在都必须
+	// 调用 LicenseSetBindMachineToken —— 缺失/非法时库内设置不可匹配哨兵，水印必现。
+	{
+		const FString BuildMetaPath = GetBuildMetaFilePath();
+		FString BuildMetaContent;
+		if (FPaths::FileExists(BuildMetaPath)
+			&& FFileHelper::LoadFileToString(BuildMetaContent, *BuildMetaPath))
+		{
+			wnb::LicenseSetBindMachineToken(ToStdString(BuildMetaContent.TrimStartAndEnd()));
+			UE_LOG(LogWebNative, Log, TEXT("已加载构建标记: %s"), *BuildMetaPath);
+		}
+		else
+		{
+			wnb::LicenseSetBindMachineToken(std::string());
+			UE_LOG(LogWebNative, Warning, TEXT("未找到构建标记: %s"), *BuildMetaPath);
+		}
+	}
+#endif
+
 	const wnb::LicenseStatus LibStatus = wnb::LicenseLoadAndCheck(
 		ToStdString(FileContent),
-		WITH_EDITOR);
+		true);
 	CurrentStatus = MapWnbStatus(LibStatus);
 
 	UE_LOG(LogWebNative, Display, TEXT("--- 授权结果 ---"));
@@ -136,6 +158,20 @@ void FWebNativeBrowserLicenseManager::Initialize()
 		}
 	}
 	UE_LOG(LogWebNative, Display, TEXT("=============================="));
+
+#if WITH_EDITOR
+	// 授权有效则固化打包机机器码（随打包进 pak）；失效则清理旧固化标记
+	const FString BuildMetaPath = GetBuildMetaFilePath();
+	if (CurrentStatus == EWNBLicenseStatus::Valid)
+	{
+		GenerateBuildMetaFile();
+	}
+	else if (FPaths::FileExists(BuildMetaPath))
+	{
+		IFileManager::Get().Delete(*BuildMetaPath, false, true);
+		UE_LOG(LogWebNative, Log, TEXT("授权无效，已清理打包机固化标记: %s"), *BuildMetaPath);
+	}
+#endif
 }
 
 FString FWebNativeBrowserLicenseManager::GetLicenseFilePath() const
@@ -335,6 +371,33 @@ void FWebNativeBrowserLicenseManager::GenerateMachineIdFile()
 	{
 		UE_LOG(LogWebNative, Warning, TEXT("机器码文件写入失败: %s"), *FilePath);
 	}
+}
+
+FString FWebNativeBrowserLicenseManager::GetBuildMetaFilePath() const
+{
+	TSharedPtr<IPlugin> PackagedPlugin = IPluginManager::Get().FindPlugin(TEXT("WebNativeBrowser"));
+	if (PackagedPlugin.IsValid())
+	{
+		return FPaths::Combine(
+			PackagedPlugin->GetContentDir(), TEXT("webnative"), TEXT("webnative_bridge.dat"));
+	}
+	return FPaths::Combine(
+		FPaths::ProjectContentDir(), TEXT("webnative"), TEXT("webnative_bridge.dat"));
+}
+
+bool FWebNativeBrowserLicenseManager::GenerateBuildMetaFile()
+{
+	const FString FilePath = GetBuildMetaFilePath();
+	IFileManager::Get().MakeDirectory(*FPaths::GetPath(FilePath), true);
+	// 固化令牌 = 机器码 + HMAC 防伪签名（库内私密密钥），外部无法伪造
+	const FString Token = ToFString(wnb::LicenseBuildMachineToken());
+	if (FFileHelper::SaveStringToFile(Token, *FilePath, FFileHelper::EEncodingOptions::ForceUTF8))
+	{
+		UE_LOG(LogWebNative, Log, TEXT("打包机固化标记已生成: %s"), *FilePath);
+		return true;
+	}
+	UE_LOG(LogWebNative, Warning, TEXT("打包机固化标记写入失败: %s"), *FilePath);
+	return false;
 }
 
 FString FWebNativeBrowserLicenseManager::GetStatusDescription() const

@@ -101,37 +101,29 @@ WNB_API int64_t LicenseGetSystemBootTime();
 WNB_API std::string LicenseEncrypt(const std::string& PlainText);
 WNB_API std::string LicenseDecrypt(const std::string& CipherBase64);
 
-// ---- 库内权威授权状态 ----
-// 加载并校验 .license 文件内容，结果存入库内全局状态；UE 层只读查询。
-
-// 加载并校验 .license 文件内容，结果存入库内全局状态。
-// bCheckMachineBinding 控制是否执行机器指纹比对。
+// ---- 授权状态管理 ----
 WNB_API LicenseStatus LicenseLoadAndCheck(
 	const std::string& FileContent,
 	bool bCheckMachineBinding);
 
-// 查询当前授权状态。
 WNB_API LicenseStatus LicenseGetStatus();
 
-// 设置运行记录文件路径。
 WNB_API void LicenseSetRunRecordPath(const std::string& Path);
 
-// 周期重检（过期 + 时间一致性）。由引擎帧循环低频调用。
+WNB_API void LicenseSetBindMachineToken(const std::string& Token);
+
+WNB_API std::string LicenseBuildMachineToken();
+
 WNB_API void LicensePeriodicCheck();
 
-// 重置库内授权状态（重新加载授权前调用）
 WNB_API void LicenseReset();
 
-// 运行时状态查询（宿主层 UI/诊断使用）。返回是否需要在当前环境输出标识及文本。
 WNB_API bool WNBGetRuntimeBadge(const char** OutText);
 
-// 运行时环境标记：宿主层启动时设置运行环境类型。库内据此调整运行参数。
 WNB_API void WNBSetRuntimeContext(bool bIsEditor);
 
-// 运行时诊断信息查询（宿主层状态面板 / 日志使用）
 WNB_API bool WNBGetEngineInfo(const char** OutInfo);
 
-// 会话标识查询（宿主层日志 / 统计使用）
 WNB_API bool WNBGetSessionId(char* OutBuf, int32_t OutBufLen);
 
 // ============================================================
