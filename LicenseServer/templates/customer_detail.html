@@ -96,9 +96,16 @@ label{display:block;font-size:13px;color:#64748b;margin-bottom:6px;font-weight:5
   <div class="actions-bar">
     <a href="/customers" class="btn">&larr; 返回客户列表</a>
     {% if clients %}
-    <a href="/customers/{{ customer.id }}/clients/download_all" class="btn primary">批量下载 (ZIP)</a>
+    <form method="POST" action="/customers/{{ customer.id }}/clients/regenerate_all" style="display:inline;">
+      <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+      <button type="submit" class="btn" onclick="return confirm('将为该客户下 {{ clients|length }} 个客户端批量重新生成授权文件，继续?')">一键批量重新生成</button>
+    </form>
+    <a href="/customers/{{ customer.id }}/clients/download_all" class="btn primary" title="下载前自动用最新授权信息重新生成全部授权文件">批量下载 (ZIP)</a>
     {% endif %}
   </div>
+  {% if clients %}
+  <p style="font-size:12px;color:#94a3b8;margin:-16px 0 24px;">提示: 续费改期后无需逐个重新生成，批量下载会自动先重新生成再打包。</p>
+  {% endif %}
 
   <div class="info-grid">
     <div class="info-card">
