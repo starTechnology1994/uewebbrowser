@@ -275,7 +275,10 @@ function Invoke-Robocopy
 		(Join-Path $Source 'Source\WebNativeBrowserHelper'),
 		(Join-Path $Source 'Source\ThirdParty\WebNativeEngine\src'),
 		(Join-Path $Source 'Source\ThirdParty\WebNativeEngine\build'),
-		(Join-Path $Source 'Source\ThirdParty\WebNativeEngine\core_src'))
+		(Join-Path $Source 'Source\ThirdParty\WebNativeEngine\core_src'),
+		(Join-Path $Source 'Content\webnative\Licenses'),
+		# 按名称过滤：插件内任意位置的 Licenses 目录都不打包（授权/密钥风险）
+		'Licenses')
 
 	$args = @($Source, $Destination, '/MIR')
 	foreach ($dir in $excludeDirs)
@@ -1535,9 +1538,12 @@ foreach ($engineVersion in $versions)
 
 		# Defense in depth: drop any dev/build leftovers that robocopy
 		# exclusions may have missed.
-		@('Binaries', 'Intermediate', 'Saved', '.vs') | ForEach-Object {
+		@('Binaries', 'Intermediate', 'Saved', '.vs', 'Content\webnative\Licenses') | ForEach-Object {
 			Remove-DirectoryTree -Path (Join-Path $stagedPlugin $_)
 		}
+		# 加强：递归删除插件内任意位置的 Licenses 目录（授权/密钥绝不进交付包）
+		Get-ChildItem -LiteralPath $stagedPlugin -Recurse -Directory -Filter 'Licenses' -ErrorAction SilentlyContinue |
+			ForEach-Object { Remove-DirectoryTree -Path $_.FullName }
 		Get-ChildItem -LiteralPath $stagedPlugin -Recurse -File -Filter 'test_wnb.*' |
 			Remove-Item -Force -ErrorAction SilentlyContinue
 		Get-ChildItem -LiteralPath $stagedPlugin -Recurse -File -Filter '*.bak' |
