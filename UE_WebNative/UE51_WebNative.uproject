@@ -19,10 +19,6 @@
 			]
 		},
 		{
-			"Name": "JsonBlueprintUtilities",
-			"Enabled": true
-		},
-		{
 			"Name": "WebNativeBrowser",
 			"Enabled": true,
 			"SupportedTargetPlatforms": [

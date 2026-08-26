@@ -16,8 +16,6 @@ public class WebNativeBrowserCore : ModuleRules
 		PublicSystemIncludePaths.Add(Path.Combine(WebNativeEngineRoot, "include"));
 		if (Target.Platform == UnrealTargetPlatform.Win64)
 		{
-			PublicAdditionalLibraries.Add(Path.Combine(
-				WebNativeEngineRoot, "Win64", "WebNativeEngine.lib"));
 			// UE 层实现库（预编译）。WITH_EDITOR 宏差异导致 Editor/Game 需各自独立的库；
 			// Shipping 下引擎不提供 ensure/check/LLM/Trace 辅助符号，Game 库必须按
 			// Shipping 配置重编，否则链接 Shipping 目标时批量 LNK2001。
@@ -39,6 +37,14 @@ public class WebNativeBrowserCore : ModuleRules
 			if (File.Exists(WebNativeCoreUeLib))
 			{
 				PublicAdditionalLibraries.Add(WebNativeCoreUeLib);
+			}
+			// WebNativeEngine.lib 必须放在 UE 层实现库之后：MSVC 静态库单遍扫描，
+			// 定义库（Engine）需在引用库（CoreUe）之后，否则 UE56 等启用 UBA 的
+			// 引擎链接时 LicenseValidateBuildMetaForMachine 等符号可能无法解析（LNK1120）。
+			string WebNativeEngineLib = Path.Combine(WebNativeEngineRoot, "Win64", "WebNativeEngine.lib");
+			if (File.Exists(WebNativeEngineLib))
+			{
+				PublicAdditionalLibraries.Add(WebNativeEngineLib);
 			}
 			PublicSystemLibraries.Add("advapi32.lib");
 
@@ -62,12 +68,6 @@ public class WebNativeBrowserCore : ModuleRules
 			// Linux/Arm64 库由 build_linux*.sh 编译后追加
 			string WebNativeEngineArch = Target.Platform == UnrealTargetPlatform.LinuxArm64
 				? "arm64" : "x86_64";
-			string WebNativeEngineLinuxLib = Path.Combine(
-				WebNativeEngineRoot, "Linux", WebNativeEngineArch, "libWebNativeEngine.a");
-			if (File.Exists(WebNativeEngineLinuxLib))
-			{
-				PublicAdditionalLibraries.Add(WebNativeEngineLinuxLib);
-			}
 			// UE 层实现库（预编译）。WITH_EDITOR / Shipping 宏差异需各自独立库；
 			// Editor/Shipping 库未提供时回退 Game 版。
 			string WebNativeCoreUeLinuxLibName = Target.bBuildEditor
@@ -85,6 +85,14 @@ public class WebNativeBrowserCore : ModuleRules
 			if (File.Exists(WebNativeCoreUeLinuxLib))
 			{
 				PublicAdditionalLibraries.Add(WebNativeCoreUeLinuxLib);
+			}
+			// libWebNativeEngine.a 放在 UE 层实现库之后（静态库单遍扫描，定义在引用之后），
+			// 避免链接时 LicenseValidateBuildMetaForMachine 等符号无法解析。
+			string WebNativeEngineLinuxLib = Path.Combine(
+				WebNativeEngineRoot, "Linux", WebNativeEngineArch, "libWebNativeEngine.a");
+			if (File.Exists(WebNativeEngineLinuxLib))
+			{
+				PublicAdditionalLibraries.Add(WebNativeEngineLinuxLib);
 			}
 
 			// 把预编译静态库拷贝到 Binaries/ThirdParty/WebNativeEngine/Linux/{arch}/
