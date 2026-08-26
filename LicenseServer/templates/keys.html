@@ -83,7 +83,7 @@ code{background:#f1f5f9;color:#2563eb;padding:2px 6px;border-radius:3px;font-siz
     <p>
       RSA私钥是授权系统的根密钥,必须严格保密。如果私钥泄露,任何人都可以生成授权文件。<br>
       密钥对一旦生成不可更换,请妥善备份 keys/ 目录。<br>
-      公钥头文件 (LicensePublicKey.h) 在首次生成时自动写入UE插件目录,编译后嵌入二进制文件中。
+      客户端验签公钥已内置在闭源库中,无需导出头文件。
     </p>
   </div>
 
@@ -107,9 +107,7 @@ code{background:#f1f5f9;color:#2563eb;padding:2px 6px;border-radius:3px;font-siz
 
   <div class="info-card">
     <h3>UE插件集成</h3>
-    <p>公钥头文件路径: <code>Source/WebNativeBrowser/Private/LicensePublicKey.h</code></p>
-    <p>此文件在首次生成密钥时自动写入插件目录,包含RSA公钥的模数和指数(小端字节数组)。</p>
-    <p>插件中的LicenseManager使用此公钥验证 .license 文件的RSA签名。</p>
+    <p>客户端验签公钥已内置在预编译闭源库中，授权文件直接下载使用即可，无需在插件中放置任何公钥文件。</p>
     <p style="color:#d97706;font-weight:600;">注意: 密钥对一旦生成不可更换,请妥善备份 keys/ 目录。</p>
   </div>
 
