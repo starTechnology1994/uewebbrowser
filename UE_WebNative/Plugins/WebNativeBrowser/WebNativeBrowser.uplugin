@@ -19,9 +19,7 @@
 
                 ],
     "SupportedTargetPlatforms":  [
-                                     "Win64",
-                                     "Linux",
-                                     "LinuxArm64"
+                                     "Win64"
                                  ],
     "Modules":  [
                     {

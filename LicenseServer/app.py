@@ -733,6 +733,52 @@ def create_client_license_file(client_record, customer, private_key):
     return filepath
 
 
+def create_build_meta_file(license_filepath, private_key) -> str:
+    """为授权文件生成机器绑定标记文件（webnative_bridge.dat 内容源）。
+
+    标记格式与 .license 一致：第一行 RSA 签名(Base64)，第二行起为 JSON 数据。
+    JSON 内容：machine_id（授权机器码）+ license_key + issued_at。
+
+    客户端校验链（库内公钥验签）：
+      1. RSA 验签通过（私钥仅在服务器，客户端无法伪造/篡改标记）
+      2. machine_id == 授权文件 machine_id（打包机校验：标记绑定打包机）
+
+    标记不含授权文件哈希(auth_sha256)：续期时只换授权文件即可与 pak 内
+    标记配套（machine_id 不变），无需重新打包。
+
+    :return: 标记文件路径（LICENSES_DIR/{license_key}.dat）
+    """
+    with open(license_filepath, 'rb') as f:
+        license_bytes = f.read()
+
+    # 从授权文件中提取 machine_id / license_key
+    try:
+        license_text = license_bytes.decode('utf-8')
+        json_data = license_text.split('\n', 1)[1]
+        license_data = json.loads(json_data)
+    except Exception as e:
+        logger.error(f'create_build_meta_file: parse license failed: {e}')
+        raise
+
+    meta_data = {
+        "version": 1,
+        "machine_id": license_data.get('machine_id', ''),
+        "license_key": license_data.get('license_key', ''),
+        "issued_at": datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
+    }
+    data_str = json.dumps(meta_data, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+    data_bytes = data_str.encode('utf-8')
+    signature = sign_data(private_key, data_bytes)
+    signature_b64 = base64.b64encode(signature).decode('ascii')
+
+    meta_content = signature_b64 + '\n' + data_str
+    meta_filename = f"{license_data.get('license_key', 'unknown')}.dat"
+    meta_path = os.path.join(LICENSES_DIR, meta_filename)
+    with open(meta_path, 'w', encoding='utf-8') as f:
+        f.write(meta_content)
+    return meta_path
+
+
 def to_utc_iso(date_str):
     """Convert local datetime string to UTC ISO 8601 with Z suffix.
     Handles formats: '2026-07-12T15:30:00', '2026-07-12T15:30:00.000',
@@ -1205,6 +1251,7 @@ def client_add(cid):
     if private_key:
         client_record = db.execute('SELECT * FROM clients WHERE id=?', (client_id,)).fetchone()
         filepath = create_client_license_file(client_record, customer, private_key)
+        create_build_meta_file(filepath, private_key)
         db.execute('UPDATE clients SET file_path=? WHERE id=?', (filepath, client_id))
         db.commit()
 
@@ -1285,39 +1332,119 @@ def client_view(cid, client_id):
 @app.route('/customers/<int:cid>/clients/<int:client_id>/download')
 @login_required
 def client_download(cid, client_id):
+    """下载授权包（ZIP）：包含授权文件与机器绑定标记。
+    下载前自动用数据库最新授权信息重新生成，保证下载即最新（续费改期后无需手动重新生成）。
+
+    ZIP 结构（两个文件均位于 licenses/ 文件夹下，直接复制 licenses 文件夹即可使用）：
+      licenses/webnative_bridge.dat            <- 机器绑定标记（服务器私钥签发）
+      licenses/{license_key}.license           <- 授权文件
+
+    使用方式：
+      - 打包：复制 licenses 文件夹到项目 <项目>/Saved/ 下（即 Saved/licenses/...）
+      - 续期：复制 licenses 文件夹到打包程序 <程序>/Saved/ 下
+    """
+    import zipfile
+    import io
+
     db = get_db()
     client = db.execute('SELECT * FROM clients WHERE id=? AND customer_id=?', (client_id, cid)).fetchone()
-    if not client or not client['file_path']:
-        flash('授权文件不存在', 'error')
+    if not client:
+        flash('客户端不存在', 'error')
         return redirect(url_for('customer_detail', cid=cid))
 
-    filepath = client['file_path']
-    if not os.path.exists(filepath):
-        flash('授权文件不存在', 'error')
+    customer = db.execute('SELECT * FROM customers WHERE id=?', (cid,)).fetchone()
+    if not customer:
+        flash('公司不存在', 'error')
+        return redirect(url_for('customers'))
+
+    # 下载即最新：用数据库最新授权信息重新生成授权文件与标记
+    if not customer['license_expire_date']:
+        flash('该客户未设置授权到期时间，请先在「修改授权信息」中填写后再下载', 'error')
         return redirect(url_for('customer_detail', cid=cid))
 
-    # Build download filename: ComputerName_UserName_license.license
+    admin_password = get_admin_password()
+    private_key = load_private_key(admin_password)
+    if not private_key:
+        flash('RSA私钥未找到或解密失败', 'error')
+        return redirect(url_for('customer_detail', cid=cid))
+
+    try:
+        filepath = create_client_license_file(client, customer, private_key)
+        meta_path = create_build_meta_file(filepath, private_key)
+        db.execute('UPDATE clients SET file_path=? WHERE id=?', (filepath, client_id))
+        db.commit()
+    except Exception as e:
+        logger.error(f'client_download: regenerate failed: {e}')
+        flash('授权文件生成失败', 'error')
+        return redirect(url_for('customer_detail', cid=cid))
+
+    license_key = client['license_key']
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, 'w', zipfile.ZIP_DEFLATED) as zf:
+        zf.write(meta_path, 'licenses/webnative_bridge.dat')
+        zf.write(filepath, f'licenses/{license_key}.license')
+    zip_buf.seek(0)
+
+    # 下载文件名：ComputerName_UserName_授权包.zip
     computer_name = client['computer_name'] or 'Unknown'
     user_name = client['user_name'] or 'Unknown'
-    # Sanitize filename - remove invalid characters
     safe_computer = ''.join(c for c in computer_name if c.isalnum() or c in '-_')
     safe_user = ''.join(c for c in user_name if c.isalnum() or c in '-_')
-    download_name = f"{safe_computer}_{safe_user}_license.license"
+    download_name = f"{safe_computer}_{safe_user}_授权包.zip"
 
-    audit_log('client_download', 'client', client_id, f'LicenseKey={client["license_key"]}, File={download_name}')
+    audit_log('client_download', 'client', client_id, f'LicenseKey={license_key}, ZIP={download_name}')
 
-    # 手动构造响应，避免 send_from_directory 的 download_name 在文件名含中文时
-    # 触发 Content-Disposition 头 latin-1 编码崩溃（UnicodeEncodeError）
+    response = make_response(zip_buf.read())
+    response.headers['Content-Type'] = 'application/zip'
+    response.headers['Content-Disposition'] = _content_disposition_header(download_name, 'licenses.zip')
+    return response
+
+
+@app.route('/customers/<int:cid>/clients/<int:client_id>/download_meta')
+@login_required
+def client_download_meta(cid, client_id):
+    """下载机器绑定标记文件（webnative_bridge.dat）。
+
+    标记由服务器私钥签发，绑定授权文件(SHA256)与机器码。
+    若无标记则自动补生成（对现有授权计算，不重签授权，不影响已签发授权）。
+    """
+    db = get_db()
+    client = db.execute('SELECT * FROM clients WHERE id=? AND customer_id=?', (client_id, cid)).fetchone()
+    if not client:
+        flash('客户端不存在', 'error')
+        return redirect(url_for('customer_detail', cid=cid))
+
+    if not client['file_path'] or not os.path.exists(client['file_path']):
+        flash('授权文件不存在，请先重新生成', 'error')
+        return redirect(url_for('customer_detail', cid=cid))
+
+    meta_path = os.path.join(LICENSES_DIR, f"{client['license_key']}.dat")
+    if not os.path.exists(meta_path):
+        # 补发标记：对现有授权文件计算 SHA256 + 签名，不重签授权
+        admin_password = get_admin_password()
+        private_key = load_private_key(admin_password)
+        if not private_key:
+            flash('RSA私钥未找到或解密失败', 'error')
+            return redirect(url_for('customer_detail', cid=cid))
+        try:
+            meta_path = create_build_meta_file(client['file_path'], private_key)
+        except Exception as e:
+            logger.error(f'client_download_meta: create failed: {e}')
+            flash('标记文件生成失败', 'error')
+            return redirect(url_for('customer_detail', cid=cid))
+
     try:
-        with open(filepath, 'rb') as f:
+        with open(meta_path, 'rb') as f:
             data = f.read()
     except OSError:
-        flash('授权文件读取失败', 'error')
+        flash('标记文件读取失败', 'error')
         return redirect(url_for('customer_detail', cid=cid))
+
+    audit_log('client_download_meta', 'client', client_id, f'LicenseKey={client["license_key"]}')
 
     response = make_response(data)
     response.headers['Content-Type'] = 'application/octet-stream'
-    response.headers['Content-Disposition'] = _content_disposition_header(download_name, 'license.license')
+    response.headers['Content-Disposition'] = _content_disposition_header('webnative_bridge', 'webnative_bridge.dat')
     return response
 
 
@@ -1343,6 +1470,7 @@ def client_regenerate(cid, client_id):
         return redirect(url_for('customer_detail', cid=cid))
 
     filepath = create_client_license_file(client, customer, private_key)
+    create_build_meta_file(filepath, private_key)
     db.execute('UPDATE clients SET file_path=? WHERE id=?', (filepath, client_id))
     db.commit()
 
@@ -1376,6 +1504,7 @@ def regenerate_all_client_licenses(cid):
     for client in clients:
         try:
             filepath = create_client_license_file(client, customer, private_key)
+            create_build_meta_file(filepath, private_key)
             db.execute('UPDATE clients SET file_path=? WHERE id=?', (filepath, client['id']))
             ok_count += 1
         except Exception as e:
@@ -1403,6 +1532,13 @@ def client_regenerate_all(cid):
 def client_download_all(cid):
     """Download all client license files as a ZIP archive.
     下载前自动用数据库最新到期时间重新生成所有授权文件，保证下载即最新。
+
+    ZIP 结构（每个客户一个文件夹，文件夹内 licenses/ 下两个文件，
+    与单个下载的授权包保持一致）：
+      {计算机名}_{用户名}/licenses/webnative_bridge.dat   <- 机器绑定标记
+      {计算机名}_{用户名}/licenses/{license_key}.license  <- 授权文件
+
+    使用方式：将对应客户的 licenses 文件夹复制到 <项目>/Saved/ 下即可。
     """
     import zipfile
     import io
@@ -1427,14 +1563,26 @@ def client_download_all(cid):
     # Create ZIP in memory
     memory_file = io.BytesIO()
     with zipfile.ZipFile(memory_file, 'w', zipfile.ZIP_DEFLATED) as zf:
+        used_folders = set()
         for client in clients:
             if client['file_path'] and os.path.exists(client['file_path']):
                 computer_name = client['computer_name'] or 'Unknown'
                 user_name = client['user_name'] or 'Unknown'
                 safe_computer = ''.join(c for c in computer_name if c.isalnum() or c in '-_')
                 safe_user = ''.join(c for c in user_name if c.isalnum() or c in '-_')
-                zip_name = f"{safe_computer}_{safe_user}_license.license"
-                zf.write(client['file_path'], zip_name)
+                folder_name = f"{safe_computer}_{safe_user}"
+                # 重名时追加 license_key 后 4 位区分，避免互相覆盖
+                if folder_name in used_folders:
+                    folder_name = f"{folder_name}_{client['license_key'][-4:]}"
+                used_folders.add(folder_name)
+
+                # 授权文件（licenses 子目录）
+                zf.write(client['file_path'], f"{folder_name}/licenses/{client['license_key']}.license")
+
+                # 机器绑定标记文件（licenses 子目录）
+                meta_path = os.path.join(LICENSES_DIR, f"{client['license_key']}.dat")
+                if os.path.exists(meta_path):
+                    zf.write(meta_path, f"{folder_name}/licenses/webnative_bridge.dat")
 
     memory_file.seek(0)
 

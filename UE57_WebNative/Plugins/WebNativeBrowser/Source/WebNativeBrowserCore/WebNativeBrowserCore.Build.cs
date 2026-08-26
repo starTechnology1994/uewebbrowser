@@ -18,10 +18,9 @@ public class WebNativeBrowserCore : ModuleRules
 		{
 			PublicAdditionalLibraries.Add(Path.Combine(
 				WebNativeEngineRoot, "Win64", "WebNativeEngine.lib"));
-			// UE 层闭源实现库（预编译 .obj 打包，含 RHIHelper/CoreModule/SWebNativeBrowser 实现）。
-			// WITH_EDITOR 宏差异导致 Editor/Game 需各自独立的库；Shipping 下引擎不提供
-			// ensure/check/LLM/Trace 辅助符号，Game 库必须按 Shipping 配置重编，否则
-			// 链接 Shipping 目标时批量 LNK2001。
+			// UE 层实现库（预编译）。WITH_EDITOR 宏差异导致 Editor/Game 需各自独立的库；
+			// Shipping 下引擎不提供 ensure/check/LLM/Trace 辅助符号，Game 库必须按
+			// Shipping 配置重编，否则链接 Shipping 目标时批量 LNK2001。
 			string CoreLibName;
 			if (Target.bBuildEditor)
 			{
@@ -69,8 +68,8 @@ public class WebNativeBrowserCore : ModuleRules
 			{
 				PublicAdditionalLibraries.Add(WebNativeEngineLinuxLib);
 			}
-			// UE 层闭源实现库（预编译 .o 打包，含 RHIHelper/CoreModule/SWebNativeBrowser/LicenseManager 实现）。
-			// WITH_EDITOR / Shipping 宏差异需各自独立库；Editor/Shipping 库未提供时回退 Game 版。
+			// UE 层实现库（预编译）。WITH_EDITOR / Shipping 宏差异需各自独立库；
+			// Editor/Shipping 库未提供时回退 Game 版。
 			string WebNativeCoreUeLinuxLibName = Target.bBuildEditor
 				? "libWebNativeCoreUeEditor.a"
 				: (Target.Configuration == UnrealTargetConfiguration.Shipping
@@ -508,14 +507,14 @@ public class WebNativeBrowserCore : ModuleRules
 				}
 			}
 
-			// 构建环境元数据：进 pak（UFS）。运行时校验"授权文件绑定机器 == 构建机"。
-			// 文件由编辑器在授权有效时生成（伪装为 bridge 数据混在 webnative 资源中）；
-			// 不存在（未授权/盗用）则产物不带标记 → 运行时水印。
-			string BuildMetaFile = Path.Combine(PluginDirectory, "Content", "webnative", "webnative_bridge.dat");
+			// 构建标记文件：随包分发（UFS）。由授权服务器签发并绑定授权文件与机器码，
+			// 编辑器在授权有效时同步到本目录（Content/webnative/licenses/，与授权文件同目录）；
+			// 缺失则打包产物不含该标记。
+			string BuildMetaFile = Path.Combine(PluginDirectory, "Content", "webnative", "licenses", "webnative_bridge.dat");
 			if (File.Exists(BuildMetaFile))
 			{
 				RuntimeDependencies.Add(
-					Path.Combine("$(PluginDir)", "Content", "webnative", "webnative_bridge.dat"),
+					Path.Combine("$(PluginDir)", "Content", "webnative", "licenses", "webnative_bridge.dat"),
 					StagedFileType.UFS);
 			}
 

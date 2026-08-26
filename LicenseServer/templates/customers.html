@@ -76,6 +76,11 @@ label{display:block;font-size:13px;color:#64748b;margin-bottom:6px;font-weight:5
 .badge{display:inline-block;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:600;}
 .badge.individual{background:#dbeafe;color:#1e40af;}
 .badge.company{background:#dcfce7;color:#166534;}
+.confirm-grid{display:grid;grid-template-columns:1fr;gap:6px 0;}
+.confirm-grid div{display:flex;justify-content:space-between;gap:16px;padding:6px 0;border-bottom:1px dashed #e2e8f0;}
+.confirm-grid div:last-child{border-bottom:none;}
+.confirm-grid .ck{color:#64748b;flex-shrink:0;}
+.confirm-grid .cv{color:#1e293b;font-weight:600;text-align:right;word-break:break-all;}
 </style>
 </head>
 <body>
@@ -239,9 +244,22 @@ label{display:block;font-size:13px;color:#64748b;margin-bottom:6px;font-weight:5
       </div>
       <div class="actions">
         <button type="button" class="btn" onclick="closeModal('editModal')">取消</button>
-        <button type="submit" class="btn primary">保存</button>
+        <button type="submit" class="btn primary">授权</button>
       </div>
     </form>
+  </div>
+</div>
+
+<!-- Edit Confirm Modal (确认授权信息) -->
+<div class="modal-overlay" id="editConfirmModal">
+  <div class="modal" style="width:460px;">
+    <h2>确认授权信息</h2>
+    <p style="font-size:13px;color:#64748b;margin-bottom:16px;line-height:1.6;">请核对以下授权信息，确认后才会生效并写入客户记录：</p>
+    <div id="editConfirmBody" style="font-size:13px;line-height:1.8;margin-bottom:20px;"></div>
+    <div class="actions">
+      <button type="button" class="btn" onclick="closeModal('editConfirmModal')">返回修改</button>
+      <button type="button" class="btn primary" onclick="submitEditForm()">确认授权</button>
+    </div>
   </div>
 </div>
 
@@ -308,6 +326,43 @@ function showDeleteModal(btn){
   document.getElementById('deleteModal').classList.add('show');
 }
 function closeModal(id){ document.getElementById(id).classList.remove('show'); }
+function escapeHtml(s){
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+  });
+}
+// 修改授权：点击"授权"先弹确认框，核对详细授权信息后确认提交
+document.getElementById('editForm').addEventListener('submit', function(e){
+  e.preventDefault();
+  var name  = document.getElementById('edit_name').value.trim();
+  var type  = document.getElementById('edit_type').value;
+  var comp  = document.getElementById('edit_company').value.trim();
+  var email = document.getElementById('edit_email').value.trim();
+  var phone = document.getElementById('edit_phone').value.trim();
+  var start = document.getElementById('edit_license_start_date').value;
+  var expire= document.getElementById('edit_license_expire_date').value;
+  var notes = document.getElementById('edit_notes').value.trim();
+  if(!name){ alert('请填写客户名称'); return; }
+  if(!start){ alert('请填写授权开始时间'); return; }
+  if(!expire){ alert('请填写授权到期时间'); return; }
+  if(start >= expire){ alert('授权到期时间必须晚于开始时间'); return; }
+  var typeName = (type === 'company') ? '企业' : '个人';
+  var html = '<div class="confirm-grid">'
+    + '<div><span class="ck">客户类型</span><span class="cv">' + escapeHtml(typeName) + '</span></div>'
+    + '<div><span class="ck">客户名称</span><span class="cv">' + escapeHtml(name) + '</span></div>'
+    + (comp ? '<div><span class="ck">组织/公司</span><span class="cv">' + escapeHtml(comp) + '</span></div>' : '')
+    + (email ? '<div><span class="ck">邮箱</span><span class="cv">' + escapeHtml(email) + '</span></div>' : '')
+    + (phone ? '<div><span class="ck">电话</span><span class="cv">' + escapeHtml(phone) + '</span></div>' : '')
+    + '<div><span class="ck">授权开始</span><span class="cv">' + escapeHtml(start.replace('T', ' ')) + '</span></div>'
+    + '<div><span class="ck">授权到期</span><span class="cv">' + escapeHtml(expire.replace('T', ' ')) + '</span></div>'
+    + (notes ? '<div><span class="ck">备注</span><span class="cv">' + escapeHtml(notes) + '</span></div>' : '')
+    + '</div>';
+  document.getElementById('editConfirmBody').innerHTML = html;
+  document.getElementById('editConfirmModal').classList.add('show');
+});
+function submitEditForm(){
+  document.getElementById('editForm').submit();
+}
 </script>
 </body>
 </html>

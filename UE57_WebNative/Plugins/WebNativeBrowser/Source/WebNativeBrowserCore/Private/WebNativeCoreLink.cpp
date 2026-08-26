@@ -1,8 +1,8 @@
 // Copyright (c) 2026 StarTechnology. All rights reserved.
 //
-// 闭源库化后的模块链接壳：
+// 模块链接壳：
 // SWebNativeBrowser / WebNativeBrowserCoreModule / WebNativeBrowserRHIHelper 的
-// 实现已移入预编译库 WebNativeCoreUe.lib（含 IMPLEMENT_MODULE 模块注册）。
+// 实现位于预编译库 WebNativeCoreUe.lib（含 IMPLEMENT_MODULE 模块注册）。
 // 本文件通过全局对象构造函数显式引用库内模块实现符号，强制链接器拉取
 // 对应 obj，避免静态库按需拉取（/OPT:REF）裁掉模块注册代码。
 

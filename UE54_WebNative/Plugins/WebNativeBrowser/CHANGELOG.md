@@ -72,4 +72,4 @@
 
 
 - 在部分 Linux 国产 GPU 平台上，视频解码可能回退到 CPU 软解，表现为播放高码率视频时偶有卡顿。
-- 部分 Linux 旧发行版因 GLIBC 版本低于最低要求（2.17）而无法运行。CentOS 8 / RHEL 8 等已 EOL 的系统（GLIBC 2.28）可以运行，但不建议用于生产环境。详情参见 README.md 中的 Linux 发行版兼容性表。
+- 部分 Linux 旧发行版因 GLIBC 版本低于最低要求（2.17）而无法运行。CentOS 8 / RHEL 8 等已 EOL 的系统（GLIBC 2.28）可以运行，但不建议用于生产环境。详情参见 README_CN.md 中的 Linux 发行版兼容性表。

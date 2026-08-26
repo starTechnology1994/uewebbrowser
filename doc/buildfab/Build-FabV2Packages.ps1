@@ -287,6 +287,7 @@ function Invoke-Robocopy
 	}
 	$args += @(
 		'/XF', '*.bak', 'test_wnb.*', '*.pdb', '*.sln', '*.slnx', 'webnative_bridge.dat',
+		'WNBMessageBridge.h', 'WNBSHA256.h', 'LicensePublicKey.h',
 		'/NFL', '/NDL', '/NJH', '/NP', '/R:1', '/W:1')
 
 	& robocopy.exe @args | Out-Null

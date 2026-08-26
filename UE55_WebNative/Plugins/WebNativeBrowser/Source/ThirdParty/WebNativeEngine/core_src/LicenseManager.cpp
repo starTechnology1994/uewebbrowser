@@ -117,9 +117,10 @@ void FWebNativeBrowserLicenseManager::Initialize()
 	}
 
 #if WITH_EDITOR
-	// 编辑器（开发机）：机器绑定比对当前机器码，授权有效时生成构建标记
+	// 编辑器（开发机）：机器绑定比对当前机器码，授权有效时同步服务器签发的构建标记
 #else
-	// 打包版：读取构建标记令牌交给库内校验（HMAC 防伪）。无论文件是否存在都必须
+	// 打包版：只读取 pak 内固化的机器绑定标记（标记在打包瞬间定死，永不读取
+	// Saved 目录的标记）。交给库内 RSA 验签 + 机器绑定。无论标记是否存在都必须
 	// 调用 LicenseSetBindMachineToken —— 缺失/非法时库内设置不可匹配哨兵，水印必现。
 	{
 		const FString BuildMetaPath = GetBuildMetaFilePath();
@@ -160,7 +161,7 @@ void FWebNativeBrowserLicenseManager::Initialize()
 	UE_LOG(LogWebNative, Display, TEXT("=============================="));
 
 #if WITH_EDITOR
-	// 授权有效则固化打包机机器码（随打包进 pak）；失效则清理旧固化标记
+	// 授权有效则同步服务器签发的机器绑定标记（随打包进 pak）；失效则清理旧标记
 	const FString BuildMetaPath = GetBuildMetaFilePath();
 	if (CurrentStatus == EWNBLicenseStatus::Valid)
 	{
@@ -169,7 +170,7 @@ void FWebNativeBrowserLicenseManager::Initialize()
 	else if (FPaths::FileExists(BuildMetaPath))
 	{
 		IFileManager::Get().Delete(*BuildMetaPath, false, true);
-		UE_LOG(LogWebNative, Log, TEXT("授权无效，已清理打包机固化标记: %s"), *BuildMetaPath);
+		UE_LOG(LogWebNative, Log, TEXT("授权无效，已清理构建标记: %s"), *BuildMetaPath);
 	}
 #endif
 }
@@ -181,11 +182,21 @@ FString FWebNativeBrowserLicenseManager::GetLicenseFilePath() const
 		IFileManager::Get().FindFiles(OutFiles, *(Dir / TEXT("*.license")), true, false);
 		if (OutFiles.Num() == 0)
 		{
+			// 递归查找子目录（续期解压授权包等放置方式），返回相对 Dir 的路径
+			FString BaseDir = Dir;
+			if (!BaseDir.EndsWith(TEXT("/")) && !BaseDir.EndsWith(TEXT("\\")))
+			{
+				BaseDir += TEXT("/");
+			}
 			IPlatformFile& PF = FPlatformFileManager::Get().GetPlatformFile();
-			PF.IterateDirectory(*Dir, [&](const TCHAR* Path, bool bIsDir)
+			PF.IterateDirectoryRecursively(*Dir, [&](const TCHAR* Path, bool bIsDir)
 			{
 				if (!bIsDir && FString(Path).EndsWith(TEXT(".license")))
-					OutFiles.Add(FPaths::GetCleanFilename(Path));
+				{
+					FString RelPath = Path;
+					FPaths::MakePathRelativeTo(RelPath, *BaseDir);
+					OutFiles.Add(RelPath);
+				}
 				return true;
 			});
 		}
@@ -375,29 +386,79 @@ void FWebNativeBrowserLicenseManager::GenerateMachineIdFile()
 
 FString FWebNativeBrowserLicenseManager::GetBuildMetaFilePath() const
 {
+	// 标记与授权文件同目录（Content/webnative/licenses/），随包 UFS 固化进 pak
 	TSharedPtr<IPlugin> PackagedPlugin = IPluginManager::Get().FindPlugin(TEXT("WebNativeBrowser"));
 	if (PackagedPlugin.IsValid())
 	{
 		return FPaths::Combine(
-			PackagedPlugin->GetContentDir(), TEXT("webnative"), TEXT("webnative_bridge.dat"));
+			PackagedPlugin->GetContentDir(), TEXT("webnative"), TEXT("licenses"), TEXT("webnative_bridge.dat"));
 	}
 	return FPaths::Combine(
-		FPaths::ProjectContentDir(), TEXT("webnative"), TEXT("webnative_bridge.dat"));
+		FPaths::ProjectContentDir(), TEXT("webnative"), TEXT("licenses"), TEXT("webnative_bridge.dat"));
 }
 
 bool FWebNativeBrowserLicenseManager::GenerateBuildMetaFile()
 {
+	// 编辑器（打包机）：确保合法标记位于插件 Content/webnative/licenses/（随打包进 pak）。
+	// 校验：标记必须由授权服务器 RSA 签发，且标记内 machine_id == 当前打包机，
+	// 防止把他人（A）的标记复制到本机（B）打包 —— 不匹配直接拒绝。
+	// 标记来源：Saved/licenses/webnative_bridge.dat（历史方式）或插件目录（解压授权包）。
+	const FString SourceMetaPath = FPaths::Combine(
+		FPaths::ProjectSavedDir(), TEXT("licenses"), TEXT("webnative_bridge.dat"));
 	const FString FilePath = GetBuildMetaFilePath();
 	IFileManager::Get().MakeDirectory(*FPaths::GetPath(FilePath), true);
-	// 固化令牌 = 机器码 + HMAC 防伪签名（库内私密密钥），外部无法伪造
-	const FString Token = ToFString(wnb::LicenseBuildMachineToken());
-	if (FFileHelper::SaveStringToFile(Token, *FilePath, FFileHelper::EEncodingOptions::ForceUTF8))
+
+	FString MetaSource;
+	if (FPaths::FileExists(SourceMetaPath))
 	{
-		UE_LOG(LogWebNative, Log, TEXT("打包机固化标记已生成: %s"), *FilePath);
-		return true;
+		MetaSource = SourceMetaPath;
 	}
-	UE_LOG(LogWebNative, Warning, TEXT("打包机固化标记写入失败: %s"), *FilePath);
-	return false;
+	else if (FPaths::FileExists(FilePath))
+	{
+		MetaSource = FilePath;
+	}
+	if (MetaSource.IsEmpty())
+	{
+		UE_LOG(LogWebNative, Warning, TEXT("未找到服务器签发的构建标记（打包后运行时无水印豁免）"));
+		return false;
+	}
+
+	FString MetaContent;
+	if (!FFileHelper::LoadFileToString(MetaContent, *MetaSource))
+	{
+		UE_LOG(LogWebNative, Warning, TEXT("构建标记读取失败: %s"), *MetaSource);
+		return false;
+	}
+
+	// 打包机校验：RSA 合法 + machine_id == 当前打包机
+	const std::string MetaStr = ToStdString(MetaContent.TrimStartAndEnd());
+	if (!wnb::LicenseValidateBuildMetaForMachine(MetaStr, ToStdString(GetMachineId())))
+	{
+		if (FPaths::FileExists(FilePath))
+		{
+			IFileManager::Get().Delete(*FilePath, false, true);
+		}
+		UE_LOG(LogWebNative, Warning, TEXT("构建标记与打包机不匹配，已拒绝（防止复制他人标记）: %s"), *MetaSource);
+		return false;
+	}
+
+	if (MetaSource != FilePath)
+	{
+		if (IFileManager::Get().Copy(*FilePath, *MetaSource, true))
+		{
+			UE_LOG(LogWebNative, Log, TEXT("构建标记已同步: %s -> %s"), *MetaSource, *FilePath);
+		}
+		else
+		{
+			UE_LOG(LogWebNative, Warning, TEXT("构建标记同步失败: %s"), *FilePath);
+			return false;
+		}
+	}
+	else
+	{
+		UE_LOG(LogWebNative, Log, TEXT("构建标记已就位（插件目录）: %s"), *FilePath);
+	}
+	return true;
 }
 
 FString FWebNativeBrowserLicenseManager::GetStatusDescription() const

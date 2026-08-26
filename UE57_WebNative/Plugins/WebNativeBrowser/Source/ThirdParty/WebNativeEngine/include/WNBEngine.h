@@ -110,9 +110,14 @@ WNB_API LicenseStatus LicenseGetStatus();
 
 WNB_API void LicenseSetRunRecordPath(const std::string& Path);
 
-WNB_API void LicenseSetBindMachineToken(const std::string& Token);
+// 设置机器绑定标记。合法标记成功绑定；缺失/非法则不绑定。
+WNB_API void LicenseSetBindMachineToken(const std::string& MetaContent);
 
-WNB_API std::string LicenseBuildMachineToken();
+// 打包机校验：标记必须由授权服务器 RSA 签发，且标记内 machine_id 等于指定机器
+// （当前打包机）。防止复制他人标记到本机打包 —— 不匹配返回 false。
+WNB_API bool LicenseValidateBuildMetaForMachine(
+	const std::string& MetaContent,
+	const std::string& MachineId);
 
 WNB_API void LicensePeriodicCheck();
 

@@ -182,26 +182,6 @@ int64_t ParseIso8601UnixSeconds(const std::string& Text)
 
 const char kLocalDataSalt[] = "WNB_2024_L1c3ns3_S3cur1ty_S4lt";
 
-// 打包机固化令牌 HMAC 密钥（库内私有，外部无法伪造 build_meta.wnb）。
-// 以 XOR 0x5A 混淆存储（运行时应答式还原），避免 strings 直接提取明文。
-static const uint8_t kBuildMetaHmacKeyObfuscated[] = {
-	0x0D, 0x14, 0x18, 0x05, 0x68, 0x6A, 0x68, 0x6E, 0x05, 0x18,
-	0x2F, 0x33, 0x36, 0x3E, 0x05, 0x17, 0x3F, 0x2E, 0x3B, 0x05,
-	0x12, 0x17, 0x1B, 0x19, 0x05, 0x09, 0x69, 0x39, 0x28, 0x69,
-	0x2E, 0x05, 0x11, 0x3F, 0x23, 0x05, 0x2C, 0x68
-};
-
-std::string GetBuildMetaHmacKey()
-{
-	std::string Key;
-	Key.reserve(sizeof(kBuildMetaHmacKeyObfuscated));
-	for (size_t i = 0; i < sizeof(kBuildMetaHmacKeyObfuscated); ++i)
-	{
-		Key += static_cast<char>(kBuildMetaHmacKeyObfuscated[i] ^ 0x5A);
-	}
-	return Key;
-}
-
 std::string DeriveLocalKey()
 {
 	const std::string MachineId = GetMachineId();
@@ -209,60 +189,6 @@ std::string DeriveLocalKey()
 	uint8_t Hash[32];
 	Sha256(reinterpret_cast<const uint8_t*>(KeySource.data()), KeySource.size(), Hash);
 	return ToHexUpper(Hash, 32);
-}
-
-// HMAC-SHA256（标准 RFC 2104），输出大写十六进制
-std::string HmacSha256Hex(const std::string& Key, const std::string& Data)
-{
-	uint8_t K[64] = { 0 };
-	if (Key.size() > 64)
-	{
-		Sha256(reinterpret_cast<const uint8_t*>(Key.data()), Key.size(), K);
-	}
-	else
-	{
-		std::memcpy(K, Key.data(), Key.size());
-	}
-
-	uint8_t InnerPad[64];
-	uint8_t OuterPad[64];
-	for (int i = 0; i < 64; ++i)
-	{
-		InnerPad[i] = K[i] ^ 0x36;
-		OuterPad[i] = K[i] ^ 0x5c;
-	}
-
-	uint8_t InnerHash[32];
-	{
-		WNBSha256 Ctx;
-		Ctx.Update(InnerPad, 64);
-		Ctx.Update(reinterpret_cast<const uint8_t*>(Data.data()), static_cast<uint32_t>(Data.size()));
-		Ctx.Final(InnerHash);
-	}
-
-	uint8_t OuterHash[32];
-	{
-		WNBSha256 Ctx;
-		Ctx.Update(OuterPad, 64);
-		Ctx.Update(InnerHash, 32);
-		Ctx.Final(OuterHash);
-	}
-	return ToHexUpper(OuterHash, 32);
-}
-
-// 常量时间比较，避免时序攻击（长度不同直接失败）
-bool ConstantTimeEqual(const std::string& A, const std::string& B)
-{
-	if (A.size() != B.size())
-	{
-		return false;
-	}
-	uint8_t Diff = 0;
-	for (size_t i = 0; i < A.size(); ++i)
-	{
-		Diff |= static_cast<uint8_t>(A[i]) ^ static_cast<uint8_t>(B[i]);
-	}
-	return Diff == 0;
 }
 
 // ============================================================
@@ -623,49 +549,88 @@ void LicenseSetRunRecordPath(const std::string& Path)
 	g_RunRecordPath = Path;
 }
 
-std::string LicenseBuildMachineToken()
+// 校验服务器签发的机器绑定标记（内部函数，不导出）。
+// 标记格式（与 .license 相同）：第一行 RSA 签名(Base64)，其后 JSON：
+//   {"version":1,"machine_id":"...","license_key":"...","issued_at":"..."}
+// 校验链：
+//   1. RSA 验签（私钥仅在授权服务器，客户端无法伪造/篡改）
+//   2. 标记内 machine_id 非空
+// 校验通过输出标记绑定的机器码（打包机身份）。
+// 注：标记不含授权文件哈希(auth_sha256)，续期只换授权文件即可与标记配套
+//     （machine_id 不变）；运行时机器绑定由 LicenseLoadAndCheck 完成
+//     （g_BindMachineId 与授权文件 machine_id 一致），因此包可在任意机器运行。
+static bool LicenseValidateBuildMachineMeta(
+	const std::string& MetaContent,
+	std::string& OutMachineId)
 {
-	const std::string MachineId = GetMachineId();
-	const std::string Mac = HmacSha256Hex(GetBuildMetaHmacKey(), MachineId);
-	return MachineId + ":" + Mac;
-}
+	if (MetaContent.empty() || MetaContent.size() > 8192)
+	{
+		return false;
+	}
 
-// 校验打包机固化令牌（内部函数，不导出）。合法返回 true 并输出机器码。
-static bool LicenseValidateBuildMachineToken(const std::string& Token, std::string& OutMachineId)
-{
-	if (Token.empty() || Token.size() > 4096)
+	const size_t NewlineIdx = MetaContent.find('\n');
+	if (NewlineIdx == std::string::npos)
 	{
 		return false;
 	}
-	const size_t ColonIdx = Token.rfind(':');
-	if (ColonIdx == std::string::npos || ColonIdx == 0)
+	const std::string SignatureLine = MetaContent.substr(0, NewlineIdx);
+	std::string JsonContent = MetaContent.substr(NewlineIdx + 1);
+	// 去除首尾空白（兼容 \r\n 换行）
+	JsonContent = JsonContent.substr(0, JsonContent.find_last_not_of(" \t\r\n") + 1);
+	if (SignatureLine.empty() || JsonContent.empty())
 	{
 		return false;
 	}
-	const std::string MachineId = Token.substr(0, ColonIdx);
-	const std::string Mac = Token.substr(ColonIdx + 1);
-	if (MachineId.empty() || Mac.size() != 64)
+
+	// 1) RSA 验签
+	if (!LicenseVerifySignature(JsonContent, SignatureLine))
 	{
 		return false;
 	}
-	const std::string Expected = HmacSha256Hex(GetBuildMetaHmacKey(), MachineId);
-	if (!ConstantTimeEqual(Expected, Mac))
+
+	// 2) 解析 machine_id
+	detail::MiniJson::Value Root;
+	if (!detail::MiniJson::Parse(JsonContent, Root))
 	{
 		return false;
 	}
+	std::string MachineId;
+	if (const auto* V = Root.Find("machine_id"))
+	{
+		MachineId = V->Kind == detail::MiniJson::Value::Type::String ? V->Str : std::string();
+	}
+	if (MachineId.empty())
+	{
+		return false;
+	}
+
 	OutMachineId = MachineId;
 	return true;
 }
 
-void LicenseSetBindMachineToken(const std::string& Token)
+void LicenseSetBindMachineToken(const std::string& MetaContent)
 {
 	std::string OutMachineId;
-	const bool bValid = LicenseValidateBuildMachineToken(Token, OutMachineId);
+	const bool bValid = LicenseValidateBuildMachineMeta(MetaContent, OutMachineId);
 	std::lock_guard<std::mutex> Lock(g_LicenseStateLock);
-	// 合法令牌绑定其机器码；非法（伪造/篡改/缺失）设置永不匹配哨兵值，
+	// 合法标记绑定其机器码；非法（伪造/篡改/缺失）设置永不匹配哨兵值，
 	// 使机器绑定必然失败 → 水印。不回退当前运行机器码，
-	// 确保打包产物必须携带有效构建标记才能免水印。
+	// 确保打包产物必须携带服务器签发的有效标记才能免水印。
 	g_BindMachineId = bValid ? OutMachineId : std::string("WNB-INVALID-BIND");
+}
+
+// 打包机校验：标记必须由授权服务器 RSA 签发，且标记内 machine_id 等于指定机器
+// （当前打包机）。防止把他人（A）的标记复制到本机（B）打包 —— 不匹配返回 false。
+bool LicenseValidateBuildMetaForMachine(
+	const std::string& MetaContent,
+	const std::string& MachineId)
+{
+	std::string OutMachineId;
+	if (!LicenseValidateBuildMachineMeta(MetaContent, OutMachineId))
+	{
+		return false;
+	}
+	return OutMachineId == MachineId;
 }
 
 void LicensePeriodicCheck()
