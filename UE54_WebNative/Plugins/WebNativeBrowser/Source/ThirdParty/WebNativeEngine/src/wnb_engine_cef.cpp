@@ -51,6 +51,71 @@ private:
 	IMPLEMENT_REFCOUNTING(WNBCefClosureTask);
 };
 
+// ---- 文件对话框（Linux 等无可用原生对话框平台，异步弹 UE Slate 对话框）----
+// OnFileDialog（CEF UI 线程）保存 Callback 并通知 UE 层；UE 层弹完对话框后
+// 调用 WNBFileDialogComplete，由本任务在 CEF UI 线程执行 Continue/Cancel。
+struct WNBFileDialogEntry
+{
+	CefRefPtr<CefBrowser> Browser;
+	CefRefPtr<CefFileDialogCallback> Callback;
+};
+
+std::mutex g_FileDialogLock;
+std::map<uint64_t, WNBFileDialogEntry> g_PendingFileDialogs;
+std::atomic<uint64_t> g_NextFileDialogRequestId{ 1 };
+
+class WNBFileDialogCompletionTask final : public CefTask
+{
+public:
+	WNBFileDialogCompletionTask(uint64_t InRequestId, std::vector<std::string> InFiles, bool InSuccess)
+		: RequestId(InRequestId)
+		, Files(std::move(InFiles))
+		, bSuccess(InSuccess)
+	{
+	}
+
+	void Execute() override
+	{
+		WNBFileDialogEntry Entry;
+		{
+			std::lock_guard<std::mutex> Lock(g_FileDialogLock);
+			auto It = g_PendingFileDialogs.find(RequestId);
+			if (It == g_PendingFileDialogs.end())
+			{
+				return;  // 已取消/超时/浏览器已关闭
+			}
+			Entry = std::move(It->second);
+			g_PendingFileDialogs.erase(It);
+		}
+
+		if (!Entry.Callback)
+		{
+			return;
+		}
+
+		if (bSuccess && !Files.empty())
+		{
+			std::vector<CefString> FilePaths;
+			FilePaths.reserve(Files.size());
+			for (const std::string& File : Files)
+			{
+				FilePaths.push_back(CefString(File));
+			}
+			Entry.Callback->Continue(FilePaths);
+		}
+		else
+		{
+			Entry.Callback->Cancel();
+		}
+	}
+
+private:
+	uint64_t RequestId;
+	std::vector<std::string> Files;
+	bool bSuccess;
+	IMPLEMENT_REFCOUNTING(WNBFileDialogCompletionTask);
+};
+
 // ---- 共享内存/字节序辅助（与 UE 侧 ReadUInt32FromBytes/WriteUInt32ToBytes 一致）----
 bool ReadUInt32FromBytes(const uint8_t*& Cursor, const uint8_t* End, uint32_t& OutValue)
 {
@@ -358,8 +423,40 @@ bool BrowserEngine::OnFileDialog(CefRefPtr<CefBrowser> InBrowser, FileDialogMode
 	// 避免 OnFileDialog 返回 true 触发 CEF 138 bad_message 问题
 	return false;
 #else
-	// Linux 的 UE Slate 文件对话框（WebNativeBrowserFileDialog 模块）是 UE 层
-	// 专属职责，由 UE 层通过回调处理；库内保持默认行为。
+	// Linux: multi_threaded_message_loop 下 CEF 的 GTK 对话框不可用
+	// （见 CefFileDialogManager::RunSelectFile 的 Linux 检查），必须由 UE 层
+	// 弹 UE Slate 对话框。异步处理：保存 Callback 后回调 UE 层，UE 层
+	// 弹完对话框后调用 WNBFileDialogComplete 回传结果（不阻塞 CEF UI 线程）。
+	if (Cbs.OnFileDialogRequest)
+	{
+		const uint64_t RequestId = g_NextFileDialogRequestId.fetch_add(1);
+		{
+			std::lock_guard<std::mutex> Lock(g_FileDialogLock);
+			g_PendingFileDialogs[RequestId] = WNBFileDialogEntry{ InBrowser, Callback };
+		}
+
+		std::vector<std::string> Extensions;
+		Extensions.reserve(AcceptExtensions.size());
+		for (const CefString& E : AcceptExtensions) { Extensions.push_back(E.ToString()); }
+		std::vector<std::string> Filters;
+		Filters.reserve(AcceptFilters.size());
+		for (const CefString& F : AcceptFilters) { Filters.push_back(F.ToString()); }
+		std::vector<std::string> Descriptions;
+		Descriptions.reserve(AcceptDescriptions.size());
+		for (const CefString& D : AcceptDescriptions) { Descriptions.push_back(D.ToString()); }
+
+		const bool bAccepted = Cbs.OnFileDialogRequest(Cbs.UserData, RequestId,
+			static_cast<int32_t>(Mode), Title.ToString().c_str(),
+			DefaultFilePath.ToString().c_str(), &Extensions, &Filters, &Descriptions);
+		if (!bAccepted)
+		{
+			// 实现方拒绝处理：按取消处理（投递回 CEF UI 线程执行 Cancel）。
+			CefPostTask(TID_UI, new WNBFileDialogCompletionTask(RequestId, {}, false));
+		}
+		return true;
+	}
+
+	// 未注册处理器：CEF 默认行为（Linux 下 GTK 对话框，multi_threaded_message_loop 时不可用）
 	return false;
 #endif
 }
@@ -2464,6 +2561,22 @@ void WNBClearTrackedBrowsersForShutdown()
 {
 	std::lock_guard<std::mutex> Lock(GTrackedCefBrowsersLock);
 	GTrackedCefBrowsers.clear();
+}
+
+// ---- 文件对话框结果回传（UE 层弹完对话框后调用，任意线程安全）----
+void WNBFileDialogComplete(uint64_t RequestId, const std::vector<std::string>& Files, bool bSuccess)
+{
+	// 投递回 CEF UI 线程执行 Callback->Continue/Cancel。
+	// UE 层可能在 CEF UI 线程被回调后（FTSTicker GameThread）调用本函数，
+	// 不能直接操作 Callback，必须经 CefTask 跨线程。
+	if (!CefCurrentlyOn(TID_UI))
+	{
+		CefPostTask(TID_UI, new WNBFileDialogCompletionTask(RequestId, Files, bSuccess));
+	}
+	else
+	{
+		WNBFileDialogCompletionTask(RequestId, Files, bSuccess).Execute();
+	}
 }
 
 } // namespace wnb

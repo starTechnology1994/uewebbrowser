@@ -3913,6 +3913,141 @@ if(f)f.style.width=d.percent+'%%';
 		}
 	}
 
+#if PLATFORM_LINUX && WITH_WEBNATIVE_FILE_DIALOG
+	// 文件对话框请求（CEF UI 线程触发；Linux 等无可用原生对话框平台）。
+	// 异步：拷贝参数 → FTSTicker 下一帧在 GameThread 弹 UE Slate 对话框 →
+	// 完成后调 wnb::WNBFileDialogComplete 回传（库内自动投递回 CEF UI 线程执行
+	// Callback->Continue/Cancel，不阻塞 CEF UI 线程）。
+	static bool WNBCb_OnFileDialogRequest(void* UserData, uint64_t RequestId, int Mode,
+		const char* Title, const char* DefaultFilePath,
+		const std::vector<std::string>* AcceptExtensions,
+		const std::vector<std::string>* AcceptFilters,
+		const std::vector<std::string>* AcceptDescriptions)
+	{
+		// 立即拷贝全部参数（回调线程为 CEF UI 线程，指针仅回调期间有效）
+		TArray<FString> AllowedExtensions;
+		if (AcceptExtensions)
+		{
+			for (const std::string& Ext : *AcceptExtensions)
+			{
+				FString Expanded = UTF8_TO_TCHAR(Ext.c_str());
+				TArray<FString> Parts;
+				Expanded.ParseIntoArray(Parts, TEXT(";"), true);
+				for (FString Extension : Parts)
+				{
+					Extension.TrimStartAndEndInline();
+					Extension.RemoveFromStart(TEXT("*."));
+					Extension.RemoveFromStart(TEXT("."));
+					if (!Extension.IsEmpty() && Extension != TEXT("*"))
+					{
+						AllowedExtensions.AddUnique(Extension.ToLower());
+					}
+				}
+			}
+		}
+		if (AcceptFilters)
+		{
+			for (const std::string& Filter : *AcceptFilters)
+			{
+				FString F = UTF8_TO_TCHAR(Filter.c_str());
+				F.TrimStartAndEndInline();
+				if (F.StartsWith(TEXT(".")))
+				{
+					F.RemoveFromStart(TEXT("."));
+					AllowedExtensions.AddUnique(F.ToLower());
+				}
+			}
+		}
+
+		const FString DialogTitle = Title ? UTF8_TO_TCHAR(Title) : FString();
+		const FString DefaultPathString = DefaultFilePath ? UTF8_TO_TCHAR(DefaultFilePath) : FString();
+		const bool bDefaultIsDirectory = !DefaultPathString.IsEmpty()
+			&& IFileManager::Get().DirectoryExists(*DefaultPathString);
+		const FString DefaultFilename = bDefaultIsDirectory
+			? FString()
+			: FPaths::GetCleanFilename(DefaultPathString);
+		FString DefaultDirectory = bDefaultIsDirectory
+			? DefaultPathString
+			: FPaths::GetPath(DefaultPathString);
+		if (DefaultDirectory.IsEmpty())
+		{
+			DefaultDirectory = FPaths::ProjectDir();
+		}
+
+		// 延迟到下一帧在 GameThread 弹对话框（避免在 CEF UI 线程弹 Slate 模态框，
+		// 防止 FlushRenderingCommands 递归告警；结果经 WNBFileDialogComplete 回传）。
+		FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda(
+			[RequestId, Mode, DialogTitle, DefaultDirectory, DefaultFilename,
+			 AllowedExtensions = MoveTemp(AllowedExtensions)](float DeltaTime) -> bool
+		{
+			if (!FSlateApplication::IsInitialized())
+			{
+				UE_LOG(LogWebNative, Warning, TEXT("File dialog canceled: Slate is not initialized."));
+				wnb::WNBFileDialogComplete(RequestId, {}, false);
+				return false;
+			}
+
+			IWebNativeBrowserFileDialogModule* FileDialogs =
+				FModuleManager::LoadModulePtr<IWebNativeBrowserFileDialogModule>(
+					TEXT("WebNativeBrowserFileDialog"));
+			if (!FileDialogs)
+			{
+				UE_LOG(LogWebNative, Error,
+					TEXT("File dialog canceled: WebNativeBrowserFileDialog module is unavailable."));
+				wnb::WNBFileDialogComplete(RequestId, {}, false);
+				return false;
+			}
+
+			FWebNativeFileDialogRequest Request;
+			Request.Title = DialogTitle;
+			Request.DefaultPath = DefaultDirectory;
+			Request.DefaultFile = DefaultFilename;
+			Request.AllowedExtensions = AllowedExtensions;
+
+			switch (Mode)
+			{
+			case 0: Request.Mode = EWebNativeFileDialogMode::OpenFile; break;
+			case 1: Request.Mode = EWebNativeFileDialogMode::OpenMultiple; break;
+			case 2: Request.Mode = EWebNativeFileDialogMode::OpenDirectory; break;
+			case 3: Request.Mode = EWebNativeFileDialogMode::SaveFile; break;
+			default:
+				UE_LOG(LogWebNative, Warning, TEXT("File dialog canceled: unsupported mode %d."), Mode);
+				wnb::WNBFileDialogComplete(RequestId, {}, false);
+				return false;
+			}
+
+			TArray<FString> OutFiles;
+			const bool bSuccess = FileDialogs->ShowDialog(Request, OutFiles);
+
+			if (bSuccess && OutFiles.Num() > 0)
+			{
+				std::vector<std::string> Files;
+				Files.reserve(OutFiles.Num());
+				for (const FString& File : OutFiles)
+				{
+					// Chromium's GrantReadFile only grants canonical absolute paths.
+					FString AbsoluteFile = FPaths::ConvertRelativePathToFull(File);
+					FPaths::NormalizeFilename(AbsoluteFile);
+					FPaths::CollapseRelativeDirectories(AbsoluteFile);
+					Files.push_back(std::string(TCHAR_TO_UTF8(*AbsoluteFile)));
+				}
+				UE_LOG(LogWebNative, Log, TEXT("File dialog: selected %d file(s)"),
+					static_cast<int32>(Files.size()));
+				wnb::WNBFileDialogComplete(RequestId, Files, true);
+			}
+			else
+			{
+				UE_LOG(LogWebNative, Log, TEXT("File dialog: canceled"));
+				wnb::WNBFileDialogComplete(RequestId, {}, false);
+			}
+
+			return false;  // 一次性 ticker，执行后自动注销
+		}), 0.0f);
+
+		return true;
+	}
+#endif // PLATFORM_LINUX && WITH_WEBNATIVE_FILE_DIALOG
+
 #if PLATFORM_WINDOWS
 	static bool WNBCb_OnSharedFrame(void* UserData, void* SharedHandle, int Width, int Height, const wnb::WNBRect* DirtyRects, int DirtyCount, bool* bRetryLater)
 	{
@@ -3959,6 +4094,9 @@ if(f)f.style.width=d.percent+'%%';
 		Cbs.OnDragCursorUpdated = &FImpl::WNBCb_OnDragCursorUpdated;
 		Cbs.OnImeCompositionRangeChanged = &FImpl::WNBCb_OnImeCompositionRangeChanged;
 		Cbs.OnTextSelectionChanged = &FImpl::WNBCb_OnTextSelectionChanged;
+#if PLATFORM_LINUX && WITH_WEBNATIVE_FILE_DIALOG
+		Cbs.OnFileDialogRequest = &FImpl::WNBCb_OnFileDialogRequest;
+#endif
 		return Cbs;
 	}
 

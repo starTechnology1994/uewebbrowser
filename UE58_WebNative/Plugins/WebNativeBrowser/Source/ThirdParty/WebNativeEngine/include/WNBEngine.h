@@ -253,6 +253,18 @@ struct WNBBrowserCallbacks
 	void (*OnImeCompositionRangeChanged)(void* UserData, int From, int To,
 		const WNBRect* Bounds, int BoundsCount) = nullptr;
 	void (*OnTextSelectionChanged)(void* UserData, const char* SelectedText, int From, int To) = nullptr;
+
+	// 文件对话框请求（CEF UI 线程触发；Linux 等无可用原生对话框的平台）。
+	// 实现方必须【异步】弹出对话框（不阻塞 CEF UI 线程），完成后调用
+	// WNBFileDialogComplete(RequestId, Files, bSuccess) 回传结果。
+	// Title/DefaultFilePath 与 vector 指针仅在回调期间有效，实现方须立即拷贝。
+	// 返回 true=已受理（等待完成回调）；返回 false=拒绝处理（按取消处理）。
+	// Mode: 0=OpenFile 1=OpenMultiple 2=OpenFolder 3=SaveFile
+	bool (*OnFileDialogRequest)(void* UserData, uint64_t RequestId, int Mode,
+		const char* Title, const char* DefaultFilePath,
+		const std::vector<std::string>* AcceptExtensions,
+		const std::vector<std::string>* AcceptFilters,
+		const std::vector<std::string>* AcceptDescriptions) = nullptr;
 };
 
 struct WNBBrowserImpl;
@@ -331,5 +343,10 @@ WNB_API int WNBGetIdentifier(WNBBrowserHandle H);
 WNB_API int WNBRequestCloseAllBrowsers();
 WNB_API int WNBGetTrackedBrowserCount();
 WNB_API void WNBClearTrackedBrowsersForShutdown();
+
+// ---- 文件对话框结果回传 ----
+// UE 层弹完对话框后调用（任意线程安全）；库内自动投递回 CEF UI 线程执行
+// Callback->Continue/Cancel。Files 必须为绝对路径（UTF-8）；bSuccess=false 表示取消。
+WNB_API void WNBFileDialogComplete(uint64_t RequestId, const std::vector<std::string>& Files, bool bSuccess);
 
 } // namespace wnb
