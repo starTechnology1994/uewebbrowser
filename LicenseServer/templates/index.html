@@ -32,6 +32,11 @@ th{background:#f8fafc;color:#64748b;font-weight:600;padding:12px 16px;text-align
 td{padding:12px 16px;font-size:13px;border-bottom:1px solid #f1f5f9;}
 tr:last-child td{border-bottom:none;}
 tr:hover td{background:#f8fafc;}
+tr.row-expired td{background:#fef2f2;}
+tr.row-expired:hover td{background:#fdecec;}
+.badge{display:inline-block;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:600;}
+.badge.expired{background:#fee2e2;color:#b91c1c;margin-left:6px;}
+.expire-text.expired{color:#dc2626;font-weight:600;}
 .flash{padding:12px 16px;border-radius:6px;margin-bottom:16px;font-size:13px;}
 .flash.error{background:#fef2f2;border:1px solid #fecaca;color:#dc2626;}
 .flash.success{background:#f0fdf4;border:1px solid #bbf7d0;color:#16a34a;}
@@ -118,18 +123,26 @@ label{display:block;font-size:13px;color:#64748b;margin-bottom:6px;font-weight:5
         <th>用户</th>
         <th>计算机</th>
         <th>机器码</th>
+        <th>授权到期时间</th>
         <th>创建时间</th>
         <th>操作</th>
       </tr>
     </thead>
     <tbody>
       {% for cl in recent_clients %}
-      <tr>
+      <tr class="{% if cl.expire_status == 'expired' %}row-expired{% endif %}">
         <td class="license-key">{{ cl.license_key }}</td>
         <td>{{ cl.customer_name }}</td>
         <td>{{ cl.user_name or '-' }}</td>
         <td>{{ cl.computer_name or '-' }}</td>
         <td class="machine-id" title="{{ cl.machine_id }}">{{ cl.machine_id[:16] + '...' if cl.machine_id|length > 16 else cl.machine_id }}</td>
+        <td>
+          {% if cl.expire_status == 'expired' %}
+            <span class="expire-text expired">{{ cl.license_expire_date or '-' }}</span><span class="badge expired">已到期</span>
+          {% else %}
+            {{ cl.license_expire_date or '-' }}
+          {% endif %}
+        </td>
         <td>{{ cl.created_at[:10] }}</td>
         <td><a href="/customers/{{ cl.customer_id }}" class="btn small">详情</a></td>
       </tr>

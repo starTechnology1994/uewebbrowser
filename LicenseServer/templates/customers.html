@@ -32,6 +32,8 @@ th{background:#f8fafc;color:#64748b;font-weight:600;padding:12px 16px;text-align
 td{padding:12px 16px;font-size:13px;border-bottom:1px solid #f1f5f9;}
 tr:last-child td{border-bottom:none;}
 tr:hover td{background:#f8fafc;}
+tr.row-expired td{background:#fef2f2;}
+tr.row-expired:hover td{background:#fdecec;}
 .flash{padding:12px 16px;border-radius:6px;margin-bottom:16px;font-size:13px;}
 .flash.error{background:#fef2f2;border:1px solid #fecaca;color:#dc2626;}
 .flash.success{background:#f0fdf4;border:1px solid #bbf7d0;color:#16a34a;}
@@ -76,6 +78,8 @@ label{display:block;font-size:13px;color:#64748b;margin-bottom:6px;font-weight:5
 .badge{display:inline-block;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:600;}
 .badge.individual{background:#dbeafe;color:#1e40af;}
 .badge.company{background:#dcfce7;color:#166534;}
+.badge.expired{background:#fee2e2;color:#b91c1c;margin-left:6px;}
+.expire-text.expired{color:#dc2626;font-weight:600;}
 .confirm-grid{display:grid;grid-template-columns:1fr;gap:6px 0;}
 .confirm-grid div{display:flex;justify-content:space-between;gap:16px;padding:6px 0;border-bottom:1px dashed #e2e8f0;}
 .confirm-grid div:last-child{border-bottom:none;}
@@ -126,6 +130,7 @@ label{display:block;font-size:13px;color:#64748b;margin-bottom:6px;font-weight:5
         <th>联系方式</th>
         <th>税号</th>
         <th>授权周期</th>
+        <th>授权到期时间</th>
         <th>用户数</th>
         <th>创建时间</th>
         <th>操作</th>
@@ -133,7 +138,7 @@ label{display:block;font-size:13px;color:#64748b;margin-bottom:6px;font-weight:5
     </thead>
     <tbody>
       {% for c in customers %}
-      <tr>
+      <tr class="{% if c.expire_status == 'expired' %}row-expired{% endif %}">
         <td><a href="/customers/{{ c.id }}" style="color:#2563eb;text-decoration:none;font-weight:600;">{{ c.name }}</a></td>
         <td>
           {% if c.customer_type == 'individual' %}
@@ -145,6 +150,13 @@ label{display:block;font-size:13px;color:#64748b;margin-bottom:6px;font-weight:5
         <td>{{ c.email or c.phone or '-' }}</td>
         <td>{{ c.tax_id or '-' }}</td>
         <td>{{ c.license_start_date or '-' }} ~ {{ c.license_expire_date or '-' }}</td>
+        <td>
+          {% if c.expire_status == 'expired' %}
+            <span class="expire-text expired">{{ c.license_expire_date or '-' }}</span><span class="badge expired">已到期</span>
+          {% else %}
+            {{ c.license_expire_date or '-' }}
+          {% endif %}
+        </td>
         <td>{{ c.client_count or 0 }}</td>
         <td>{{ c.created_at[:10] }}</td>
         <td>
@@ -192,6 +204,7 @@ label{display:block;font-size:13px;color:#64748b;margin-bottom:6px;font-weight:5
             <input type="datetime-local" name="license_expire_date" id="add_license_expire_date" step="1" style="flex:1;">
             <select id="add_duration" onchange="applyDuration('add')" style="width:104px;">
               <option value="">时长</option>
+              <option value="15d">15天</option>
               <option value="1">1年</option><option value="2">2年</option><option value="3">3年</option>
               <option value="4">4年</option><option value="5">5年</option><option value="6">6年</option>
               <option value="7">7年</option><option value="8">8年</option><option value="9">9年</option>
@@ -233,6 +246,7 @@ label{display:block;font-size:13px;color:#64748b;margin-bottom:6px;font-weight:5
             <input type="datetime-local" name="license_expire_date" id="edit_license_expire_date" step="1" style="flex:1;">
             <select id="edit_duration" onchange="applyDuration('edit')" style="width:104px;">
               <option value="">时长</option>
+              <option value="15d">15天</option>
               <option value="1">1年</option><option value="2">2年</option><option value="3">3年</option>
               <option value="4">4年</option><option value="5">5年</option><option value="6">6年</option>
               <option value="7">7年</option><option value="8">8年</option><option value="9">9年</option>
@@ -290,19 +304,33 @@ function fmtLocal(d){
   function p(n){ return (n<10?'0':'')+n; }
   return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'T'+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());
 }
+function dateOnlyT00(d){
+  function p(n){ return (n<10?'0':'')+n; }
+  return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'T00:00:00';
+}
 function applyDuration(prefix){
-  var years = parseInt(document.getElementById(prefix + '_duration').value, 10);
-  if(!years) return;
+  var v = document.getElementById(prefix + '_duration').value;
+  if(!v) return;
   var startVal = document.getElementById(prefix + '_license_start_date').value;
   var base = startVal ? new Date(startVal) : new Date();
   if(isNaN(base.getTime())) base = new Date();
   var end = new Date(base);
-  end.setFullYear(end.getFullYear() + years);
+  if(v.slice(-1) === 'd'){ // 天数，如 "15d"
+    end.setDate(end.getDate() + parseInt(v, 10));
+  } else { // 年数，如 "1"~"10"
+    end.setFullYear(end.getFullYear() + parseInt(v, 10));
+  }
   document.getElementById(prefix + '_license_expire_date').value = fmtLocal(end);
 }
 function showAddModal(){
   document.getElementById('addModal').classList.add('show');
   document.getElementById('add_duration').value = '';
+  // 默认：开始 = 今天 00:00，结束 = 今天 +10 天 00:00，直接选/改即可
+  var today = new Date();
+  var end = new Date(today);
+  end.setDate(end.getDate() + 10);
+  document.getElementById('add_license_start_date').value = dateOnlyT00(today);
+  document.getElementById('add_license_expire_date').value = dateOnlyT00(end);
 }
 function showEditModal(btn){
   var d = btn.dataset;
@@ -363,6 +391,31 @@ document.getElementById('editForm').addEventListener('submit', function(e){
 function submitEditForm(){
   document.getElementById('editForm').submit();
 }
+// 日期选择器默认 00:00:00：聚焦时若为空先预填"今天 00:00:00"，选择器打开即显示 00:00
+function bindDateDefaultTime(id){
+  var el = document.getElementById(id);
+  if(!el) return;
+  var last = '';
+  el.addEventListener('focus', function(){
+    last = el.value;
+    if(!el.value){ // 空值 → 预填今天 00:00:00，避免浏览器用当前时间当默认
+      var d = new Date();
+      el.value = d.getFullYear() + '-' + (d.getMonth() < 9 ? '0' : '') + (d.getMonth() + 1)
+        + '-' + (d.getDate() < 10 ? '0' : '') + d.getDate() + 'T00:00:00';
+    }
+  });
+  el.addEventListener('change', function(){
+    var v = el.value;
+    if(!v) return;
+    var d = v.slice(0, 10);
+    var ld = last ? last.slice(0, 10) : '';
+    if(d !== ld){ // 仅日期被修改，时间未主动编辑 → 补默认 00:00:00
+      el.value = d + 'T00:00:00';
+    }
+    last = el.value;
+  });
+}
+['add_license_start_date','add_license_expire_date','edit_license_start_date','edit_license_expire_date'].forEach(bindDateDefaultTime);
 </script>
 </body>
 </html>

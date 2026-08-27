@@ -756,6 +756,19 @@ def to_utc_iso(date_str):
         return date_str
 
 
+def license_expire_status(expire_str):
+    """返回授权到期状态: 'expired'=已到期, 'valid'=未到期, ''=未设置或格式无效"""
+    if not expire_str:
+        return ''
+    try:
+        dt = datetime.fromisoformat(expire_str.strip().replace(' ', 'T'))
+    except (ValueError, TypeError):
+        return ''
+    if dt < datetime.now():
+        return 'expired'
+    return 'valid'
+
+
 # ============================================================
 # Authentication
 # ============================================================
@@ -1001,7 +1014,7 @@ def index():
 
     if search:
         recent_clients = db.execute('''
-            SELECT cl.*, c.name as customer_name
+            SELECT cl.*, c.name as customer_name, c.license_expire_date
             FROM clients cl
             JOIN customers c ON cl.customer_id = c.id
             WHERE c.name LIKE ? OR cl.machine_id LIKE ? OR cl.user_name LIKE ? OR
@@ -1011,12 +1024,17 @@ def index():
         ''', (f'%{search}%', f'%{search}%', f'%{search}%', f'%{search}%', f'%{search}%')).fetchall()
     else:
         recent_clients = db.execute('''
-            SELECT cl.*, c.name as customer_name
+            SELECT cl.*, c.name as customer_name, c.license_expire_date
             FROM clients cl
             JOIN customers c ON cl.customer_id = c.id
             ORDER BY cl.created_at DESC
             LIMIT 10
         ''').fetchall()
+
+    # 计算所属客户的授权到期状态，供仪表盘列表着色显示
+    recent_clients = [dict(r) for r in recent_clients]
+    for cl in recent_clients:
+        cl['expire_status'] = license_expire_status(cl.get('license_expire_date'))
 
     return render_template('index.html', stats=stats, recent_clients=recent_clients, search=search)
 
@@ -1049,6 +1067,10 @@ def customers():
             GROUP BY c.id
             ORDER BY c.created_at DESC
         ''').fetchall()
+    # 计算每条记录的授权到期状态，供模板着色显示
+    customers_list = [dict(r) for r in customers_list]
+    for c in customers_list:
+        c['expire_status'] = license_expire_status(c.get('license_expire_date'))
     return render_template('customers.html', customers=customers_list, search=search)
 
 
