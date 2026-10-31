@@ -21,6 +21,9 @@ Xiaorui19950401.
 
 Bilibili 视频教程：https://space.bilibili.com/3546688536971381
 
+deepseek key
+sk-e780b4d8837c49a5a260e432b7ce31aa
+
 qq账号
 3255821489
 qweasd112233.
@@ -34,7 +37,7 @@ https://github.com/starTechnology1994/uewebbrowser
 youtube教程地址
 
 
-
+Plasticity 
 
 出生地 徐州
 第一个宠物名称：大黄
@@ -114,4 +117,17 @@ https://github.com/starTechnology1994/uewebbrowser/releases/tag/v1.0.0  从这�
 Very good performance and functionalityrecommended
 
 This is really impressive. It's different from the WebUI plugins in the store. The performance is really high, not at all lagging. It feels similar to native UMG and supports drag and drop, native UE event penetration. It doesn't affect development at all. Highly praised 🌟🌟🌟🌟🌟
+
+
+
+
+LiteModel · AI 是基于 CAD 内核的工业模型轻量化与交互展示平台（Win/Linux），覆盖导入、整理、修复、减面、合并到演示全流程，一人完成，显著降低制作成本。支持 STEP/STL/OBJ/GLB/IFC，具备装配层级管理、STEP PMI 保留、材质编辑与大模型渲染能力；AI 辅助生成优化方案，也可参考图片生成材质配色，经确认后应用。结合 AI 导览生成、热点交互、动画、音视频及本地中文配音，快速制作产品讲解与设备导览，通过链接分享客户，实现处理到展示一体化。
+[视频链接](https://www.bilibili.com/video/BV1hXHZ6BEE1)
+[GitHub 仓库](https://github.com/starTechnology1994/LiteModel-AI) 
+[联系我们（企业微信）](https://work.weixin.qq.com/ca/cawcdef9a4d05fef8c)· 
+
+
+NebulaRender 是基于 UE Pixel Streaming 源码级二次开发的企业级云渲染平台（Win/Linux 私有化离线部署），覆盖 UE 应用上传、版本管理、调度分发到浏览器访问全流程，应用只传一次、链接即发即用，显著降低三维应用的分发、安装与运维成本。兼容 UE 5.1–5.8，具备大文件断点续传、多版本一键激活回滚、带权限分享链接、节点缓存"秒开"能力；多台渲染服务器自动组网，按 CPU、内存、GPU、网络占用负载均衡调度，支持忙时排队、故障转移与横向扩容。提供协作共享与独占实例两种模式，可选中心媒体转发节省带宽；源码级插件修复了组合键、中文输入法与双向复制粘贴等浏览器输入难题。配套可视化管理后台、双角色权限、企业 SSO 与监控告警，支持人大金仓、国产操作系统与国产 GPU，可完全在纯内网离线运行，一套平台实现 UE 应用从打包上传到浏览器运营的云渲染一体化。
+[视频链接](https://www.bilibili.com/video/BV1babp6DEA1)
+
 
