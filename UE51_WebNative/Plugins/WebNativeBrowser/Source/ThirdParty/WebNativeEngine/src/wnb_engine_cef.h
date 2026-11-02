@@ -284,8 +284,9 @@ private:
 	bool bShowPerformanceMonitor = false;
 	bool bShowDownloadNotification = true;
 
-	// GPU accelerated paint 健壮性（与 UE 侧一致）
-	static constexpr int32_t kAcceleratedPaintFailFallbackThreshold = 1;
+	// GPU accelerated paint 健壮性（与 UE 侧一致）：连续 3 次真正失败才降级，
+	// 避免起动期/尺寸切换的瞬时失败导致整机切到 CPU 后不再回切。
+	static constexpr int32_t kAcceleratedPaintFailFallbackThreshold = 3;
 	int32_t AcceleratedPaintConsecutiveFailCount = 0;
 	bool bLoggedAcceleratedPaintFailure = false;
 	bool bAccelPaintEverSucceeded = false;
