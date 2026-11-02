@@ -32,6 +32,21 @@
 #include <sys/mman.h>
 #include <errno.h>
 #include <dlfcn.h>
+#include <thread>
+
+// NVIDIA never attaches an implicit dma-buf fence (CEF #4313), so a CPU read of
+// a frame must be bracketed by DMA_BUF_IOCTL_SYNC or it can legitimately see
+// stale (all-zero) memory. Guarded so an older sysroot cannot break the build.
+#if defined(__has_include)
+#if __has_include(<linux/dma-buf.h>) && __has_include(<sys/ioctl.h>)
+#include <linux/dma-buf.h>
+#include <sys/ioctl.h>
+#define WN_HAVE_DMABUF_IOCTL_SYNC 1
+#endif
+#endif
+#ifndef WN_HAVE_DMABUF_IOCTL_SYNC
+#define WN_HAVE_DMABUF_IOCTL_SYNC 0
+#endif
 
 static PFN_vkGetMemoryFdPropertiesKHR GvkGetMemoryFdPropertiesKHR = nullptr;
 static PFN_vkGetMemoryFdKHR GvkGetMemoryFdKHR = nullptr;
@@ -430,6 +445,11 @@ FWebNativeBrowserRHIHelper::~FWebNativeBrowserRHIHelper()
 	{
 		FlushRenderingCommands();
 	}
+	// Drain the tiled GPU copy queue before the device and its command pool go
+	// away: every entry still holds a VkFence/VkCommandBuffer/VkImage/VkMemory
+	// plus a strong reference to a full-size destination texture. Without this
+	// they would outlive the pool that owns their command buffers and leak.
+	DrainTiledCopiesInFlight();
 	ReleaseVulkanDevice();
 
 	{
@@ -572,6 +592,11 @@ void FWebNativeBrowserRHIHelper::ReleaseVulkanDevice()
 		PendingDmaBufCleanups.Reset();
 	}
 
+	// Same close-out for the tiled copy queue, and for the same reason: nothing
+	// may outlive the device or the command pool that owns its command buffers.
+	// vkDeviceWaitIdle above already guarantees every fence has signalled.
+	DrainTiledCopiesInFlight();
+
 	if (VulkanCommandPool != VK_NULL_HANDLE)
 	{
 		vkDestroyCommandPool(VulkanDevice, VulkanCommandPool, nullptr);
@@ -614,6 +639,59 @@ void FWebNativeBrowserRHIHelper::FreeVulkanCommandBuffer(VkCommandBuffer Command
 	vkFreeCommandBuffers(VulkanDevice, VulkanCommandPool, 1, &CommandBuffer);
 }
 
+// The dma-buf a frame carries is sized by CEF's extra.coded_size, which the
+// engine forwards as Frame.SourceSize. It is NOT sized by the UE window/view:
+// during CEF start-up and every size switch the two legitimately differ
+// (e.g. 1280x720 coded frames while the Slate view is already 1920x1080).
+// Deriving the expected buffer size from the window rejects those valid
+// buffers as "too small / incomplete", so every import, validation and mmap
+// computation resolves the image size from the frame itself and only falls
+// back to the caller-provided size when the frame carries none.
+static FIntPoint WebNativeResolveDmaBufImageSize(const FWebNativeLinuxDmaBufFrame& Frame, const FIntPoint& FallbackSize)
+{
+	if (Frame.SourceSize.X > 0 && Frame.SourceSize.Y > 0)
+	{
+		return Frame.SourceSize;
+	}
+	return FallbackSize;
+}
+
+// Bytes of the descriptor a coded-size frame legitimately needs.
+// A tiled (DRM modifier) buffer is laid out in whole tiles: stride * height is
+// not its allocation size and can exceed the descriptor even when the frame is
+// complete, so tiled frames are validated against the plane size CEF reported.
+// Linear frames keep the historical stride * height check.
+static int64 WebNativeDmaBufRequiredBytes(const FWebNativeLinuxDmaBufFrame& Frame, const FIntPoint& ImageSize)
+{
+	const FWebNativeLinuxDmaBufPlane& Plane = Frame.Planes[0];
+	const int64 PlaneBytes = static_cast<int64>(Plane.Size);
+	// Trust the plane size CEF reported for tiled buffers: their stride*height is
+	// not the allocation size. Fall back to the row math if the plane has none.
+	if (Frame.Modifier != 0 && PlaneBytes > 0)
+	{
+		return PlaneBytes;
+	}
+	return FMath::Max<int64>(PlaneBytes,
+		static_cast<int64>(Plane.Stride) * static_cast<int64>(ImageSize.Y));
+}
+
+// Length to map/read for one frame: what the coded-size image needs, clamped
+// to the descriptor's real size so a read can never cross into unmapped pages
+// (that is what produced the "Bus error" SIGBUS). lseek() is authoritative.
+static int32 WebNativeDmaBufMapBytes(const FWebNativeLinuxDmaBufPlane& Plane, int64 RequiredBytes, int64 ActualBytes)
+{
+	int64 MapBytes = FMath::Max<int64>(RequiredBytes, static_cast<int64>(Plane.Size));
+	if (ActualBytes > 0 && ActualBytes < MapBytes)
+	{
+		MapBytes = ActualBytes;
+	}
+	if (MapBytes <= 0)
+	{
+		return 0;
+	}
+	return static_cast<int32>(FMath::Min<int64>(MapBytes, static_cast<int64>(0x7fffffff)));
+}
+
 bool FWebNativeBrowserRHIHelper::ImportDmaBufSharedImage(const FWebNativeLinuxDmaBufFrame& Frame, const FIntPoint& ImageSize, VkImage& OutImage, VkDeviceMemory& OutMemory)
 {
 	if (!bVulkanInitialized || Frame.Planes.IsEmpty())
@@ -641,6 +719,9 @@ bool FWebNativeBrowserRHIHelper::ImportDmaBufSharedImage(const FWebNativeLinuxDm
 		return false;
 	}
 
+	// Create the image at CEF's coded size, never at the UE window size.
+	const FIntPoint CodedSize = WebNativeResolveDmaBufImageSize(Frame, ImageSize);
+
 	VkMemoryFdPropertiesKHR FdProps = {};
 	FdProps.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
 	FdProps.memoryTypeBits = 0xFFFFFFFFu;
@@ -659,11 +740,25 @@ bool FWebNativeBrowserRHIHelper::ImportDmaBufSharedImage(const FWebNativeLinuxDm
 	}
 
 	const uint32 BytesPerPixel = 4u;
-	const uint32 VkImageWidth = static_cast<uint32>(Plane.Stride / BytesPerPixel);
-	if (VkImageWidth * BytesPerPixel != static_cast<uint32>(Plane.Stride) || VkImageWidth == 0)
+	// Tiled (non-linear) buffers: the pixel width cannot be derived from the
+	// stride (NVIDIA block-linear puts whole tiles on each row), so trust the
+	// logical image size reported by CEF.
+	const bool bTiled = (Frame.Modifier != 0);
+	uint32 VkImageWidth = static_cast<uint32>(CodedSize.X);
+	if (!bTiled)
 	{
-		UE_LOG(LogWebNative, Error, TEXT("WebNativeBrowser: DMA-BUF stride %d is not a multiple of %u bytes per pixel."),
-			Plane.Stride, BytesPerPixel);
+		VkImageWidth = static_cast<uint32>(Plane.Stride / BytesPerPixel);
+		if (VkImageWidth * BytesPerPixel != static_cast<uint32>(Plane.Stride) || VkImageWidth == 0)
+		{
+			UE_LOG(LogWebNative, Error, TEXT("WebNativeBrowser: DMA-BUF stride %d is not a multiple of %u bytes per pixel."),
+				Plane.Stride, BytesPerPixel);
+			close(DuplicatedFd);
+			return false;
+		}
+	}
+	else if (VkImageWidth == 0)
+	{
+		UE_LOG(LogWebNative, Error, TEXT("WebNativeBrowser: tiled DMA-BUF has no usable image width."));
 		close(DuplicatedFd);
 		return false;
 	}
@@ -672,11 +767,11 @@ bool FWebNativeBrowserRHIHelper::ImportDmaBufSharedImage(const FWebNativeLinuxDm
 	ImageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
 	ImageInfo.imageType = VK_IMAGE_TYPE_2D;
 	ImageInfo.format = Frame.bBGRA ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
-	ImageInfo.extent = { VkImageWidth, static_cast<uint32_t>(ImageSize.Y), 1 };
+	ImageInfo.extent = { VkImageWidth, static_cast<uint32_t>(CodedSize.Y), 1 };
 	ImageInfo.mipLevels = 1;
 	ImageInfo.arrayLayers = 1;
 	ImageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
-	ImageInfo.tiling = VK_IMAGE_TILING_LINEAR;
+	ImageInfo.tiling = bTiled ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_LINEAR;
 	ImageInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 	ImageInfo.initialLayout = VK_IMAGE_LAYOUT_GENERAL;
 	ImageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -686,7 +781,32 @@ bool FWebNativeBrowserRHIHelper::ImportDmaBufSharedImage(const FWebNativeLinuxDm
 	VkExternalMemoryImageCreateInfo ExternalImageInfo = {};
 	ExternalImageInfo.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
 	ExternalImageInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-	ImageInfo.pNext = &ExternalImageInfo;
+
+	// NVIDIA hands us block-linear GBM buffers (modifier 0x300000000606014).
+	// Importing them requires VK_EXT_image_drm_format_modifier with the exact
+	// plane layout GBM produced; a LINEAR import silently yields an empty image.
+	VkImageDrmFormatModifierExplicitCreateInfoEXT ModifierInfo = {};
+	VkSubresourceLayout ModifierPlaneLayout = {};
+	if (bTiled)
+	{
+		ModifierPlaneLayout.offset = 0;
+		ModifierPlaneLayout.size = static_cast<VkDeviceSize>(Plane.Stride) * static_cast<VkDeviceSize>(CodedSize.Y);
+		ModifierPlaneLayout.rowPitch = static_cast<VkDeviceSize>(Plane.Stride);
+		ModifierPlaneLayout.arrayPitch = 0;
+		ModifierPlaneLayout.depthPitch = 0;
+
+		ModifierInfo.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
+		ModifierInfo.drmFormatModifier = Frame.Modifier;
+		ModifierInfo.drmFormatModifierPlaneCount = 1;
+		ModifierInfo.pPlaneLayouts = &ModifierPlaneLayout;
+		ModifierInfo.pNext = &ExternalImageInfo;
+
+		ImageInfo.pNext = &ModifierInfo;
+	}
+	else
+	{
+		ImageInfo.pNext = &ExternalImageInfo;
+	}
 
 	VkResult ImageCreateResult = vkCreateImage(VulkanDevice, &ImageInfo, nullptr, &OutImage);
 	if (ImageCreateResult != VK_SUCCESS)
@@ -778,6 +898,13 @@ bool FWebNativeBrowserRHIHelper::ImportDmaBufSharedImage(const FWebNativeLinuxDm
 			return false;
 		}
 	}
+
+	// The driver keeps its own reference to the dma-buf once the memory has been
+	// imported (dma_buf_get). Our duplicated descriptor must be closed here,
+	// otherwise every imported frame leaks one fd - fatal once the tiled path
+	// imports one buffer per frame.
+	close(DuplicatedFd);
+	DuplicatedFd = -1;
 
 	if (vkBindImageMemory(VulkanDevice, OutImage, OutMemory, 0) != VK_SUCCESS)
 	{
@@ -1973,6 +2100,657 @@ bool FWebNativeBrowserRHIHelper::CopyDmaBufToTexture(
 	return true;
 }
 
+// =============================================================================
+// Tiled (DRM format modifier) dma-buf support
+//
+// NVIDIA hands us block-linear GBM buffers (modifier 0x300000000606014). Their
+// content cannot be read row-by-row on the CPU - that is exactly why the old
+// "mmap + memcpy" upload produced a grey image. The only way to get such a
+// frame into the persistent Slate texture is a GPU copy on UE's graphics queue.
+//
+// The copy is recorded into one of our own command buffers and executed through
+// RHI (WebNativeRHICompat::RunOnVulkanGraphicsQueue with bWaitForSubmission),
+// i.e. exactly the same discipline EnsureDmaBufAcquireBarrier already uses.
+// We deliberately avoid two patterns that broke earlier attempts:
+//   * wrapping the imported VkImage with RHICreateTexture2DFromResource on a
+//     non-render thread -> RHI "Missed N Commands" assert + SIGSEGV;
+//   * a bare vkQueueSubmit on UE's VkQueue -> destroys UE's command counting.
+// =============================================================================
+
+/** Small statistics helper used by the diagnostics readback below. */
+static void WebNativeSampleMappedBytes(
+	const void* MappedPtr, VkDeviceSize Size,
+	int32& OutSamples, int32& OutNonZero, int32& OutAvg, int32& OutMax)
+{
+	OutSamples = 0;
+	OutNonZero = 0;
+	OutAvg = 0;
+	OutMax = 0;
+
+	const uint8* Bytes = static_cast<const uint8*>(MappedPtr);
+	if (!Bytes || Size == 0)
+	{
+		return;
+	}
+
+	const VkDeviceSize Step = FMath::Max<VkDeviceSize>(1, Size / 4096ull);
+	uint64 Sum = 0;
+	for (VkDeviceSize Offset = 0; Offset < Size; Offset += Step)
+	{
+		const uint8 Value = Bytes[Offset];
+		Sum += Value;
+		++OutSamples;
+		OutNonZero += (Value != 0) ? 1 : 0;
+		OutMax = FMath::Max<int32>(OutMax, static_cast<int32>(Value));
+	}
+
+	OutAvg = (OutSamples > 0) ? static_cast<int32>(Sum / static_cast<uint64>(OutSamples)) : 0;
+}
+
+// ── Tiled copies in flight ──────────────────────────────────────────────────
+// The copy is submitted without waiting (blocking CEF's thread starves its
+// message pump); the imported image is retired once the fence signals. Polling
+// only - no vkWaitForFences on any hot path.
+struct FWebNativeTiledCopyInFlight
+{
+	VkFence Fence = VK_NULL_HANDLE;
+	VkCommandBuffer CmdBuf = VK_NULL_HANDLE;
+	VkImage Image = VK_NULL_HANDLE;
+	VkDeviceMemory Memory = VK_NULL_HANDLE;
+	FTextureRHIRef DstRef;
+	void* DstMappedPtr = nullptr;
+	VkDeviceSize DstMappedSize = 0;
+	FIntPoint ContentSize = FIntPoint::ZeroValue;
+	double SubmitSeconds = 0.0;
+	int32 Serial = 0;
+};
+
+static FCriticalSection GTiledCopyLock;
+static TArray<FWebNativeTiledCopyInFlight*> GTiledCopiesInFlight;
+static int32 GTiledCopySerial = 0;
+
+// Hard bound on the in-flight queue. Reaching it is a backlog signal (frames
+// arrive faster than fences retire), never a reason to destroy an object the
+// GPU may still be executing: the submit is simply dropped before it creates
+// anything, and the caller's failure streak drives the CPU fallback.
+static constexpr int32 GTiledCopiesInFlightMax = 8;
+
+void FWebNativeBrowserRHIHelper::DestroyTiledCopyInFlight(FWebNativeTiledCopyInFlight* Entry)
+{
+	if (!Entry)
+	{
+		return;
+	}
+
+	// FreeVulkanCommandBuffer already no-ops when the pool is gone, so a late
+	// drain can never hand an old command buffer to a recreated pool.
+	FreeVulkanCommandBuffer(Entry->CmdBuf);
+	if (VulkanDevice != VK_NULL_HANDLE)
+	{
+		if (Entry->Fence != VK_NULL_HANDLE)
+		{
+			vkDestroyFence(VulkanDevice, Entry->Fence, nullptr);
+		}
+		if (Entry->Image != VK_NULL_HANDLE)
+		{
+			vkDestroyImage(VulkanDevice, Entry->Image, nullptr);
+		}
+		if (Entry->Memory != VK_NULL_HANDLE)
+		{
+			vkFreeMemory(VulkanDevice, Entry->Memory, nullptr);
+		}
+	}
+	Entry->DstRef.SafeRelease();
+	delete Entry;
+}
+
+void FWebNativeBrowserRHIHelper::DrainTiledCopiesInFlight()
+{
+	TArray<FWebNativeTiledCopyInFlight*> Pending;
+	{
+		FScopeLock Lock(&GTiledCopyLock);
+		if (GTiledCopiesInFlight.Num() == 0)
+		{
+			return;
+		}
+		Pending = MoveTemp(GTiledCopiesInFlight);
+		GTiledCopiesInFlight.Reset();
+	}
+
+	UE_LOG(LogWebNative, Display,
+		TEXT("WebNativeBrowser: draining %d in-flight tiled copies at teardown."),
+		Pending.Num());
+
+	for (FWebNativeTiledCopyInFlight* Entry : Pending)
+	{
+		// Both call sites run after vkDeviceWaitIdle, so every fence has
+		// signalled and these resources are safe to destroy.
+		DestroyTiledCopyInFlight(Entry);
+	}
+}
+
+bool FWebNativeBrowserRHIHelper::ProbeDmaBufImport(const FWebNativeLinuxDmaBufFrame& Frame, const FIntPoint& ImageSize)
+{
+	if (!bVulkanInitialized || Frame.Planes.IsEmpty())
+	{
+		return false;
+	}
+
+	VkImage ProbedImage = VK_NULL_HANDLE;
+	VkDeviceMemory ProbedMemory = VK_NULL_HANDLE;
+	const bool bImported = ImportDmaBufSharedImage(Frame, ImageSize, ProbedImage, ProbedMemory);
+
+	if (bImported)
+	{
+		ReleaseDmaBufSharedImage(ProbedImage, ProbedMemory);
+	}
+
+	return bImported;
+}
+
+bool FWebNativeBrowserRHIHelper::IsDmaBufFrameEmpty(const FWebNativeLinuxDmaBufFrame& Frame, const FIntPoint& ContentSize)
+{
+	if (Frame.Planes.IsEmpty())
+	{
+		return true;
+	}
+
+	const FWebNativeLinuxDmaBufPlane& Plane = Frame.Planes[0];
+	if (Plane.FileDescriptor < 0 || Plane.Size <= 0)
+	{
+		return false;
+	}
+
+	// Sampling is layout agnostic on purpose: a tiled buffer cannot be read
+	// row-by-row, but "every sampled byte is zero" is still a reliable sign that
+	// Chromium delivered an unpopulated (empty) frame, whatever the tiling is.
+	// Never map beyond the real buffer size or a read would SIGBUS.
+	// The image size comes from the frame's coded_size, not from the UE window.
+	const FIntPoint ImageSize = WebNativeResolveDmaBufImageSize(Frame, ContentSize);
+	off_t BufSize = lseek(Plane.FileDescriptor, 0, SEEK_END);
+	lseek(Plane.FileDescriptor, 0, SEEK_SET);
+	const int64 NeededBytes = WebNativeDmaBufRequiredBytes(Frame, ImageSize);
+	if (BufSize > 0 && static_cast<int64>(BufSize) < NeededBytes)
+	{
+		// Stale / recycled descriptor (seen for the first frames after a resize):
+		// the sample would describe a different object, so report "not empty" and
+		// let the GPU path decide.
+		static int32 ShortFdProbeCount = 0;
+		if ((++ShortFdProbeCount) % 60 == 1)
+		{
+			UE_LOG(LogWebNative, Verbose,
+				TEXT("WebNativeBrowser: IsDmaBufFrameEmpty skipped, descriptor too small (%lld < %lld bytes, %dx%d tiled=%d)."),
+				static_cast<long long>(BufSize), static_cast<long long>(NeededBytes),
+				ImageSize.X, ImageSize.Y, Frame.Modifier != 0 ? 1 : 0);
+		}
+		return false;
+	}
+
+	const int32 MapSize = WebNativeDmaBufMapBytes(Plane, NeededBytes, static_cast<int64>(BufSize));
+	if (MapSize <= 0)
+	{
+		return false;
+	}
+
+	void* MappedPtr = mmap(nullptr, MapSize, PROT_READ, MAP_SHARED, Plane.FileDescriptor, Plane.Offset);
+	if (MappedPtr == MAP_FAILED)
+	{
+		static int32 EmptyProbeMmapFailCount = 0;
+		if ((++EmptyProbeMmapFailCount) % 60 == 1)
+		{
+			UE_LOG(LogWebNative, Verbose, TEXT("WebNativeBrowser: IsDmaBufFrameEmpty mmap failed (fd=%d, size=%d, errno=%d)."),
+				Plane.FileDescriptor, Plane.Size, errno);
+		}
+		// Cannot prove emptiness - assume the frame carries content so the GPU
+		// path still gets a chance instead of degrading for the wrong reason.
+		return false;
+	}
+
+#if WN_HAVE_DMABUF_IOCTL_SYNC
+	// No implicit fence on NVIDIA: start a CPU read section before touching the
+	// mapping, otherwise the sample can legitimately come back all zero.
+	struct dma_buf_sync SyncStart = {};
+	SyncStart.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
+	const bool bSyncStarted = (ioctl(Plane.FileDescriptor, DMA_BUF_IOCTL_SYNC, &SyncStart) == 0);
+#else
+	const bool bSyncStarted = false;
+#endif
+
+	int32 NumSamples = 0;
+	int32 NumNonZero = 0;
+	int32 AvgByte = 0;
+	int32 MaxByte = 0;
+	WebNativeSampleMappedBytes(MappedPtr, static_cast<VkDeviceSize>(MapSize), NumSamples, NumNonZero, AvgByte, MaxByte);
+
+#if WN_HAVE_DMABUF_IOCTL_SYNC
+	if (bSyncStarted)
+	{
+		struct dma_buf_sync SyncEnd = {};
+		SyncEnd.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+		ioctl(Plane.FileDescriptor, DMA_BUF_IOCTL_SYNC, &SyncEnd);
+	}
+#endif
+	munmap(MappedPtr, MapSize);
+
+	static int32 FrameProbeLogCount = 0;
+	++FrameProbeLogCount;
+	// First frame plus every 300th: enough to confirm the stream is alive
+	// without writing one line per delivered frame in production.
+	if (FrameProbeLogCount == 1 || (FrameProbeLogCount % 300) == 0)
+	{
+		UE_LOG(LogWebNative, Display,
+			TEXT("[WNB][FRAMEPROBE] dma-buf %dx%d modifier=0x%llx bytes=%d sync=%d samples=%d nonzero=%d avg=%d max=%d => %s"),
+			ImageSize.X, ImageSize.Y,
+			static_cast<unsigned long long>(Frame.Modifier),
+			MapSize, bSyncStarted ? 1 : 0,
+			NumSamples, NumNonZero, AvgByte, MaxByte,
+			(NumNonZero == 0) ? TEXT("EMPTY") : TEXT("HAS CONTENT"));
+	}
+
+	return NumNonZero == 0;
+}
+
+bool FWebNativeBrowserRHIHelper::CopyTiledDmaBufToTexture(
+	const FWebNativeLinuxDmaBufFrame& Frame,
+	FSlateTexture2DRHIRef* DestTexture,
+	const FIntPoint& ContentSize)
+{
+	if (!bVulkanInitialized || !DestTexture || !DestTexture->IsValid())
+	{
+		return false;
+	}
+
+	if (ContentSize.X <= 0 || ContentSize.Y <= 0)
+	{
+		return false;
+	}
+
+	if (Frame.Planes.IsEmpty() || Frame.Planes[0].FileDescriptor < 0)
+	{
+		return false;
+	}
+
+	// Linear frames are cheaper through the existing CPU upload path; only the
+	// tiled ones need this GPU copy.
+	if (Frame.Modifier == 0)
+	{
+		return false;
+	}
+
+	// Retire copies whose fence already signalled (poll only, no waits).
+	{
+		TArray<FWebNativeTiledCopyInFlight*> Retired;
+		{
+			FScopeLock Lock(&GTiledCopyLock);
+			const double NowSeconds = FPlatformTime::Seconds();
+			for (int32 Index = GTiledCopiesInFlight.Num() - 1; Index >= 0; --Index)
+			{
+				FWebNativeTiledCopyInFlight* Entry = GTiledCopiesInFlight[Index];
+				if (!Entry)
+				{
+					GTiledCopiesInFlight.RemoveAtSwap(Index);
+					continue;
+				}
+
+				bool bDone = false;
+				if (Entry->Fence != VK_NULL_HANDLE)
+				{
+					const VkResult Status = vkGetFenceStatus(VulkanDevice, Entry->Fence);
+					bDone = (Status == VK_SUCCESS)
+						|| (Status != VK_NOT_READY)          // broken fence: recycle
+						|| ((NowSeconds - Entry->SubmitSeconds) > 5.0); // stuck fence: recycle
+				}
+				else
+				{
+					bDone = true;
+				}
+
+				if (bDone)
+				{
+					Retired.Add(Entry);
+					GTiledCopiesInFlight.RemoveAtSwap(Index);
+				}
+			}
+		}
+
+		for (FWebNativeTiledCopyInFlight* Entry : Retired)
+		{
+			if (!Entry)
+			{
+				continue;
+			}
+
+			// Completion breadcrumb only: the destination is HOST_VISIBLE and
+			// HOST_COHERENT, so the copy is verified from the next Slate frame.
+			// Sampling the mapping on every retired copy was diagnostic overhead.
+			if (Entry->Serial == 1 || (Entry->Serial % 300) == 0)
+			{
+				UE_LOG(LogWebNative, Display,
+					TEXT("[WNB][TILEDCOPY] #%d %dx%d done"),
+					Entry->Serial, Entry->ContentSize.X, Entry->ContentSize.Y);
+			}
+
+			// Single place that releases a tiled in-flight entry, so the poll
+			// path, the overflow guard and the teardown drain cannot drift apart.
+			DestroyTiledCopyInFlight(Entry);
+		}
+	}
+
+	// Capacity gate, and it must come *before* anything is imported, allocated
+	// or submitted: a full queue then costs nothing but one dropped frame (the
+	// caller's failure streak drives the CPU fallback). The old code evicted the
+	// oldest entry here without checking its fence, which could destroy a
+	// command buffer / image the GPU was still executing.
+	{
+		FScopeLock Lock(&GTiledCopyLock);
+		if (GTiledCopiesInFlight.Num() >= GTiledCopiesInFlightMax)
+		{
+			static int32 CapDropCount = 0;
+			if ((++CapDropCount) % 60 == 1)
+			{
+				UE_LOG(LogWebNative, Warning,
+					TEXT("WebNativeBrowser: tiled copy queue full (%d in flight), dropping this frame."),
+					GTiledCopiesInFlight.Num());
+			}
+			return false;
+		}
+	}
+
+	// vkCmdCopyImage requires source and destination images to share a format.
+	// The persistent Slate texture is always B8G8R8A8, so an RGBA frame has to
+	// keep using the (already working) CPU path.
+	if (!Frame.bBGRA)
+	{
+		static bool bLoggedFormatFallback = false;
+		if (!bLoggedFormatFallback)
+		{
+			bLoggedFormatFallback = true;
+			UE_LOG(LogWebNative, Warning,
+				TEXT("WebNativeBrowser: tiled dma-buf is RGBA, GPU copy expects BGRA - falling back to CPU upload."));
+		}
+		return false;
+	}
+
+	// CEF's coded_size decides the image extent and every byte-count check below;
+	// ContentSize (which the caller may derive from the UE view) is only a
+	// fallback when the frame does not report a size.
+	const FIntPoint ImageSize = WebNativeResolveDmaBufImageSize(Frame, ContentSize);
+	if (ImageSize.X <= 0 || ImageSize.Y <= 0)
+	{
+		return false;
+	}
+
+	// Reject stale / recycled descriptors (first frames after a resize can carry
+	// an fd that no longer covers the plane) before anything touches them.
+	{
+		const FWebNativeLinuxDmaBufPlane& Plane = Frame.Planes[0];
+		const int64 NeededBytes = WebNativeDmaBufRequiredBytes(Frame, ImageSize);
+		const off_t ActualBytes = lseek(Plane.FileDescriptor, 0, SEEK_END);
+		lseek(Plane.FileDescriptor, 0, SEEK_SET);
+		if (ActualBytes > 0 && static_cast<int64>(ActualBytes) < NeededBytes)
+		{
+			static int32 ShortFdCopyCount = 0;
+			if ((++ShortFdCopyCount) % 120 == 1)
+			{
+				UE_LOG(LogWebNative, Verbose,
+					TEXT("WebNativeBrowser: tiled DMA-BUF frame dropped, descriptor too small (%lld < %lld bytes, %dx%d tiled=%d)."),
+					static_cast<long long>(ActualBytes), static_cast<long long>(NeededBytes),
+					ImageSize.X, ImageSize.Y, Frame.Modifier != 0 ? 1 : 0);
+			}
+			return false;
+		}
+	}
+
+	// Destination VkImage: the HOST_VISIBLE linear image behind the persistent
+	// Slate texture. It was created with TRANSFER_DST usage, so it can receive a
+	// GPU copy.
+	FHostMappedTexture DestImage;
+	{
+		FScopeLock Lock(&HostMappedTexturesLock);
+		const FHostMappedTexture* Found = HostMappedTextures.Find(DestTexture);
+		if (!Found || Found->Image == VK_NULL_HANDLE || !Found->MappedPtr)
+		{
+			return false;
+		}
+		DestImage = *Found;
+	}
+
+	// Compare against the coded-size image, not the UE window: while CEF is at
+	// 1280x720 the Slate view may already be 1920x1080, and that must not make
+	// this perfectly copyable frame look "too small". A frame whose size does not
+	// match the persistent texture yet is skipped for this frame only; the UE
+	// layer recreates the texture at the coded size (once per size).
+	if (DestImage.Size != ImageSize)
+	{
+		static bool bLoggedSizeMismatch = false;
+		if (!bLoggedSizeMismatch)
+		{
+			bLoggedSizeMismatch = true;
+			UE_LOG(LogWebNative, Display,
+				TEXT("WebNativeBrowser: tiled DMA-BUF frame skipped, texture not resized yet (dst=%dx%d coded=%dx%d)."),
+				DestImage.Size.X, DestImage.Size.Y, ImageSize.X, ImageSize.Y);
+		}
+		return false;
+	}
+
+	VkImage SrcImage = VK_NULL_HANDLE;
+	VkDeviceMemory SrcMemory = VK_NULL_HANDLE;
+	if (!ImportDmaBufSharedImage(Frame, ImageSize, SrcImage, SrcMemory))
+	{
+		static int32 ImportFailCount = 0;
+		if ((++ImportFailCount) % 30 == 1)
+		{
+			UE_LOG(LogWebNative, Warning,
+				TEXT("WebNativeBrowser: tiled DMA-BUF import failed (count=%d, modifier=0x%llx, %dx%d)."),
+				ImportFailCount, static_cast<unsigned long long>(Frame.Modifier), ImageSize.X, ImageSize.Y);
+		}
+		return false;
+	}
+
+	IVulkanDynamicRHI* VulkanRHI = static_cast<IVulkanDynamicRHI*>(GDynamicRHI);
+	if (!VulkanRHI)
+	{
+		ReleaseDmaBufSharedImage(SrcImage, SrcMemory);
+		return false;
+	}
+
+	VkCommandBuffer CmdBuf = VK_NULL_HANDLE;
+	if (!AllocateVulkanCommandBuffer(CmdBuf))
+	{
+		ReleaseDmaBufSharedImage(SrcImage, SrcMemory);
+		return false;
+	}
+
+	VkCommandBufferBeginInfo BeginInfo = {};
+	BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+
+	if (vkBeginCommandBuffer(CmdBuf, &BeginInfo) != VK_SUCCESS)
+	{
+		FreeVulkanCommandBuffer(CmdBuf);
+		ReleaseDmaBufSharedImage(SrcImage, SrcMemory);
+		return false;
+	}
+
+	const VkImageSubresourceRange FullRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+
+	// 1) Acquire: the buffer was written by CEF's GPU process (a foreign queue
+	//    family), so the writes have to be made visible to us first. Same
+	//    primitive as EnsureDmaBufAcquireBarrier.
+	VkImageMemoryBarrier AcquireBarrier = {};
+	AcquireBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	AcquireBarrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+	AcquireBarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	AcquireBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+	AcquireBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+	AcquireBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+	AcquireBarrier.dstQueueFamilyIndex = VulkanQueueFamilyIndex;
+	AcquireBarrier.image = SrcImage;
+	AcquireBarrier.subresourceRange = FullRange;
+
+	// 2) Source layout: GENERAL (the layout ImportDmaBufSharedImage creates the
+	//    image with) -> TRANSFER_SRC_OPTIMAL.
+	VkImageMemoryBarrier SrcToTransfer = {};
+	SrcToTransfer.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	SrcToTransfer.srcAccessMask = 0;
+	SrcToTransfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	SrcToTransfer.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+	SrcToTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	SrcToTransfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	SrcToTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	SrcToTransfer.image = SrcImage;
+	SrcToTransfer.subresourceRange = FullRange;
+
+	// 3) Destination layout: the persistent HOST_VISIBLE image is sampled by
+	//    Slate (claimed SHADER_READ_ONLY by RHI, actually GENERAL), so restore
+	//    GENERAL afterwards - that keeps RHI's bookkeeping unchanged.
+	VkImageMemoryBarrier DstToTransfer = {};
+	DstToTransfer.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	DstToTransfer.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+	DstToTransfer.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	DstToTransfer.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+	DstToTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	DstToTransfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	DstToTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	DstToTransfer.image = DestImage.Image;
+	DstToTransfer.subresourceRange = FullRange;
+
+	VkImageMemoryBarrier DstFromTransfer = DstToTransfer;
+	DstFromTransfer.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	DstFromTransfer.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+	DstFromTransfer.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	DstFromTransfer.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+
+	vkCmdPipelineBarrier(CmdBuf,
+		VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		0, 0, nullptr, 0, nullptr, 1, &AcquireBarrier);
+
+	vkCmdPipelineBarrier(CmdBuf,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		0, 0, nullptr, 0, nullptr, 1, &SrcToTransfer);
+
+	vkCmdPipelineBarrier(CmdBuf,
+		VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		0, 0, nullptr, 0, nullptr, 1, &DstToTransfer);
+
+	VkImageCopy CopyRegion = {};
+	CopyRegion.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+	CopyRegion.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+	CopyRegion.srcOffset = { 0, 0, 0 };
+	CopyRegion.dstOffset = { 0, 0, 0 };
+	CopyRegion.extent = {
+		static_cast<uint32_t>(ImageSize.X),
+		static_cast<uint32_t>(ImageSize.Y),
+		1u };
+
+	vkCmdCopyImage(CmdBuf,
+		SrcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		DestImage.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		1, &CopyRegion);
+
+	vkCmdPipelineBarrier(CmdBuf,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+		0, 0, nullptr, 0, nullptr, 1, &DstFromTransfer);
+
+	if (vkEndCommandBuffer(CmdBuf) != VK_SUCCESS)
+	{
+		FreeVulkanCommandBuffer(CmdBuf);
+		ReleaseDmaBufSharedImage(SrcImage, SrcMemory);
+		return false;
+	}
+
+	// Submit through RHI (never a bare vkQueueSubmit on UE's queue) and DO NOT
+	// wait: this runs on CEF's thread and blocking it starves CEF's message pump,
+	// so the imported image is retired later, once its fence signals.
+	// Retirement is polled (never waited) at the top of the next call.
+	VkFence CopyFence = VK_NULL_HANDLE;
+	{
+		VkFenceCreateInfo FenceInfo = {};
+		FenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+		if (vkCreateFence(VulkanDevice, &FenceInfo, nullptr, &CopyFence) != VK_SUCCESS)
+		{
+			FreeVulkanCommandBuffer(CmdBuf);
+			ReleaseDmaBufSharedImage(SrcImage, SrcMemory);
+			return false;
+		}
+	}
+
+	WebNativeRHICompat::RunOnVulkanGraphicsQueue(VulkanRHI,
+		[CmdBuf, Fence = CopyFence](VkQueue Queue)
+		{
+			if (Queue == VK_NULL_HANDLE)
+			{
+				return;
+			}
+
+			VkSubmitInfo SubmitInfo = {};
+			SubmitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+			SubmitInfo.commandBufferCount = 1;
+			SubmitInfo.pCommandBuffers = &CmdBuf;
+
+			if (vkQueueSubmit(Queue, 1, &SubmitInfo, Fence) != VK_SUCCESS)
+			{
+				static bool bLoggedSubmitFailure = false;
+				if (!bLoggedSubmitFailure)
+				{
+					bLoggedSubmitFailure = true;
+					UE_LOG(LogWebNative, Error, TEXT("WebNativeBrowser: tiled DMA-BUF copy submit failed."));
+				}
+			}
+		},
+		false);
+
+	FWebNativeTiledCopyInFlight* InFlight = new FWebNativeTiledCopyInFlight();
+	InFlight->Fence = CopyFence;
+	InFlight->CmdBuf = CmdBuf;
+	InFlight->Image = SrcImage;
+	InFlight->Memory = SrcMemory;
+	InFlight->DstRef = DestTexture->GetRHIRef();
+	InFlight->DstMappedPtr = DestImage.MappedPtr;
+	InFlight->DstMappedSize = DestImage.MappedSize;
+	InFlight->ContentSize = ImageSize;
+	InFlight->SubmitSeconds = FPlatformTime::Seconds();
+	InFlight->Serial = ++GTiledCopySerial;
+
+	bool bQueueFullAfterSubmit = false;
+	{
+		FScopeLock Lock(&GTiledCopyLock);
+		if (GTiledCopiesInFlight.Num() >= GTiledCopiesInFlightMax)
+		{
+			// The capacity gate above runs before anything is created, so getting
+			// here means another producer enqueued in between. Never evict a
+			// possibly-executing entry (that was the old unbounded-destroy bug):
+			// bound-wait on OUR OWN fence and release only our own resources.
+			bQueueFullAfterSubmit = true;
+		}
+		else
+		{
+			GTiledCopiesInFlight.Add(InFlight);
+		}
+	}
+
+	if (bQueueFullAfterSubmit)
+	{
+		if (CopyFence != VK_NULL_HANDLE)
+		{
+			// Same bounded wait the older async cleanup queue uses on overflow;
+			// the entry was submitted, so it must be retired, not leaked.
+			vkWaitForFences(VulkanDevice, 1, &CopyFence, VK_TRUE, 100000000ULL);
+		}
+		static int32 OverflowDropCount = 0;
+		if ((++OverflowDropCount) % 60 == 1)
+		{
+			UE_LOG(LogWebNative, Warning,
+				TEXT("WebNativeBrowser: tiled copy queue filled after submit (%d in flight), dropping this frame."),
+				GTiledCopiesInFlightMax);
+		}
+		DestroyTiledCopyInFlight(InFlight);
+		return false;
+	}
+
+	return true;
+}
+
 bool FWebNativeBrowserRHIHelper::CreateHostVisibleTexture(const FIntPoint& TextureSize, FSlateTexture2DRHIRef*& OutTexture)
 {
 	OutTexture = nullptr;
@@ -2189,12 +2967,29 @@ bool FWebNativeBrowserRHIHelper::UploadDmaBufToHostImage(
 	FSlateTexture2DRHIRef* DestTexture,
 	const FIntPoint& ContentSize)
 {
-	if (!bVulkanInitialized || !DestTexture || ContentSize.X <= 0 || ContentSize.Y <= 0)
+	if (!bVulkanInitialized || !DestTexture)
 	{
 		return false;
 	}
 
 	if (Frame.Planes.IsEmpty() || Frame.Planes[0].FileDescriptor < 0)
+	{
+		return false;
+	}
+
+	// CEF's coded_size decides the copied extent and the mapped length. The UE
+	// window/view size is only used when the frame reports no size at all.
+	const FIntPoint ImageSize = WebNativeResolveDmaBufImageSize(Frame, ContentSize);
+	if (ImageSize.X <= 0 || ImageSize.Y <= 0)
+	{
+		return false;
+	}
+
+	// CPU 无法按行读取 tiled（block-linear）缓冲：这里按 stride 逐行拷贝会把
+	// tile 布局当成行优先，结果必然是花屏。tiled 帧只允许走 GPU 导入路径
+	// （CopyTiledDmaBufToTexture）；否则明确失败，让调用方的失败连击计数把
+	// 浏览器降级到 CEF 的 CPU OnPaint。
+	if (Frame.Modifier != 0)
 	{
 		return false;
 	}
@@ -2210,33 +3005,76 @@ bool FWebNativeBrowserRHIHelper::UploadDmaBufToHostImage(
 		return false;
 	}
 
+	// A frame whose coded size does not match the persistent texture yet is
+	// skipped for this frame only; the UE layer recreates the texture at the
+	// coded size (once per size) instead of rebuilding it every frame.
+	if (Entry->Size != ImageSize)
+	{
+		static bool bLoggedUploadSizeSkip = false;
+		if (!bLoggedUploadSizeSkip)
+		{
+			bLoggedUploadSizeSkip = true;
+			UE_LOG(LogWebNative, Display,
+				TEXT("WebNativeBrowser: DMA-BUF frame skipped, texture not resized yet (dst=%dx%d coded=%dx%d)."),
+				Entry->Size.X, Entry->Size.Y, ImageSize.X, ImageSize.Y);
+		}
+		return false;
+	}
+
 	const FWebNativeLinuxDmaBufPlane& Plane = Frame.Planes[0];
 
-	void* MappedPtr = mmap(nullptr, Plane.Size, PROT_READ, MAP_SHARED, Plane.FileDescriptor, Plane.Offset);
+	// Guard against stale / recycled descriptors: right after a resize CEF can
+	// hand over an fd that no longer covers the plane, and touching the mapping
+	// would raise SIGBUS (observed as "Bus error (core dumped)").
+	const int64 NeededBytes = WebNativeDmaBufRequiredBytes(Frame, ImageSize);
+	const off_t ActualBytes = lseek(Plane.FileDescriptor, 0, SEEK_END);
+	lseek(Plane.FileDescriptor, 0, SEEK_SET);
+	if (ActualBytes > 0 && static_cast<int64>(ActualBytes) < NeededBytes)
+	{
+		static int32 ShortFdCount = 0;
+		if ((++ShortFdCount) % 60 == 1)
+		{
+			UE_LOG(LogWebNative, Warning,
+				TEXT("WebNativeBrowser: DMA-BUF descriptor too small (%lld < %lld bytes, %dx%d, stride=%d, tiled=%d); dropping the frame."),
+				static_cast<long long>(ActualBytes), static_cast<long long>(NeededBytes),
+				ImageSize.X, ImageSize.Y, Plane.Stride, Frame.Modifier != 0 ? 1 : 0);
+		}
+		return false;
+	}
+
+	// Never map (or read) past the descriptor's real size - that is what used to
+	// raise SIGBUS when Plane.Size was trusted over lseek().
+	const int32 MapSize = WebNativeDmaBufMapBytes(Plane, NeededBytes, static_cast<int64>(ActualBytes));
+	if (MapSize <= 0)
+	{
+		return false;
+	}
+
+	void* MappedPtr = mmap(nullptr, MapSize, PROT_READ, MAP_SHARED, Plane.FileDescriptor, Plane.Offset);
 	if (MappedPtr == MAP_FAILED)
 	{
 		static int32 MmapFailCount = 0;
 		if ((++MmapFailCount) % 60 == 1)
 		{
 			UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: UploadDmaBufToHostImage mmap failed (fd=%d, size=%d, errno=%d)."),
-				Plane.FileDescriptor, Plane.Size, errno);
+				Plane.FileDescriptor, MapSize, errno);
 		}
 		return false;
 	}
 
 	const int32 BytesPerPixel = 4;
-	const int32 CopyRowBytes = ContentSize.X * BytesPerPixel;
+	const int32 CopyRowBytes = ImageSize.X * BytesPerPixel;
 	const uint8* SrcRow = static_cast<const uint8*>(MappedPtr);
 	uint8* DstRow = static_cast<uint8*>(Entry->MappedPtr);
 
 	if (static_cast<VkDeviceSize>(Plane.Stride) == Entry->RowPitch
 		&& CopyRowBytes == static_cast<int32>(Entry->RowPitch))
 	{
-		FMemory::Memcpy(DstRow, SrcRow, static_cast<SIZE_T>(Entry->RowPitch) * ContentSize.Y);
+		FMemory::Memcpy(DstRow, SrcRow, static_cast<SIZE_T>(Entry->RowPitch) * ImageSize.Y);
 	}
 	else
 	{
-		for (int32 Y = 0; Y < ContentSize.Y; ++Y)
+		for (int32 Y = 0; Y < ImageSize.Y; ++Y)
 		{
 			FMemory::Memcpy(DstRow, SrcRow, CopyRowBytes);
 			SrcRow += Plane.Stride;
@@ -2244,14 +3082,14 @@ bool FWebNativeBrowserRHIHelper::UploadDmaBufToHostImage(
 		}
 	}
 
-	munmap(MappedPtr, Plane.Size);
+	munmap(MappedPtr, MapSize);
 
 	static int32 UploadCount = 0;
 	if (++UploadCount <= 3)
 	{
 		UE_LOG(LogWebNative, Display,
 			TEXT("WebNativeBrowser: UploadDmaBufToHostImage #%d %dx%d (mmap+vkMapMemory, srcStride=%d, dstRowPitch=%llu)."),
-			UploadCount, ContentSize.X, ContentSize.Y, Plane.Stride,
+			UploadCount, ImageSize.X, ImageSize.Y, Plane.Stride,
 			static_cast<unsigned long long>(Entry->RowPitch));
 	}
 

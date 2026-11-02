@@ -21,6 +21,9 @@ Xiaorui19950401.
 
 Bilibili 视频教程：https://space.bilibili.com/3546688536971381
 
+deepseek key
+sk-e780b4d8837c49a5a260e432b7ce31aa
+
 qq账号
 3255821489
 qweasd112233.
@@ -34,7 +37,7 @@ https://github.com/starTechnology1994/uewebbrowser
 youtube教程地址
 
 
-
+Plasticity 
 
 出生地 徐州
 第一个宠物名称：大黄
@@ -96,8 +99,6 @@ WebNativeBrowser — UE5 高性能跨平台 Web Browser插件，拥有极致的�
 项目主页：https://github.com/starTechnology1994/uewebbrowser
 商务联系（授权 / 合作 / 技术支持）：startechnology1994@163.com
 ━━━━━━━━━━━━━━━━━━━━━━
- 
- 咱们不受这个委屈，他没有素质，咱们有有更好的选择，安利一个 UE5 插件 WebNativeBrowser，Web 页面直接当 UE 界面用，跨平台、高性能、JS 蓝图互通，数字孪生神器。 ​https://github.com/starTechnology1994/uewebbrowser
 
 
 跨平台 ：Windows、Linux x86_64、Linux ARM64 全平台产品级发布，Linux 最低支持 GLIBC 2.17。
@@ -107,5 +108,26 @@ WebNativeBrowser — UE5 高性能跨平台 Web Browser插件，拥有极致的�
 3D 交互 ：透明区域事件透传支持 UE 原生鼠标悬停/点击、3D Widget 自动曝光与色调映射矫正、Fcitx5/IBus 输入法完整支持。
 企业级多开与像素流送 ：原生支持 UE Pixel Streaming 像素流送结合使用；支持同一 UE 应用创建多个 Web 控件、同应用启动多个独立实例；多实例独立缓存/日志目录，云渲染/云游戏场景天然适配。
 
+
+https://github.com/starTechnology1994/uewebbrowser/releases/tag/v1.0.0  从这里下载你需要的版本插件，或者demo
+编辑器运行后 Saved/licenses/ 这个里面生成个机器码发我
+
+
+
+Very good performance and functionalityrecommended
+
+This is really impressive. It's different from the WebUI plugins in the store. The performance is really high, not at all lagging. It feels similar to native UMG and supports drag and drop, native UE event penetration. It doesn't affect development at all. Highly praised 🌟🌟🌟🌟🌟
+
+
+
+
+LiteModel · AI 是基于 CAD 内核的工业模型轻量化与交互展示平台（Win/Linux），覆盖导入、整理、修复、减面、合并到演示全流程，一人完成，显著降低制作成本。支持 STEP/STL/OBJ/GLB/IFC，具备装配层级管理、STEP PMI 保留、材质编辑与大模型渲染能力；AI 辅助生成优化方案，也可参考图片生成材质配色，经确认后应用。结合 AI 导览生成、热点交互、动画、音视频及本地中文配音，快速制作产品讲解与设备导览，通过链接分享客户，实现处理到展示一体化。
+[视频链接](https://www.bilibili.com/video/BV1hXHZ6BEE1)
+[GitHub 仓库](https://github.com/starTechnology1994/LiteModel-AI) 
+[联系我们（企业微信）](https://work.weixin.qq.com/ca/cawcdef9a4d05fef8c)· 
+
+
+NebulaRender 是基于 UE Pixel Streaming 源码级二次开发的企业级云渲染平台（Win/Linux 私有化离线部署），覆盖 UE 应用上传、版本管理、调度分发到浏览器访问全流程，应用只传一次、链接即发即用，显著降低三维应用的分发、安装与运维成本。兼容 UE 5.1–5.8，具备大文件断点续传、多版本一键激活回滚、带权限分享链接、节点缓存"秒开"能力；多台渲染服务器自动组网，按 CPU、内存、GPU、网络占用负载均衡调度，支持忙时排队、故障转移与横向扩容。提供协作共享与独占实例两种模式，可选中心媒体转发节省带宽；源码级插件修复了组合键、中文输入法与双向复制粘贴等浏览器输入难题。配套可视化管理后台、双角色权限、企业 SSO 与监控告警，支持人大金仓、国产操作系统与国产 GPU，可完全在纯内网离线运行，一套平台实现 UE 应用从打包上传到浏览器运营的云渲染一体化。
+[视频链接](https://www.bilibili.com/video/BV1babp6DEA1)
 
 
