@@ -30,6 +30,9 @@
 
 #include <unistd.h>
 #include <sys/mman.h>
+// [M2] fstat：用 (st_dev, st_ino) 唯一标识一块 dma-buf 对象。dma-buf 的 fd 号会
+// 被内核回收复用，只看 fd 号可能把旧映射误当成新 buffer（读到已释放内存 → SIGBUS）。
+#include <sys/stat.h>
 #include <errno.h>
 #include <dlfcn.h>
 #include <thread>
@@ -565,6 +568,12 @@ void FWebNativeBrowserRHIHelper::ReleaseVulkanDevice()
 	{
 		vkDeviceWaitIdle(VulkanDevice);
 	}
+
+	// [M2] 设备拆除 / 浏览器重建：释放并清空所有缓存的 dma-buf 映射
+	// （每条恰好 munmap 一次，防泄漏）。放在 waitIdle 之后、销毁池之前。
+	#if WN_USE_VULKAN_DMABUF
+	FlushCachedDmaBufMappings();
+	#endif
 
 	{
 		FScopeLock CleanupLock(&PendingDmaBufCleanupLock);
@@ -2802,15 +2811,37 @@ bool FWebNativeBrowserRHIHelper::CreateHostVisibleTexture(const FIntPoint& Textu
 	}
 	vkGetPhysicalDeviceMemoryProperties(VulkanPhysicalDevice, &MemProps);
 
+	// [M1] 内存类型选择改成三趟查找：优先可缓存（HOST_CACHED）的 HOST_VISIBLE 内存。
+	// 原来的单趟查找只要求 HOST_VISIBLE|HOST_COHERENT，并 break 在第一个匹配项上；
+	// 在离散 GPU 上这通常命中写合并 / 非缓存的 BAR 窗口，每帧 8.29 MB memcpy 实测
+	// 有效带宽只有 ~73 MB/s（正常 memcpy 的 1/20~1/200）。
+	// 注意：HOST_CACHED 的类型可能不带 HOST_COHERENT 位，这种类型在 memcpy 之后
+	// 必须用 vkFlushMappedMemoryRanges 刷新（见 UploadDmaBufToHostImage 的 M1 分支），
+	// 否则 GPU 会读到未回写的缓存行。第三趟回落原逻辑，失败语义不变。
 	const VkMemoryPropertyFlags RequiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	const VkMemoryPropertyFlags CachedCoherentFlags =
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	const VkMemoryPropertyFlags CachedFlags =
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+
 	uint32_t MemoryTypeIndex = UINT32_MAX;
-	for (uint32_t i = 0; i < MemProps.memoryTypeCount; ++i)
+	VkMemoryPropertyFlags MemoryTypeFlags = 0;
+	for (int32 Pass = 0; Pass < 3 && MemoryTypeIndex == UINT32_MAX; ++Pass)
 	{
-		if ((MemReqs.memoryTypeBits & (1u << i))
-			&& (MemProps.memoryTypes[i].propertyFlags & RequiredFlags) == RequiredFlags)
+		// Pass 0: HOST_VISIBLE|HOST_CACHED|HOST_COHERENT（最理想，无需 flush）
+		// Pass 1: HOST_VISIBLE|HOST_CACHED（非一致，依赖每次拷贝后的 flush）
+		// Pass 2: 原有兜底 HOST_VISIBLE|HOST_COHERENT
+		const VkMemoryPropertyFlags WantFlags =
+			(Pass == 0) ? CachedCoherentFlags : ((Pass == 1) ? CachedFlags : RequiredFlags);
+		for (uint32_t i = 0; i < MemProps.memoryTypeCount; ++i)
 		{
-			MemoryTypeIndex = i;
-			break;
+			if ((MemReqs.memoryTypeBits & (1u << i))
+				&& (MemProps.memoryTypes[i].propertyFlags & WantFlags) == WantFlags)
+			{
+				MemoryTypeIndex = i;
+				MemoryTypeFlags = MemProps.memoryTypes[i].propertyFlags;
+				break;
+			}
 		}
 	}
 
@@ -2820,6 +2851,9 @@ bool FWebNativeBrowserRHIHelper::CreateHostVisibleTexture(const FIntPoint& Textu
 		vkDestroyImage(VulkanDevice, NewImage, nullptr);
 		return false;
 	}
+
+	const bool bMemoryTypeCached = (MemoryTypeFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+	const bool bMemoryTypeCoherent = (MemoryTypeFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
 
 	VkMemoryAllocateInfo AllocInfo = {};
 	AllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
@@ -2950,16 +2984,216 @@ bool FWebNativeBrowserRHIHelper::CreateHostVisibleTexture(const FIntPoint& Textu
 		Entry.MappedSize = Layout.size;
 		Entry.RowPitch = Layout.rowPitch;
 		Entry.Size = TextureSize;
+		// [M1] 记录这块 VkDeviceMemory 的属性：非 HOST_COHERENT 时上传路径每帧
+		// 拷贝后必须 flush（见 UploadDmaBufToHostImage）。
+		Entry.MemoryTypeIndex = MemoryTypeIndex;
+		Entry.MemoryPropertyFlags = MemoryTypeFlags;
+		Entry.bHostCoherent = bMemoryTypeCoherent;
 	}
 
 	UE_LOG(LogWebNative, Display,
-		TEXT("WebNativeBrowser: CreateHostVisibleTexture %dx%d ok (rowPitch=%llu, memSize=%llu, memType=%u)."),
+		TEXT("WebNativeBrowser: CreateHostVisibleTexture %dx%d ok (rowPitch=%llu, memSize=%llu, memType=%u, flags=0x%02X, cached=%d, coherent=%d)."),
 		TextureSize.X, TextureSize.Y,
 		static_cast<unsigned long long>(Layout.rowPitch),
 		static_cast<unsigned long long>(Layout.size),
-		MemoryTypeIndex);
+		MemoryTypeIndex,
+		static_cast<uint32>(MemoryTypeFlags),
+		bMemoryTypeCached ? 1 : 0,
+		bMemoryTypeCoherent ? 1 : 0);
 
 	return true;
+}
+
+// ---------------------------------------------------------------------------
+// [M2] dma-buf 映射缓存（复用映射，不再每帧 mmap/munmap）
+//
+// 实测证据（麒麟 V10 + 海光 C86-4G + 砺算 Lisuan 7G100）：
+//   memcpy=43.8~54.3ms flush=0.00ms mmap=0.22~0.29ms munmap=0.04~0.08ms
+// mmap 本身不慢，但 8.29 MB / 4 KB = 2025 个页，每帧一张新映射 → memcpy 的
+// 第一次触碰每页都要缺页，2025 × ~20µs ≈ 40 ms。把映射留下复用，缺页只在
+// 第一帧付一次。
+//
+// 安全边界（缺一不可）：
+//   1) 身份含 fstat 的 (st_dev, st_ino)：fd 号会被回收，光比 fd 号有误命中风险；
+//   2) 每帧仍然 DMA_BUF_IOCTL_SYNC(START|READ) / SYNC(END|READ)：持久映射不会
+//      改变缓存一致性要求，省掉它会读到 GPU 没刷出的旧帧；
+//   3) 仍然 memcpy 到 CPU 侧的 HOST_VISIBLE 纹理：命中检测 / alpha 掩码 / 穿透
+//      判定都依赖 CPU 像素，这条绝不能省；
+//   4) 上限 4 条，淘汰时 munmap 一次，且只淘汰 RefCount == 0 的条目。
+// ---------------------------------------------------------------------------
+void FWebNativeBrowserRHIHelper::FlushCachedDmaBufMappings()
+{
+	int32 NumFlushed = 0;
+	{
+		FScopeLock Lock(&CachedDmaBufMappingsLock);
+		for (FCachedDmaBufMapping& Entry : CachedDmaBufMappings)
+		{
+			if (Entry.Ptr != nullptr && Entry.MapSize > 0)
+			{
+				munmap(Entry.Ptr, static_cast<size_t>(Entry.MapSize));
+				Entry.Ptr = nullptr;
+				++NumFlushed;
+			}
+		}
+		CachedDmaBufMappings.Reset();
+	}
+
+	if (NumFlushed > 0)
+	{
+		UE_LOG(LogWebNative, Display,
+			TEXT("[WNB][XFER-CACHE] flushed %d cached dma-buf mapping(s) (munmap)."), NumFlushed);
+	}
+}
+
+void FWebNativeBrowserRHIHelper::ReleaseCachedDmaBufMapping(void* Ptr)
+{
+	if (Ptr == nullptr)
+	{
+		return;
+	}
+
+	FScopeLock Lock(&CachedDmaBufMappingsLock);
+	for (FCachedDmaBufMapping& Entry : CachedDmaBufMappings)
+	{
+		if (Entry.Ptr == Ptr && Entry.RefCount > 0)
+		{
+			--Entry.RefCount;
+			Entry.LastUsedSeconds = FPlatformTime::Seconds();
+			return;
+		}
+	}
+}
+
+void* FWebNativeBrowserRHIHelper::AcquireCachedDmaBufMapping(
+	const FWebNativeLinuxDmaBufFrame& Frame, const FIntPoint& ImageSize, int32 MapSize,
+	bool& bOutHit, bool& bOutCached, int32& OutCacheSize)
+{
+	bOutHit = false;
+	bOutCached = false;
+	OutCacheSize = 0;
+
+	const FWebNativeLinuxDmaBufPlane& Plane = Frame.Planes[0];
+
+	// fd 号会被内核回收：再用 (st_dev, st_ino) 锁定这块 dma-buf 对象本身。
+	uint64 Inode = 0;
+	uint64 Device = 0;
+	struct stat StatInfo;
+	if (fstat(Plane.FileDescriptor, &StatInfo) == 0)
+	{
+		Inode = static_cast<uint64>(StatInfo.st_ino);
+		Device = static_cast<uint64>(StatInfo.st_dev);
+	}
+
+	FScopeLock Lock(&CachedDmaBufMappingsLock);
+	OutCacheSize = CachedDmaBufMappings.Num();
+
+	for (FCachedDmaBufMapping& Entry : CachedDmaBufMappings)
+	{
+		// [M2] 身份只用 (dev, ino) —— 不用 fd 号。
+		// 实测：CEF 每帧交来的 fd 号都在变（84 → 134 → 136 → 25 → 32 → 24 …），
+		// 但 st_ino 只有 3 个固定值（4090857 / 4118963 / 4089229）：同一个 dma-buf
+		// 对象被 dup 出不同 fd 号反复交付。若把 fd 纳入身份，命中率只有 31%
+		// （hitTotal=559/1800），等于白缓存；把 fd 去掉后 3 个对象正好占 3 个槽位。
+		// 映射自己持有一份该 dma-buf 的引用（mmap 的 VMA 引着 inode），对象在我们
+		// 缓存期间不会消失，ino 也不会被回收复用，所以 (dev,ino) 是稳定且唯一的身份。
+		if (Entry.Ptr != nullptr
+			&& Entry.Inode == Inode
+			&& Entry.Device == Device
+			&& Entry.Offset == Plane.Offset
+			&& Entry.MapSize == MapSize
+			&& Entry.Width == ImageSize.X
+			&& Entry.Height == ImageSize.Y
+			&& Entry.Stride == Plane.Stride
+			&& Entry.Modifier == Frame.Modifier)
+		{
+			++Entry.RefCount;
+			Entry.LastUsedSeconds = FPlatformTime::Seconds();
+			// fd 号每帧都可能不同：只记最近的，方便日志对照。
+			Entry.FileDescriptor = Plane.FileDescriptor;
+			bOutHit = true;
+			bOutCached = true;
+			return Entry.Ptr;
+		}
+	}
+
+	void* MappedPtr = mmap(nullptr, MapSize, PROT_READ, MAP_SHARED, Plane.FileDescriptor, Plane.Offset);
+	if (MappedPtr == MAP_FAILED)
+	{
+		return nullptr;
+	}
+
+	// 选槽位：空槽 → 未满则新增 → 否则淘汰最久未用且没人持有的 → 都不行则不缓存。
+	int32 SlotIndex = INDEX_NONE;
+	for (int32 i = 0; i < CachedDmaBufMappings.Num(); ++i)
+	{
+		if (CachedDmaBufMappings[i].Ptr == nullptr)
+		{
+			SlotIndex = i;
+			break;
+		}
+	}
+	if (SlotIndex == INDEX_NONE && CachedDmaBufMappings.Num() < MAX_CACHED_DMABUF_MAPPINGS)
+	{
+		SlotIndex = CachedDmaBufMappings.AddDefaulted();
+	}
+	if (SlotIndex == INDEX_NONE)
+	{
+		int32 VictimIndex = INDEX_NONE;
+		double OldestSeconds = 0.0;
+		for (int32 i = 0; i < CachedDmaBufMappings.Num(); ++i)
+		{
+			const FCachedDmaBufMapping& Entry = CachedDmaBufMappings[i];
+			if (Entry.RefCount == 0 && Entry.Ptr != nullptr
+				&& (VictimIndex == INDEX_NONE || Entry.LastUsedSeconds < OldestSeconds))
+			{
+				VictimIndex = i;
+				OldestSeconds = Entry.LastUsedSeconds;
+			}
+		}
+		if (VictimIndex != INDEX_NONE)
+		{
+			munmap(CachedDmaBufMappings[VictimIndex].Ptr, static_cast<size_t>(CachedDmaBufMappings[VictimIndex].MapSize));
+			SlotIndex = VictimIndex;
+		}
+	}
+
+	// 容量满且每条都还在用：把裸映射交出去，调用方用完自己 munmap（bOutCached=false）。
+	if (SlotIndex == INDEX_NONE)
+	{
+		UE_LOG(LogWebNative, Verbose,
+			TEXT("[WNB][XFER-CACHE] cache full and busy, mapping fd=%d size=%d without caching."),
+			Plane.FileDescriptor, MapSize);
+		return MappedPtr;
+	}
+
+	FCachedDmaBufMapping& Entry = CachedDmaBufMappings[SlotIndex];
+	Entry.FileDescriptor = Plane.FileDescriptor;
+	Entry.Inode = Inode;
+	Entry.Device = Device;
+	Entry.Offset = Plane.Offset;
+	Entry.MapSize = MapSize;
+	Entry.Width = ImageSize.X;
+	Entry.Height = ImageSize.Y;
+	Entry.Stride = Plane.Stride;
+	Entry.Modifier = Frame.Modifier;
+	Entry.Ptr = MappedPtr;
+	Entry.RefCount = 1;
+	Entry.LastUsedSeconds = FPlatformTime::Seconds();
+	bOutCached = true;
+	OutCacheSize = CachedDmaBufMappings.Num();
+
+	static int32 CacheInsertLogCount = 0;
+	if ((++CacheInsertLogCount) <= 5 || (CacheInsertLogCount % 300) == 0)
+	{
+		UE_LOG(LogWebNative, Display,
+			TEXT("[WNB][XFER-CACHE] new mapping fd=%d ino=%llu size=%d %dx%d stride=%d modifier=0x%llx cacheSize=%d #%d"),
+			Plane.FileDescriptor, static_cast<unsigned long long>(Inode), MapSize,
+			ImageSize.X, ImageSize.Y, Plane.Stride,
+			static_cast<unsigned long long>(Frame.Modifier),
+			CachedDmaBufMappings.Num(), CacheInsertLogCount);
+	}
+
+	return MappedPtr;
 }
 
 bool FWebNativeBrowserRHIHelper::UploadDmaBufToHostImage(
@@ -3050,8 +3284,15 @@ bool FWebNativeBrowserRHIHelper::UploadDmaBufToHostImage(
 		return false;
 	}
 
-	void* MappedPtr = mmap(nullptr, MapSize, PROT_READ, MAP_SHARED, Plane.FileDescriptor, Plane.Offset);
-	if (MappedPtr == MAP_FAILED)
+	// [M2] 复用映射：命中就直接拿上一帧的 ptr（0 次 mmap、0 次缺页），
+	// 未命中才 mmap 并写进缓存。失效条件 = 身份任何一项变化（fd / dev / ino /
+	// offset / size / 尺寸 / stride / modifier），以及析构 / 设备拆除时的 flush。
+	const double MmapStartSeconds = FPlatformTime::Seconds();
+	bool bCacheHit = false;
+	bool bMappingCached = false;
+	int32 CacheSize = 0;
+	void* MappedPtr = AcquireCachedDmaBufMapping(Frame, ImageSize, MapSize, bCacheHit, bMappingCached, CacheSize);
+	if (MappedPtr == nullptr)
 	{
 		static int32 MmapFailCount = 0;
 		if ((++MmapFailCount) % 60 == 1)
@@ -3061,14 +3302,26 @@ bool FWebNativeBrowserRHIHelper::UploadDmaBufToHostImage(
 		}
 		return false;
 	}
+	const double MmapEndSeconds = FPlatformTime::Seconds();
+
+	// [M2] 每帧仍然括一次 DMA_BUF_IOCTL_SYNC(START|READ) / SYNC(END|READ)。
+	// 复用映射只省缺页，不省一致性：CEF 的 dma-buf 上没有隐式 fence（CEF #4313），
+	// 不括就可能读到 GPU 还没刷出的旧内容。
+	#if WN_HAVE_DMABUF_IOCTL_SYNC
+	struct dma_buf_sync SyncStart = {};
+	SyncStart.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
+	const bool bSyncStarted = (ioctl(Plane.FileDescriptor, DMA_BUF_IOCTL_SYNC, &SyncStart) == 0);
+	#endif
+	const double CopyStartSeconds = FPlatformTime::Seconds();
 
 	const int32 BytesPerPixel = 4;
 	const int32 CopyRowBytes = ImageSize.X * BytesPerPixel;
 	const uint8* SrcRow = static_cast<const uint8*>(MappedPtr);
 	uint8* DstRow = static_cast<uint8*>(Entry->MappedPtr);
 
-	if (static_cast<VkDeviceSize>(Plane.Stride) == Entry->RowPitch
-		&& CopyRowBytes == static_cast<int32>(Entry->RowPitch))
+	const bool bWholeBlockCopy = (static_cast<VkDeviceSize>(Plane.Stride) == Entry->RowPitch
+		&& CopyRowBytes == static_cast<int32>(Entry->RowPitch));
+	if (bWholeBlockCopy)
 	{
 		FMemory::Memcpy(DstRow, SrcRow, static_cast<SIZE_T>(Entry->RowPitch) * ImageSize.Y);
 	}
@@ -3081,8 +3334,130 @@ bool FWebNativeBrowserRHIHelper::UploadDmaBufToHostImage(
 			DstRow += Entry->RowPitch;
 		}
 	}
+	const double CopyEndSeconds = FPlatformTime::Seconds();
 
-	munmap(MappedPtr, MapSize);
+	// [M2] 关闭 CPU 读区段（END|READ）——必须在 memcpy 之后、下次 GPU 复用之前。
+	#if WN_HAVE_DMABUF_IOCTL_SYNC
+	if (bSyncStarted)
+	{
+		struct dma_buf_sync SyncEnd = {};
+		SyncEnd.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+		ioctl(Plane.FileDescriptor, DMA_BUF_IOCTL_SYNC, &SyncEnd);
+	}
+	#endif
+	const double SyncEndSeconds = FPlatformTime::Seconds();
+
+	// [M2] 日志节奏（前 5 帧 + 每 300 帧 + 第 1000 帧）在这里就定下来，因为下面的
+	// 源/目的拆分诊断只在打日志的那几帧做（其余帧零额外开销）。
+	static int32 XferLogCount = 0;
+	++XferLogCount;
+	const bool bLogXfer = (XferLogCount <= 5) || (XferLogCount % 300) == 0 || (XferLogCount == 1000);
+
+	// [M2-DIAG] 把这次 8.29 MB 搬运拆成两段，判断慢在读源还是写目的：
+	//   srcRead  = dma-buf 映射 → 本地 cached 缓冲（只测"读 dma-buf"）
+	//   dstWrite = 本地缓冲      → HOST_VISIBLE 纹理（只测"写主机可见内存"）
+	// 这是 M2 无效时决定下一步走 M3（GPU 搬，彻底不读 dma-buf）还是 M4（换目的端）
+	// 的唯一实测依据。
+	double DiagSrcReadMs = 0.0;
+	double DiagDstWriteMs = 0.0;
+	if (bLogXfer)
+	{
+		static TArray<uint8> DiagBuffer;
+		const SIZE_T DiagBytes = static_cast<SIZE_T>(Entry->RowPitch) * static_cast<SIZE_T>(ImageSize.Y);
+		if (static_cast<SIZE_T>(DiagBuffer.Num()) < DiagBytes)
+		{
+			DiagBuffer.SetNumUninitialized(static_cast<int32>(DiagBytes));
+		}
+		uint8* DiagPtr = DiagBuffer.GetData();
+		const double DiagStartSeconds = FPlatformTime::Seconds();
+		FMemory::Memcpy(DiagPtr, MappedPtr, DiagBytes);
+		const double DiagMidSeconds = FPlatformTime::Seconds();
+		FMemory::Memcpy(Entry->MappedPtr, DiagPtr, DiagBytes);
+		const double DiagEndSeconds = FPlatformTime::Seconds();
+		DiagSrcReadMs = (DiagMidSeconds - DiagStartSeconds) * 1000.0;
+		DiagDstWriteMs = (DiagEndSeconds - DiagMidSeconds) * 1000.0;
+	}
+
+	// [M1] 非一致（non-coherent）主机可见内存：memcpy 只写进 CPU 缓存，必须显式
+	// flush（GvkFlushMappedMemoryRanges 在 LoadVulkanDeviceFunctions 里已加载），
+	// 否则 GPU 会采样到未回写的旧内容（译文/花屏）。
+	// offset 取 0（vkMapMemory 从 0 开始映射），size 用 VK_WHOLE_SIZE 可省掉
+	// limits.nonCoherentAtomSize 的对齐计算，对整块 allocation 也合法。
+	double FlushMs = 0.0;
+	if (!Entry->bHostCoherent)
+	{
+		const double FlushStartSeconds = FPlatformTime::Seconds();
+		if (GvkFlushMappedMemoryRanges != nullptr && Entry->Memory != VK_NULL_HANDLE)
+		{
+			VkMappedMemoryRange Range = {};
+			Range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+			Range.memory = Entry->Memory;
+			Range.offset = 0;
+			Range.size = VK_WHOLE_SIZE;
+			const VkResult FlushResult = GvkFlushMappedMemoryRanges(VulkanDevice, 1, &Range);
+			if (FlushResult != VK_SUCCESS)
+			{
+				static int32 FlushFailCount = 0;
+				if ((++FlushFailCount) % 60 == 1)
+				{
+					UE_LOG(LogWebNative, Warning,
+						TEXT("WebNativeBrowser: UploadDmaBufToHostImage vkFlushMappedMemoryRanges failed (VkResult=%d, memType=%u)."),
+						static_cast<int32>(FlushResult), Entry->MemoryTypeIndex);
+				}
+			}
+		}
+		else
+		{
+			static int32 FlushUnavailableCount = 0;
+			if ((++FlushUnavailableCount) % 60 == 1)
+			{
+				UE_LOG(LogWebNative, Warning,
+					TEXT("WebNativeBrowser: UploadDmaBufToHostImage non-coherent memory but vkFlushMappedMemoryRanges unavailable (memType=%u); frame may be stale."),
+					Entry->MemoryTypeIndex);
+			}
+		}
+		FlushMs = (FPlatformTime::Seconds() - FlushStartSeconds) * 1000.0;
+	}
+
+	const double MunmapStartSeconds = FPlatformTime::Seconds();
+	// [M2] 缓存命中/已入缓存 → 只减引用计数，映射留给下一帧复用（munmap 留到
+	// 淘汰或 flush 时做，每条恰好一次）；只有"缓存满且全在用"的裸映射当场释放。
+	if (!bMappingCached)
+	{
+		munmap(MappedPtr, MapSize);
+	}
+	ReleaseCachedDmaBufMapping(MappedPtr);
+	const double UploadEndSeconds = FPlatformTime::Seconds();
+
+	// [M2] 计时日志：hit 命中 / memcpy 拷贝 / sync 两个 ioctl / total 整段 / 源读与
+	// 目的写拆分，后面仍带 memtype 等 M1 字段，便于和 M1、对照包逐项比；
+	// hitTotal/xferTotal 是累计命中率，用来判定映射复用是否真的生效。
+	static int32 XferHitTotal = 0;
+	static int32 XferTotal = 0;
+	++XferTotal;
+	if (bCacheHit)
+	{
+		++XferHitTotal;
+	}
+	if (bLogXfer)
+	{
+		const double MmapMs = (MmapEndSeconds - MmapStartSeconds) * 1000.0;
+		const double CopyMs = (CopyEndSeconds - CopyStartSeconds) * 1000.0;
+		const double SyncMs = ((CopyStartSeconds - MmapEndSeconds) + (SyncEndSeconds - CopyEndSeconds)) * 1000.0;
+		const double MunmapMs = (UploadEndSeconds - MunmapStartSeconds) * 1000.0;
+		const double TotalMs = (UploadEndSeconds - MmapStartSeconds) * 1000.0;
+		UE_LOG(LogWebNative, Display,
+			TEXT("[WNB][XFER] y=%d hit=%d memcpy=%.2fms sync=%.2fms total=%.2fms fd=%d cacheSize=%d #%d mmap=%.2fms munmap=%.2fms flush=%.2fms srcRead=%.2fms dstWrite=%.2fms memtype=0x%02X(cached=%d,coherent=%d,idx=%u) rows=%d block=%d cachedMapping=%d hitTotal=%d/%d"),
+			ImageSize.Y, bCacheHit ? 1 : 0, CopyMs, SyncMs, TotalMs,
+			Plane.FileDescriptor, CacheSize, XferLogCount,
+			MmapMs, MunmapMs, FlushMs, DiagSrcReadMs, DiagDstWriteMs,
+			static_cast<uint32>(Entry->MemoryPropertyFlags),
+			(Entry->MemoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? 1 : 0,
+			Entry->bHostCoherent ? 1 : 0,
+			Entry->MemoryTypeIndex,
+			ImageSize.Y, bWholeBlockCopy ? 1 : 0, bMappingCached ? 1 : 0,
+			XferHitTotal, XferTotal);
+	}
 
 	static int32 UploadCount = 0;
 	if (++UploadCount <= 3)

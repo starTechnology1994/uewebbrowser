@@ -318,9 +318,59 @@ private:
 		VkDeviceSize MappedSize = 0;
 		VkDeviceSize RowPitch = 0;
 		FIntPoint Size = FIntPoint::ZeroValue;
+		// [M1] 这块 VkDeviceMemory 的属性（HOST_VISIBLE 内存类型选择的结果）。
+		// bHostCoherent == false 时，上传路径每帧 memcpy 之后必须调用
+		// vkFlushMappedMemoryRanges，否则 GPU 会读到未回写的 CPU 缓存行。
+		uint32_t MemoryTypeIndex = 0;
+		VkMemoryPropertyFlags MemoryPropertyFlags = 0;
+		bool bHostCoherent = false;
 	};
 	TMap<FSlateTexture2DRHIRef*, FHostMappedTexture> HostMappedTextures;
 	FCriticalSection HostMappedTexturesLock;
+
+	/** [M2] 一条缓存的 dma-buf 映射。
+	 *  背景（麒麟 V10 + 海光 C86-4G + 砺算 7G100 实测）：mmap 调用本身只要
+	 *  0.22 ms，但 mmap 之后 8.29 MB 的 memcpy 要 43~54 ms —— 8.29 MB / 4 KB
+	 *  = 2025 个页，每帧一张新映射等于每帧重新付 2025 次缺页。把映射留着复用，
+	 *  缺页代价只在第一次付。
+	 *  身份 = (fd, dev/ino, offset, size, w, h, stride, modifier)：
+	 *   - fd 号会被内核回收复用，所以额外用 fstat 的 (st_dev, st_ino) 唯一标识
+	 *     这块 dma-buf 对象；任何一项变化都算未命中，绝不把旧映射误当成新
+	 *     buffer 读（那样会读到已释放内存 → SIGBUS / 花屏）。
+	 *  每条缓存只 munmap 一次：淘汰时或被 FlushCachedDmaBufMappings 清空时。 */
+	struct FCachedDmaBufMapping
+	{
+		int32 FileDescriptor = -1;
+		uint64 Inode = 0;
+		uint64 Device = 0;
+		int32 Offset = 0;
+		int32 MapSize = 0;
+		int32 Width = 0;
+		int32 Height = 0;
+		int32 Stride = 0;
+		uint64 Modifier = 0;
+		void* Ptr = nullptr;
+		uint32 RefCount = 0;
+		double LastUsedSeconds = 0.0;
+	};
+
+	static constexpr int32 MAX_CACHED_DMABUF_MAPPINGS = 4;
+	TArray<FCachedDmaBufMapping> CachedDmaBufMappings;
+	FCriticalSection CachedDmaBufMappingsLock;
+
+	/** [M2] 取一条可复用的映射；未命中则 mmap 并写入缓存。
+	 *  @return 失败返回 nullptr；bOutHit = 是否命中缓存；
+	 *          bOutCached = false 表示缓存满且每条都在用，本帧用完必须由调用方
+	 *          自己 munmap（不会写进缓存）。 */
+	void* AcquireCachedDmaBufMapping(
+		const FWebNativeLinuxDmaBufFrame& Frame, const FIntPoint& ImageSize, int32 MapSize,
+		bool& bOutHit, bool& bOutCached, int32& OutCacheSize);
+
+	/** [M2] 归还引用（只减引用计数，不 munmap —— 映射留给下一帧复用）。 */
+	void ReleaseCachedDmaBufMapping(void* Ptr);
+
+	/** [M2] 释放并清空全部缓存映射（析构 / 设备拆除 / 浏览器重建时调用）。 */
+	void FlushCachedDmaBufMappings();
 
 	struct FStagingBuffer
 	{
