@@ -1076,6 +1076,21 @@ void BrowserEngine::OnAcceleratedPaint(CefRefPtr<CefBrowser> InBrowser, PaintEle
 #endif
 	if (!bHasFrame)
 	{
+		// CEF announced accelerated paint but delivered no plane at all. That is
+		// a real failed accelerated frame: count it so a browser that otherwise
+		// never receives a usable frame can still fall back to CPU OnPaint.
+		if (!bLoggedAcceleratedPaintFailure)
+		{
+			++AcceleratedPaintConsecutiveFailCount;
+			if (AcceleratedPaintConsecutiveFailCount >= kAcceleratedPaintFailFallbackThreshold)
+			{
+				bLoggedAcceleratedPaintFailure = true;
+				if (bAllowCpuRenderFallback && Cbs.OnCpuRenderFallbackRequested)
+				{
+					Cbs.OnCpuRenderFallbackRequested(Cbs.UserData);
+				}
+			}
+		}
 		return;
 	}
 

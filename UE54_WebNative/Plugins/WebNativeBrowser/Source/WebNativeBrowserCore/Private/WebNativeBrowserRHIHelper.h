@@ -163,6 +163,11 @@ struct FWebNativeLinuxDmaBufFrame
 	TArray<FWebNativeLinuxDmaBufPlane> Planes;
 	FIntPoint SourceSize = FIntPoint::ZeroValue;
 };
+
+/** One tiled GPU copy still executing on the queue. Defined in
+ *  WebNativeBrowserRHIHelper.cpp; the header only needs the pointer type so
+ *  the destructor / device release can drain the queue. */
+struct FWebNativeTiledCopyInFlight;
 #endif
 
 const TCHAR* RHIInterfaceTypeToString(ERHIInterfaceType InType);
@@ -203,6 +208,19 @@ public:
 	bool ImportAndBarrierDmaBuf(const FWebNativeLinuxDmaBufFrame& Frame,
 		uint64& OutVkImage, uint64& OutVkMemory, void*& OutPayload,
 		FIntPoint& OutRhiSize, FIntPoint& OutContentSize, bool& bOutBGRA);
+
+	/** 一次性探测：能否把该帧的 dma-buf（含 DRM modifier）导入为 VkImage。
+	 *  仅用于诊断，导入成功后立即释放，不参与渲染。 */
+	bool ProbeDmaBufImport(const FWebNativeLinuxDmaBufFrame& Frame, const FIntPoint& ImageSize);
+
+	/** 判断该帧的 dma-buf 是否为空（抽样若干像素全为 0）。
+	 *  NVIDIA 的 GBM 无法分配可渲染缓冲，Chromium 会交付未填充的空缓冲；
+	 *  用它来触发自动降级到 CPU 渲染，避免画面空白。 */
+	bool IsDmaBufFrameEmpty(const FWebNativeLinuxDmaBufFrame& Frame, const FIntPoint& ContentSize);
+
+	/** tiled dma-buf 的 GPU 侧拷贝：在渲染线程把导入的 VkImage 拷进持久纹理。
+	 *  CPU 无法按行读取 tiled 布局，因此 tiled 帧只能走这条路径。 */
+	bool CopyTiledDmaBufToTexture(const FWebNativeLinuxDmaBufFrame& Frame, FSlateTexture2DRHIRef* DestTexture, const FIntPoint& ContentSize);
 
 	bool WrapDmaBufAsSlateTexture(
 		uint64 InVkImage, uint64 InVkMemory, void* InPayload,
@@ -269,6 +287,16 @@ private:
 	void ReleaseVulkanDevice();
 	bool AllocateVulkanCommandBuffer(VkCommandBuffer& OutCommandBuffer);
 	void FreeVulkanCommandBuffer(VkCommandBuffer CommandBuffer);
+
+	/** Release one in-flight tiled copy: command buffer, fence, imported image,
+	 *  device memory and the destination texture's strong reference. */
+	void DestroyTiledCopyInFlight(FWebNativeTiledCopyInFlight* Entry);
+
+	/** Safety net for teardown: retire every in-flight tiled copy. Must run
+	 *  before vkDestroyCommandPool, i.e. from ~FWebNativeBrowserRHIHelper and
+	 *  ReleaseVulkanDevice, after the device has been idled. Same three-layer
+	 *  close-out the older async dma-buf queue already has. */
+	void DrainTiledCopiesInFlight();
 
 	struct FPendingDmaBufCleanup
 	{

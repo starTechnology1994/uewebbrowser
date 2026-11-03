@@ -31,6 +31,7 @@
 #include "Framework/Application/SlateUser.h"
 #include "GenericPlatform/GenericPlatformInput.h"
 #include "Misc/ScopeExit.h"
+#include "Misc/ConfigCacheIni.h"
 #include "GenericPlatform/ITextInputMethodSystem.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
@@ -38,6 +39,7 @@
 #include "Interfaces/IHttpRequest.h"
 #include "Interfaces/IHttpResponse.h"
 #include "HAL/PlatformMemory.h"
+#include "HAL/PlatformMisc.h"
 #include "HAL/PlatformTime.h"
 #include "InputCoreTypes.h"
 #include "Fonts/SlateFontInfo.h"
@@ -2411,6 +2413,14 @@ struct SWebNativeBrowser::FImpl final
 		Params.MessageDispatchBudgetPerFrame = MessageDispatchBudgetPerFrame;
 		Params.bShowPerformanceMonitor = bShowPerformanceMonitor;
 		Params.bShowDownloadNotification = bShowDownloadNotification;
+#if PLATFORM_LINUX
+		// Explicit evidence for the fallback chain: when this is 0 the engine
+		// creates the browser without shared_texture_enabled, i.e. CEF uses
+		// its CPU OnPaint (kDefault) path.
+		UE_LOG(LogWebNative, Display,
+			TEXT("[WNB] CEF paint path: bWantsAcceleratedPaint=%d, bUseGpuAcceleratedRendering=%d (0 = CPU OnPaint)."),
+			bWantsAcceleratedPaint ? 1 : 0, bAcceleratedPaintEnabled ? 1 : 0);
+#endif
 		BrowserHandle = wnb::WNBCreateBrowser(Params, MakeWNBCallbacks());
 		if (!BrowserHandle)
 		{
@@ -3034,6 +3044,46 @@ struct SWebNativeBrowser::FImpl final
 	{
 		FScopeLock Lock(&FrameLock);
 		return bEverPainted;
+	}
+
+	// Watchdog input: has the *accelerated* pipeline ever delivered a frame, and
+	// when? bEverPainted is set by the CPU OnPaint path as well, so it must never
+	// be used to decide whether the GPU path is alive.
+	bool HasReceivedAcceleratedFrame(double& OutLastSeconds, int32& OutFrameCount) const
+	{
+		FScopeLock Lock(&FrameLock);
+		OutLastSeconds = LastAcceleratedFrameSeconds;
+		OutFrameCount = AcceleratedFrameArrivalCount;
+		return bEverAcceleratedFrame;
+	}
+
+	void RecordAcceleratedFrameArrival()
+	{
+		FScopeLock Lock(&FrameLock);
+		bEverAcceleratedFrame = true;
+		LastAcceleratedFrameSeconds = FPlatformTime::Seconds();
+		++AcceleratedFrameArrivalCount;
+	}
+
+	// Page-load event anchor (方案 C). Called from CEF's UI thread only, on the
+	// main frame: OnLoadingStateChange(isLoading=false) and/or OnLoadEnd. The
+	// last completion wins so a reload restarts the "give the GPU 2 s" window;
+	// a page that reloads in a tight loop is still caught by the independent
+	// no-accelerated-frame watchdog.
+	void RecordPageLoadCompleted()
+	{
+		FScopeLock Lock(&FrameLock);
+		bPageLoadCompleted = true;
+		PageLoadCompletedSeconds = FPlatformTime::Seconds();
+		++PageLoadCompletionCount;
+	}
+
+	bool HasPageLoadCompleted(double& OutSeconds, int32& OutCount) const
+	{
+		FScopeLock Lock(&FrameLock);
+		OutSeconds = PageLoadCompletedSeconds;
+		OutCount = PageLoadCompletionCount;
+		return bPageLoadCompleted;
 	}
 
 	void PumpExternalBeginFrame()
@@ -3815,6 +3865,14 @@ if(f)f.style.width=d.percent+'%%';
 	{
 		if (FImpl* P = GetImplFromUserData(UserData))
 		{
+			// CEF reports isLoading=false exactly when a navigation finished
+			// (completion, cancellation or failure), i.e. the second half of the
+			// documented call pair. That is the earliest "page is up" signal and
+			// the anchor the fast fallback test waits on (方案 C).
+			if (!bIsLoading)
+			{
+				P->RecordPageLoadCompleted();
+			}
 			P->BroadcastLoadStateOnGameThread(bIsLoading, bCanGoBack, bCanGoForward);
 		}
 	}
@@ -3846,6 +3904,10 @@ if(f)f.style.width=d.percent+'%%';
 		{
 			const FString FrameUrl(UTF8_TO_TCHAR(Url ? Url : ""));
 			UE_LOG(LogWebNative, Log, TEXT("CEF Page loaded: %s (HTTP %d)"), *FrameUrl, HttpStatusCode);
+			// Page-load anchor for the accelerated fallback (方案 C). The engine
+			// library only forwards the main frame here, so this is "the page the
+			// user sees is loaded", not some sub-resource finishing.
+			P->RecordPageLoadCompleted();
 			P->BroadcastLoadEndOnGameThread(FrameUrl, HttpStatusCode);
 		}
 	}
@@ -4228,6 +4290,7 @@ if(f)f.style.width=d.percent+'%%';
 
 		++AcceleratedPaintFrameCount;
 		RecordPerfMonitorFrame();
+		RecordAcceleratedFrameArrival();
 		{
 			const double Now = FPlatformTime::Seconds();
 			if (Now - LastAcceleratedPaintLogSeconds >= 60.0)
@@ -4289,6 +4352,10 @@ if(f)f.style.width=d.percent+'%%';
 
 		++AcceleratedPaintFrameCount;
 		RecordPerfMonitorFrame();
+		// Arrival, not copy success: the watchdog asks "did CEF deliver anything
+		// on the accelerated path at all". Copy failures have their own streak
+		// based fallback below.
+		RecordAcceleratedFrameArrival();
 		{
 			const double Now = FPlatformTime::Seconds();
 			if (Now - LastAcceleratedPaintLogSeconds >= 60.0)
@@ -4402,6 +4469,19 @@ if(f)f.style.width=d.percent+'%%';
 	TArray<TPair<FString, FString>> OutgoingMessages;
 	mutable FCriticalSection FrameLock;
 	bool bEverPainted = false;
+	// Zero-frame watchdog bookkeeping, guarded by FrameLock. Written from CEF's
+	// paint callback thread, read by the game-thread Tick watchdog.
+	bool bEverAcceleratedFrame = false;
+	double LastAcceleratedFrameSeconds = 0.0;
+	int32 AcceleratedFrameArrivalCount = 0;
+	// Page-load event anchor (方案 C), guarded by FrameLock. Written from CEF's
+	// UI thread (OnLoadingStateChange(isLoading=false) / OnLoadEnd of the main
+	// frame), read by the game-thread Tick fallback. It lets the fallback test
+	// "page is up, still no accelerated frame" instead of waiting out a fixed
+	// wall-clock timeout from browser creation.
+	bool bPageLoadCompleted = false;
+	double PageLoadCompletedSeconds = 0.0;
+	int32 PageLoadCompletionCount = 0;
 	mutable FCriticalSection DragStateLock;
 	int32 ActiveDragAllowedOps = 0;
 	TAtomic<int32> CurrentCursorType{0};
@@ -4471,6 +4551,18 @@ void SWebNativeBrowser::Construct(const FArguments& InArgs)
 	bTransparentBackground = InArgs._TransparentBackground;
 	MessageDispatchBudgetPerFrame = FMath::Max(1, InArgs._MessageDispatchBudgetPerFrame);
 	bUseGpuAcceleratedRendering = InArgs._UseGpuAcceleratedRendering;
+#if PLATFORM_LINUX
+	// Linux GPU acceleration (dma-buf) is on by default now. It is only switched
+	// off when the operator sets WNB_DISABLE_LINUX_GPU_ACCEL in the environment,
+	// so a shipped package can no longer end up on the CPU path by accident.
+	if (!FPlatformMisc::GetEnvironmentVariable(TEXT("WNB_DISABLE_LINUX_GPU_ACCEL")).IsEmpty())
+	{
+		bUseGpuAcceleratedRendering = false;
+		UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: WNB_DISABLE_LINUX_GPU_ACCEL set, GPU acceleration disabled (CPU OnPaint)."));
+	}
+	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: Linux GPU acceleration requested=%d (helper supported=%d)."),
+		bUseGpuAcceleratedRendering ? 1 : 0, FWebNativeBrowserRHIHelper::IsSupported() ? 1 : 0);
+#endif
 	bAllowCpuRenderFallback = InArgs._AllowCpuRenderFallback;
 	bShowCefPerformanceMonitor = InArgs._ShowCefPerformanceMonitor;
 	bShowDownloadNotification = InArgs._ShowDownloadNotification;
@@ -4688,6 +4780,65 @@ void SWebNativeBrowser::RequestCpuRenderingFallback()
 	}
 }
 
+void SWebNativeBrowser::CommitAcceleratedCpuFallback(const FString& ReasonText)
+{
+#if PLATFORM_LINUX
+	// Sticky by design: once the accelerated path has been proven unusable on
+	// this machine we stay on CEF's CPU OnPaint path instead of oscillating
+	// between GPU attempts and CPU frames. WNB_ALLOW_GPU_REENABLE is the only
+	// way to opt back in.
+	if (bAcceleratedPathCommittedToCpu.Load())
+	{
+		return;
+	}
+	bAcceleratedPathCommittedToCpu.Store(true);
+
+	// Callers either describe the symptom ("watchdog: ...") or pass a complete
+	// "[WNB] fallback: ..." label. The latter prints "<reason> -> CPU" so the
+	// field line reads "[WNB] fallback: page loaded but no accelerated frame for
+	// 2.0s -> CPU"; the historical watchdog wording is kept unchanged.
+	const bool bFallbackLabel = ReasonText.StartsWith(TEXT("fallback:"));
+
+	// 加速层级只降不升：DMA-BUF → GPU-Raster → CPU。
+	// GPU-Raster = CEF 仍开 --enable-gpu*（GPU 画），但不再请求共享纹理，
+	// 帧走 OnPaint 整帧读回。N 卡独占 DRM 时这是唯一可用的加速形态。
+	const FWebNativeBrowserRuntimeOptions& Options = FWebNativeBrowserCoreModule::Get().GetRuntimeOptions();
+	const bool bWasOnDmaBuf = Impl && Impl->bAcceleratedPaintEnabled;
+	const bool bCanUseGpuRasterTier = Options.bGpuRaster && !Options.bOffGpu;
+
+	if (bWasOnDmaBuf && bCanUseGpuRasterTier)
+	{
+		UE_LOG(LogWebNative, Warning,
+			TEXT("[WNB] accel tier: DMA-BUF failed -> GPU-Raster (reason=%s)"), *ReasonText);
+	}
+	else if (bCanUseGpuRasterTier)
+	{
+		UE_LOG(LogWebNative, Warning,
+			TEXT("[WNB] accel tier: GPU-Raster -> CPU (reason=%s)"), *ReasonText);
+	}
+	else
+	{
+		UE_LOG(LogWebNative, Warning, TEXT("[WNB] %s -> %s"), *ReasonText,
+			bFallbackLabel ? TEXT("CPU") : TEXT("fallback CPU"));
+	}
+
+	// The actual browser re-creation happens on the game thread in Tick: this
+	// function runs on CEF's paint callback thread, where replacing the browser
+	// would be unsafe. RequestCpuRenderingFallback only records the request.
+	RequestCpuRenderingFallback();
+#else
+	// Platform isolation: the accelerated-paint fallback contract (watchdog +
+	// fast page-load test + sticky CPU commit) is a Linux dma-buf concept. The
+	// symbol is kept for source compatibility, but on Windows nothing may
+	// degrade here: Windows shared-texture acceleration is healthy and a
+	// transient frame gap must never become a permanent CPU commit.
+	// The function is also unreachable on Windows (every call site is inside
+	// #if PLATFORM_LINUX / the Linux dma-buf frame path); this keeps it inert
+	// even if a future caller forgets the guard.
+	(void)ReasonText;
+#endif
+}
+
 void SWebNativeBrowser::InjectInputResetToActiveBrowser()
 {
 #if WITH_WN
@@ -4824,6 +4975,26 @@ void SWebNativeBrowser::CreateBrowserInstance(bool bInUseGpuAcceleratedRendering
 		return;
 	}
 
+	// Platform isolation: the sticky CPU fallback is a Linux-only contract.
+	// Windows keeps the pre-change semantics exactly: a later creation path may
+	// always re-enable GPU acceleration and the argument never rewrites the
+	// member here.
+#if PLATFORM_LINUX
+	// Sticky CPU fallback: never let a later creation path re-enable the
+	// accelerated path implicitly, even if the caller still asks for it.
+	if (bInUseGpuAcceleratedRendering && bAcceleratedPathCommittedToCpu.Load()
+		&& FPlatformMisc::GetEnvironmentVariable(TEXT("WNB_ALLOW_GPU_REENABLE")).IsEmpty())
+	{
+		UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: GPU acceleration re-enable refused (sticky CPU fallback); set WNB_ALLOW_GPU_REENABLE to override."));
+		bInUseGpuAcceleratedRendering = false;
+	}
+	bUseGpuAcceleratedRendering = bInUseGpuAcceleratedRendering;
+
+	// Accelerated-path fallback timers are driven by Tick's Linux watchdog block.
+	AcceleratedNoFrameWatchdogStart = 0.0;
+	LastAcceleratedPageLoadWaitLogSeconds = 0.0;
+#endif
+
 	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: CreateBrowserInstance GPU=%d."), bInUseGpuAcceleratedRendering ? 1 : 0);
 	Impl = new FImpl(this, CurrentURL, ViewSize, BrowserFrameRate, bInUseGpuAcceleratedRendering, bAllowCpuRenderFallback, bTransparentBackground, MessageDispatchBudgetPerFrame, bShowCefPerformanceMonitor, bShowDownloadNotification, OnMessage, OnLoadStateChanged, OnUrlChanged, OnBeforePopup, OnLoadEnd);
 	Impl->AddRef();
@@ -4833,13 +5004,33 @@ void SWebNativeBrowser::CreateBrowserInstance(bool bInUseGpuAcceleratedRendering
 #endif
 }
 
-void SWebNativeBrowser::RecreateBrowserInstance(bool bInUseGpuAcceleratedRendering)
+void SWebNativeBrowser::RecreateBrowserInstance(bool bInUseGpuAcceleratedRendering, const FString& InResumeURL)
 {
 	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: RecreateBrowserInstance GPU=%d."), bInUseGpuAcceleratedRendering ? 1 : 0);
 	if (bBrowserClosing.Load())
 	{
 		return;
 	}
+	// Keep the user on the page they were reading. CreateBrowserInstance always
+	// opens CurrentURL; without this the replacement browser would reopen the
+	// URL captured at Construct (or the last explicit LoadURL), i.e. the home
+	// page. Back/forward history cannot be carried over: re-creating a CEF
+	// browser resets its navigation entry list (CEF limitation, not bypassed
+	// here).
+	//
+	// Platform isolation: on Windows InResumeURL is always empty (the only
+	// caller passes an empty string there), and the block is compiled out so its
+	// "[WNB] fallback: recreating browser ..." log line never reaches the Win64
+	// binary either.
+#if PLATFORM_LINUX
+	if (!InResumeURL.IsEmpty())
+	{
+		UE_LOG(LogWebNative, Warning, TEXT("[WNB] fallback: recreating browser with current URL '%s'"), *InResumeURL);
+		CurrentURL = InResumeURL;
+	}
+#else
+	(void)InResumeURL;
+#endif
 	// This is a browser replacement, not permanent widget shutdown. Detach the
 	// old FImpl without setting bBrowserClosing so the new instance can attach.
 	CloseBrowserInstance();
@@ -4852,6 +5043,12 @@ void SWebNativeBrowser::RecreateBrowserInstance(bool bInUseGpuAcceleratedRenderi
 	bUseGpuAcceleratedRendering = bInUseGpuAcceleratedRendering;
 	if (!bUseGpuAcceleratedRendering)
 	{
+#if PLATFORM_LINUX
+		// Platform isolation: sticky "never go back to GPU" is Linux-only. On
+		// Windows a CPU fallback stays reversible, exactly as before this change.
+		// Any fallback (ours or the engine's failure callback) is sticky.
+		bAcceleratedPathCommittedToCpu.Store(true);
+#endif
 		ReleaseAcceleratedTexture();
 		delete RHIHelper;
 		RHIHelper = nullptr;
@@ -4888,6 +5085,18 @@ void SWebNativeBrowser::SetViewSize(FIntPoint InViewSize)
 
 void SWebNativeBrowser::SetRenderOptions(bool bInUseGpuAcceleratedRendering, bool bInAllowCpuRenderFallback)
 {
+#if PLATFORM_LINUX
+	// A committed CPU fallback is sticky: property re-syncs must not silently
+	// put this browser back on the accelerated path (that caused GPU/CPU
+	// oscillation on machines where CEF only delivers empty dma-bufs).
+	// Platform isolation: Windows keeps the pre-change behaviour, where a
+	// property re-sync can always re-enable GPU acceleration.
+	if (bInUseGpuAcceleratedRendering && bAcceleratedPathCommittedToCpu.Load()
+		&& FPlatformMisc::GetEnvironmentVariable(TEXT("WNB_ALLOW_GPU_REENABLE")).IsEmpty())
+	{
+		bInUseGpuAcceleratedRendering = false;
+	}
+#endif
 	bUseGpuAcceleratedRendering = bInUseGpuAcceleratedRendering;
 	bAllowCpuRenderFallback = bInAllowCpuRenderFallback;
 }
@@ -6181,7 +6390,13 @@ void SWebNativeBrowser::DrawPerformanceOverlay(const FGeometry& AllottedGeometry
 	}
 	else
 	{
+#if PLATFORM_LINUX
+		// GPU 光栅层级：CEF 仍在 GPU 上画，但不再交付共享纹理，帧走 OnPaint。
+		const FWebNativeBrowserRuntimeOptions& HudOptions = FWebNativeBrowserCoreModule::Get().GetRuntimeOptions();
+		RenderMode = (HudOptions.bGpuRaster && !HudOptions.bOffGpu) ? TEXT("GPU-Raster") : TEXT("CPU");
+#else
 		RenderMode = TEXT("CPU");
+#endif
 	}
 
 	// Build line array
@@ -6233,6 +6448,12 @@ void SWebNativeBrowser::DrawPerformanceOverlay(const FGeometry& AllottedGeometry
 // 是否显示由库内 WNBGetRuntimeBadge 决定；绘制仅在非编辑器编译目标生效。
 void SWebNativeBrowser::RenderDeviceDiagnostics(const FGeometry& AllottedGeometry, FSlateWindowElementList& OutDrawElements, int32& LayerId) const
 {
+	const FVector2D LocalSize = AllottedGeometry.GetLocalSize();
+	if (LocalSize.X < 10.0f || LocalSize.Y < 10.0f)
+	{
+		return;
+	}
+
 #if !WITH_EDITOR
 	const char* BadgeText = nullptr;
 	if (!wnb::WNBGetRuntimeBadge(&BadgeText) || !BadgeText || !*BadgeText)
@@ -6244,12 +6465,6 @@ void SWebNativeBrowser::RenderDeviceDiagnostics(const FGeometry& AllottedGeometr
 	wnb::WNBGetEngineInfo(nullptr);
 	char SessionBuf[40] = { 0 };
 	wnb::WNBGetSessionId(SessionBuf, sizeof(SessionBuf));
-
-	const FVector2D LocalSize = AllottedGeometry.GetLocalSize();
-	if (LocalSize.X < 10.0f || LocalSize.Y < 10.0f)
-	{
-		return;
-	}
 
 	const FString Text = FString(UTF8_TO_TCHAR(BadgeText));
 	const FSlateFontInfo Font = FCoreStyle::GetDefaultFontStyle(TEXT("Regular"), 16);
@@ -6274,9 +6489,15 @@ void SWebNativeBrowser::RenderDeviceDiagnostics(const FGeometry& AllottedGeometr
 		}
 	}
 	++LayerId;
+#endif
 
-	// --- 右下角授权状态框（实时取库内状态，周期重检后文字同步更新） ---
+	// --- 右下角授权状态角标（编辑器与打包版都绘制；授权有效时不显示） ---
+	// 这是角标而非画面水印：只在右下角占 280x24，不遮挡网页内容、不影响交互。
 	const wnb::LicenseStatus LiveStatus = wnb::LicenseGetStatus();
+	if (LiveStatus == wnb::LicenseStatus::Valid)
+	{
+		return;
+	}
 	FString StatusText;
 	switch (LiveStatus)
 	{
@@ -6322,7 +6543,6 @@ void SWebNativeBrowser::RenderDeviceDiagnostics(const FGeometry& AllottedGeometr
 		ESlateDrawEffect::None,
 		FLinearColor(1.0f, 0.8f, 0.0f, 1.0f));
 	++LayerId;
-#endif
 }
 
 int32 SWebNativeBrowser::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements, int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const
@@ -6496,6 +6716,78 @@ void SWebNativeBrowser::UpdatePaintLifecycleState()
 	}
 }
 
+namespace
+{
+#if PLATFORM_LINUX
+	// A URL is a sane resume target when it addresses real content. about:blank is
+	// CEF's pre-navigation state and chrome-error:// is a failed load; either one
+	// would recreate a blank/error page, which is worse than the widget's
+	// configured URL. chrome:// and devtools:// are internal tooling, never the
+	// page the user was reading.
+	bool IsResumableFallbackURL(const FString& URL)
+	{
+		if (URL.IsEmpty())
+		{
+			return false;
+		}
+		if (URL.Equals(TEXT("about:blank"), ESearchCase::IgnoreCase))
+		{
+			return false;
+		}
+		static const TCHAR* const IgnoredSchemes[] =
+		{
+			TEXT("about:"),
+			TEXT("chrome-error://"),
+			TEXT("chrome://"),
+			TEXT("chrome-untrusted://"),
+			TEXT("devtools://")
+		};
+		for (const TCHAR* const Scheme : IgnoredSchemes)
+		{
+			if (URL.StartsWith(Scheme, ESearchCase::IgnoreCase))
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+#endif // PLATFORM_LINUX
+}
+
+void SWebNativeBrowser::LoadAcceleratedFallbackConfig()
+{
+#if PLATFORM_LINUX
+	// Platform isolation: these thresholds only feed the Linux watchdog / fast
+	// page-load test. On Windows the whole function is compiled out together
+	// with its "[WNB] accel fallback config" log line, so no new log string even
+	// reaches the Win64 binary.
+	if (bAcceleratedFallbackConfigLoaded)
+	{
+		return;
+	}
+	bAcceleratedFallbackConfigLoaded = true;
+
+	// Same [WebNative] section in Game.ini as `offgpu`, read once on the game
+	// thread. Clamped so a malformed ini can neither disable the safety net nor
+	// turn it into a per-frame reload loop.
+	float PageLoadSeconds = static_cast<float>(AcceleratedPageLoadFallbackSeconds);
+	float WatchdogSeconds = static_cast<float>(AcceleratedNoFrameWatchdogTimeoutSeconds);
+	if (GConfig)
+	{
+		GConfig->GetFloat(TEXT("WebNative"), TEXT("accel_fallback_after_pageload"), PageLoadSeconds, GGameIni);
+		GConfig->GetFloat(TEXT("WebNative"), TEXT("accel_watchdog_timeout"), WatchdogSeconds, GGameIni);
+	}
+	AcceleratedPageLoadFallbackSeconds = FMath::Clamp(static_cast<double>(PageLoadSeconds), 0.5, 60.0);
+	AcceleratedNoFrameWatchdogTimeoutSeconds = FMath::Clamp(static_cast<double>(WatchdogSeconds), 0.5, 60.0);
+
+	UE_LOG(LogWebNative, Display,
+		TEXT("[WNB] accel fallback config: accel_fallback_after_pageload=%.1fs accel_watchdog_timeout=%.1fs (ini=%s)"),
+		AcceleratedPageLoadFallbackSeconds,
+		AcceleratedNoFrameWatchdogTimeoutSeconds,
+		GGameIni.IsEmpty() ? TEXT("<none>") : *GGameIni);
+#endif
+}
+
 void SWebNativeBrowser::Tick(const FGeometry& AllottedGeometry, const double InCurrentTime, const float InDeltaTime)
 {
 	TSharedPtr<SWebNativeBrowser> BridgeTickKeepAlive;
@@ -6544,10 +6836,158 @@ void SWebNativeBrowser::Tick(const FGeometry& AllottedGeometry, const double InC
 	if (bCpuRenderingFallbackRequested)
 	{
 		bCpuRenderingFallbackRequested = false;
-		RecreateBrowserInstance(false);
+		// Platform isolation: resuming the user's *current* page is part of the
+		// Linux accelerated-fallback work. On Windows ResumeURL stays empty, so
+		// RecreateBrowserInstance behaves exactly as before this change (opens
+		// CurrentURL, no "[WNB] fallback: recreating browser ..." log line).
+		FString ResumeURL;
+#if PLATFORM_LINUX
+		// Capture the page the user is actually on *before* the GPU browser is
+		// destroyed. In-page navigation (clicking through the demo pages) only
+		// reaches the widget through CEF's address-change stream, which FImpl
+		// tracks; this->CurrentURL merely mirrors Construct/LoadURL. Without this
+		// the replacement browser reopens the initial URL and the user loses
+		// their place (reported from the field).
+		if (Impl)
+		{
+			ResumeURL = Impl->GetCurrentPageURLSnapshot();
+		}
+		if (!IsResumableFallbackURL(ResumeURL))
+		{
+			ResumeURL = CurrentURL;
+		}
+#endif
+		RecreateBrowserInstance(false, ResumeURL);
 		Invalidate(EInvalidateWidgetReason::Paint);
 		return;
 	}
+
+#if PLATFORM_LINUX
+	// Two-stage accelerated fallback (方案 C). A healthy GPU path delivers an
+	// accelerated frame before, or right after, the page finishes loading, so
+	// neither test below can fire on a working machine.
+	//
+	//  1. Fast test (this is the new part): anchored on CEF's page-load event.
+	//     Once the page is up and *still* zero accelerated frames arrived
+	//     `accel_fallback_after_pageload` seconds later (default 2.0 s), commit
+	//     the fallback immediately. This replaces the old "wait 8 s of nothing"
+	//     experience with ~page-load + 2 s.
+	//  2. Watchdog (kept as the outer net): no accelerated frame at all for
+	//     `accel_watchdog_timeout` seconds (default 3.0, was a fixed 8.0) since
+	//     browser creation / the last accelerated frame. It covers the case where
+	//     the page-load event never arrives (aborted load, renderer crash,
+	//     about:blank startup).
+	//
+	// Both tests only ask for *accelerated* frames: the CPU OnPaint path also
+	// sets FImpl::bEverPainted, so the old "!HasReceivedFrame()" guard was already
+	// false as soon as CEF painted one CPU frame while waiting for the shared
+	// image, which silently disabled the whole fallback.
+	// No blocking work happens here: only game-thread timers are read.
+	if (Impl)
+	{
+		LoadAcceleratedFallbackConfig();
+
+		const bool bWatchdogArmed = bUseGpuAcceleratedRendering
+			&& Impl->bAcceleratedPaintEnabled
+			&& !bAcceleratedPathCommittedToCpu.Load()
+			&& !ShouldDropPaintCallbacks();
+		if (bWatchdogArmed)
+		{
+			const double NowSeconds = FPlatformTime::Seconds();
+			if (AcceleratedNoFrameWatchdogStart <= 0.0)
+			{
+				AcceleratedNoFrameWatchdogStart = NowSeconds;
+			}
+
+			double LastAccelFrameSeconds = 0.0;
+			int32 AccelFrameArrivalCount = 0;
+			const bool bWatchdogHasAccelFrame = Impl->HasReceivedAcceleratedFrame(LastAccelFrameSeconds, AccelFrameArrivalCount);
+
+			// Page-load anchor written by CEF's OnLoadingStateChange/OnLoadEnd.
+			// Ignored as soon as one accelerated frame exists: the page is then
+			// visibly up and no fallback is justified.
+			double PageLoadSeconds = 0.0;
+			int32 PageLoadCount = 0;
+			const bool bPageLoaded = Impl->HasPageLoadCompleted(PageLoadSeconds, PageLoadCount);
+			const double SincePageLoadSeconds = bPageLoaded ? (NowSeconds - PageLoadSeconds) : -1.0;
+
+			// Silence clock. While the accelerated path is still silent but the
+			// page has finished loading, the anchor is the *page load*, not the
+			// process/browser start: a page that needs 3 s to load must not be
+			// judged on time it spent loading. This is also what makes the fast
+			// test below the primary mechanism and the watchdog the outer net
+			// (with the default 2.0 s < 3.0 s, the fast test always fires first).
+			double ReferenceSeconds = bWatchdogHasAccelFrame
+				? FMath::Max(LastAccelFrameSeconds, AcceleratedNoFrameWatchdogStart)
+				: AcceleratedNoFrameWatchdogStart;
+			if (bPageLoaded && !bWatchdogHasAccelFrame)
+			{
+				ReferenceSeconds = FMath::Max(ReferenceSeconds, PageLoadSeconds);
+			}
+			const double IdleSeconds = NowSeconds - ReferenceSeconds;
+
+			// --- Fast test: page loaded, still zero accelerated frames ----------
+			if (bPageLoaded && !bWatchdogHasAccelFrame && Impl->bWantsAcceleratedPaint
+				&& SincePageLoadSeconds >= AcceleratedPageLoadFallbackSeconds)
+			{
+				// CommitAcceleratedCpuFallback prints
+				//   "[WNB] fallback: page loaded but no accelerated frame for 2.0s -> CPU"
+				// and queues RecreateBrowserInstance(false) for the next Tick.
+				CommitAcceleratedCpuFallback(FString::Printf(
+					TEXT("fallback: page loaded but no accelerated frame for %.1fs"), SincePageLoadSeconds));
+				return;
+			}
+
+			// Countdown diagnostics while the fast test waits (0.5 s throttle).
+			// Only in the waiting window: nothing is logged once a frame arrived
+			// or the fallback committed.
+			if (bPageLoaded && !bWatchdogHasAccelFrame
+				&& SincePageLoadSeconds < AcceleratedPageLoadFallbackSeconds
+				&& NowSeconds - LastAcceleratedPageLoadWaitLogSeconds >= 0.5)
+			{
+				LastAcceleratedPageLoadWaitLogSeconds = NowSeconds;
+				UE_LOG(LogWebNative, Display,
+					TEXT("[WNB] fallback wait: page loaded, no accelerated frame yet (load_age=%.2fs/%.1fs accel_frames=%d idle=%.1fs)."),
+					SincePageLoadSeconds,
+					AcceleratedPageLoadFallbackSeconds,
+					AccelFrameArrivalCount,
+					IdleSeconds);
+			}
+
+			// Throttled trace (every 2 s) so a field log always shows whether the
+			// watchdog was armed and how long the accelerated path has been silent.
+			if (NowSeconds - LastAcceleratedNoFrameWatchdogLogSeconds >= 2.0)
+			{
+				LastAcceleratedNoFrameWatchdogLogSeconds = NowSeconds;
+				UE_LOG(LogWebNative, Display,
+					TEXT("[WNB] watchdog: armed=1 gpu_requested=%d accel_enabled=%d has_accel_frame=%d accel_frames=%d idle=%.1fs timeout=%.1fs page_load=%d load_age=%.1fs any_frame=%d committed=0."),
+					bUseGpuAcceleratedRendering ? 1 : 0,
+					Impl->bAcceleratedPaintEnabled ? 1 : 0,
+					bWatchdogHasAccelFrame ? 1 : 0,
+					AccelFrameArrivalCount,
+					IdleSeconds,
+					AcceleratedNoFrameWatchdogTimeoutSeconds,
+					bPageLoaded ? 1 : 0,
+					SincePageLoadSeconds,
+					Impl->HasReceivedFrame() ? 1 : 0);
+			}
+
+			if (IdleSeconds >= AcceleratedNoFrameWatchdogTimeoutSeconds)
+			{
+				// CommitAcceleratedCpuFallback logs "[WNB] <reason> -> fallback CPU"
+				// and queues RecreateBrowserInstance(false) for the next Tick.
+				CommitAcceleratedCpuFallback(FString::Printf(
+					TEXT("watchdog: no accelerated frames for %.1fs"), IdleSeconds));
+				return;
+			}
+		}
+		else
+		{
+			AcceleratedNoFrameWatchdogStart = 0.0;
+			LastAcceleratedPageLoadWaitLogSeconds = 0.0;
+		}
+	}
+#endif // PLATFORM_LINUX (accelerated-path watchdog / fast fallback test)
 
 	FIntPoint RequestedAcceleratedTextureSize = FIntPoint::ZeroValue;
 	{
@@ -8107,36 +8547,105 @@ bool SWebNativeBrowser::CopyAcceleratedFrame(const FWebNativeLinuxDmaBufFrame& F
 	//   1. Check if a persistent AcceleratedTexture exists and matches ContentSize.
 	//   2. If not, set PendingAcceleratedTextureSize → Tick calls CreateAcceleratedTexture.
 	//   3. If yes, call CopyDmaBufToTexture (mmap + RHIUpdateTexture2D).
-	FIntPoint ContentSize(InWidth, InHeight);
+	//
+	// ContentSize is CEF's coded_size (Frame.SourceSize), NOT the UE widget size.
+	// During CEF start-up and every size switch the two legitimately differ
+	// (e.g. 1280x720 frames while the Slate view is already 1920x1080); deriving
+	// the expected image from ViewSize would reject those valid dma-buf frames
+	// and rebuild the texture back and forth.
+	const FIntPoint ContentSize(
+		Frame.SourceSize.X > 0 ? Frame.SourceSize.X : InWidth,
+		Frame.SourceSize.Y > 0 ? Frame.SourceSize.Y : InHeight);
 	FScopeLock TextureGuard(&AcceleratedTextureLock);
 
-	// Discard stale frames during resize (same rationale as Windows path).
-	const FIntPoint IncomingSize(InWidth, InHeight);
-	if (AcceleratedTexture && AcceleratedTextureSize == ViewSize && IncomingSize != ViewSize)
+	if (!AcceleratedTexture || AcceleratedTextureSize != ContentSize)
 	{
-		static bool bLoggedStaleDropLinux = false;
-		if (!bLoggedStaleDropLinux)
+		// Follow the coded size, not ViewSize. Request the rebuild for this exact
+		// size only once: if the new texture is not there yet (or creation is
+		// refused under back-pressure) the frame is skipped instead of asking for
+		// a rebuild on every frame.
+		if (LastRequestedFrameTextureSize != ContentSize)
 		{
-			bLoggedStaleDropLinux = true;
-			UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: (Linux) dropping stale frame %dx%d (texture=%dx%d matches ViewSize=%dx%d)"),
-				InWidth, InHeight, AcceleratedTextureSize.X, AcceleratedTextureSize.Y, ViewSize.X, ViewSize.Y);
+			LastRequestedFrameTextureSize = ContentSize;
+			PendingAcceleratedTextureSize = ContentSize;
+			bOutRetryLater = true;
+			UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: CopyAcceleratedFrame (Vulkan DMA-BUF) coded size %dx%d != texture %dx%d, requesting one resize."),
+				ContentSize.X, ContentSize.Y, AcceleratedTextureSize.X, AcceleratedTextureSize.Y);
 		}
+		return false;
+	}
+
+	// The texture follows the coded size again, so a later size switch may
+	// request one new rebuild.
+	LastRequestedFrameTextureSize = FIntPoint::ZeroValue;
+
+	// ---- accelerated-frame health: empty probe (all modifiers) --------------
+	// The probe is layout agnostic (it samples raw bytes), so it must run for
+	// linear frames (modifier == 0) as well as tiled ones. Gating it on
+	// Frame.Modifier != 0 was the bug that left cloud renderers (which receive
+	// linear frames from CEF) stuck on a blank accelerated path forever.
+	static const bool bForceTiledGpu = !FPlatformMisc::GetEnvironmentVariable(TEXT("WNB_FORCE_TILED_GPU")).IsEmpty();
+
+	const int32 ThisAcceleratedFrame = ++AcceleratedFrameCounter;
+	const double NowSeconds = FPlatformTime::Seconds();
+	if (FirstAcceleratedFrameSeconds <= 0.0)
+	{
+		FirstAcceleratedFrameSeconds = NowSeconds;
+	}
+	// Short warm-up only while the GPU path is forced: the first frames of a
+	// new browser are legitimately empty.
+	const bool bWarmup = bForceTiledGpu && ((NowSeconds - FirstAcceleratedFrameSeconds) < 6.0);
+
+	// Probe the first frames closely, then periodically to keep the mmap cost
+	// bounded in production. The first frames decide the fallback, so they must
+	// not be skipped: waiting for a later sample would delay the browser
+	// re-creation until CEF is already busy loading the page.
+	const bool bProbeEmpty = (ThisAcceleratedFrame <= 30) || ((ThisAcceleratedFrame % 30) == 0);
+	bool bFrameEmpty = false;
+	if (bProbeEmpty)
+	{
+		bFrameEmpty = RHIHelper->IsDmaBufFrameEmpty(Frame, ContentSize);
+		AcceleratedEmptyFrameStreak = bFrameEmpty ? (AcceleratedEmptyFrameStreak + 1) : 0;
+	}
+
+	if (bFrameEmpty)
+	{
+		if (AcceleratedEmptyFrameStreak >= 3 && !bWarmup)
+		{
+			// CEF handed us dma-bufs that hold no pixels (NVIDIA GBM frames are
+			// never populated on this driver; cloud CEF can do the same with
+			// linear buffers). Degrade for good so the page is visible through
+			// CEF's OnPaint instead of staying blank.
+			CommitAcceleratedCpuFallback(TEXT("accelerated frames empty"));
+			bOutRetryLater = false;
+			return false;
+		}
+		// Never upload a frame that was just proven empty: for tiled buffers the
+		// row copy would push block-linear bytes into the host image, and for
+		// linear ones it would only paint a blank frame. Retry instead while the
+		// empty-frame streak builds up (also keeps the engine from counting it
+		// as a hard failure).
 		bOutRetryLater = true;
 		return false;
 	}
 
-	if (!AcceleratedTexture || AcceleratedTextureSize != ContentSize)
+	if (Frame.Modifier != 0)
 	{
-		PendingAcceleratedTextureSize = ContentSize;
-		bOutRetryLater = true;
-		static bool bLoggedOnce = false;
-		if (!bLoggedOnce)
+		// WNB_FORCE_TILED_GPU=1 enables the experimental tiled GPU copy path.
+		// Unset (default) keeps the production behaviour: try the cheap CPU
+		// upload, and hand the browser over to CEF's OnPaint as soon as the
+		// dma-buf frames are provably empty so the page stays visible.
+		if (bForceTiledGpu && RHIHelper->CopyTiledDmaBufToTexture(Frame, AcceleratedTexture, ContentSize))
 		{
-			bLoggedOnce = true;
-			UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: CopyAcceleratedFrame (Vulkan DMA-BUF) texture not ready: %dx%d (current size=%dx%d), requesting resize."),
-				InWidth, InHeight, AcceleratedTextureSize.X, AcceleratedTextureSize.Y);
+			AcceleratedFailureStreak = 0;
+			bHasAcceleratedFrame = true;
+			bHasFirstFrame = true;
+			bAcceleratedFrameDirty = true;
+			// Hit-test alpha invalidation must run on this path as well, or the
+			// mouse-transparency mask goes stale and clicks stop passing through.
+			InvalidateAcceleratedHitTestAlpha(DirtyRects, ContentSize);
+			return true;
 		}
-		return false;
 	}
 
 	// Plan D: upload DMA-BUF content into the persistent HOST_VISIBLE texture
@@ -8145,14 +8654,29 @@ bool SWebNativeBrowser::CopyAcceleratedFrame(const FWebNativeLinuxDmaBufFrame& F
 	// external VkCommandBuffer submission (which caused Xid 13 on NVIDIA).
 	if (!RHIHelper->UploadDmaBufToHostImage(Frame, AcceleratedTexture, ContentSize))
 	{
+		// Count every frame that could not be turned into a texture: this covers
+		// both a failed GPU copy (copy path above) and a failed CPU upload.
+		++AcceleratedFailureStreak;
 		static int32 FailCount = 0;
 		if ((++FailCount) % 60 == 1)
 		{
-			UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: CopyAcceleratedFrame UploadDmaBufToHostImage FAILED, count=%d, %dx%d"),
-				FailCount, InWidth, InHeight);
+			UE_LOG(LogWebNative, Warning, TEXT("WebNativeBrowser: CopyAcceleratedFrame UploadDmaBufToHostImage FAILED, count=%d, streak=%d, %dx%d, modifier=0x%llx"),
+				FailCount, AcceleratedFailureStreak, InWidth, InHeight,
+				static_cast<unsigned long long>(Frame.Modifier));
 		}
+		if (AcceleratedFailureStreak >= 3)
+		{
+			// Three consecutive failures mean the accelerated path is broken on
+			// this machine (e.g. CEF delivers linear buffers that cannot be
+			// uploaded). Switch CEF to its CPU OnPaint path for good.
+			CommitAcceleratedCpuFallback(FString::Printf(TEXT("accelerated path failed %d times"), AcceleratedFailureStreak));
+		}
+		bOutRetryLater = false;
 		return false;
 	}
+
+	// A frame made it through: the accelerated path is healthy again.
+	AcceleratedFailureStreak = 0;
 
 	bHasAcceleratedFrame = true;
 	bHasFirstFrame = true;
