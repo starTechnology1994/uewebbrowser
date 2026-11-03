@@ -231,7 +231,7 @@ void UWebNativeBrowserWidget::SynchronizeProperties()
 		{
 			View->SetViewSize(ViewSize);
 		}
-		View->SetRenderOptions(bUseGpuAcceleratedRendering && !RuntimeOptions.bOffGpu, bAllowCpuRenderFallback);
+		View->SetRenderOptions(bUseGpuAcceleratedRendering && !RuntimeOptions.bOffGpu && RuntimeOptions.bSharedTexture, bAllowCpuRenderFallback);
 		View->SetAcceptsInput(bAcceptsInput);
 		if (WebView != View)
 		{
@@ -282,7 +282,7 @@ TSharedRef<SWidget> UWebNativeBrowserWidget::RebuildWidget()
 	Args.InitialURL = InitialURL;
 	Args.ViewSize = ViewSize;
 	Args.FrameRate = FrameRate;
-	Args.bUseGpuAcceleratedRendering = bUseGpuAcceleratedRendering && !RuntimeOptions.bOffGpu;
+	Args.bUseGpuAcceleratedRendering = bUseGpuAcceleratedRendering && !RuntimeOptions.bOffGpu && RuntimeOptions.bSharedTexture;
 	Args.bAllowCpuRenderFallback = bAllowCpuRenderFallback;
 	Args.bShowCefPerformanceMonitor = RuntimeOptions.bShowCefPerformanceMonitor;
 	Args.bShowDownloadNotification = RuntimeOptions.bShowDownloadNotification;

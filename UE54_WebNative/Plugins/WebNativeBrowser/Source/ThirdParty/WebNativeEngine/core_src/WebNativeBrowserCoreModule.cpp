@@ -19,11 +19,19 @@
 #include "Misc/OutputDeviceHelper.h"
 #include "Misc/Paths.h"
 #include "Framework/Application/SlateApplication.h"
+#include "RHI.h"
+// UE 5.7 起 GRHIAdapterName / GRHIVendorId 从 RHI.h 迁到 RHIGlobals.h；
+// 5.1~5.6 没有这个头，用 __has_include 兼容两代。
+#if __has_include("RHIGlobals.h")
+#include "RHIGlobals.h"
+#endif
 
 #if PLATFORM_LINUX
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
@@ -37,6 +45,243 @@
 #endif
 
 DEFINE_LOG_CATEGORY(LogWebNative);
+
+#if PLATFORM_LINUX
+namespace
+{
+	const TCHAR* WnbVendorToString(EWnbGpuVendor Vendor)
+	{
+		switch (Vendor)
+		{
+		case EWnbGpuVendor::Nvidia: return TEXT("Nvidia");
+		case EWnbGpuVendor::Intel:  return TEXT("Intel");
+		case EWnbGpuVendor::Amd:    return TEXT("Amd");
+		case EWnbGpuVendor::Lisuan: return TEXT("Lisuan");
+		case EWnbGpuVendor::Other:  return TEXT("Other");
+		default:                    return TEXT("Unknown");
+		}
+	}
+
+	EWnbGpuVendor WnbVendorFromAdapterName(const FString& Name)
+	{
+		if (Name.IsEmpty())
+		{
+			return EWnbGpuVendor::Unknown;
+		}
+		if (Name.Contains(TEXT("NVIDIA"), ESearchCase::IgnoreCase) ||
+			Name.Contains(TEXT("GeForce"), ESearchCase::IgnoreCase) ||
+			Name.Contains(TEXT("Quadro"), ESearchCase::IgnoreCase) ||
+			Name.Contains(TEXT("Tesla"), ESearchCase::IgnoreCase))
+		{
+			return EWnbGpuVendor::Nvidia;
+		}
+		if (Name.Contains(TEXT("Intel"), ESearchCase::IgnoreCase))
+		{
+			return EWnbGpuVendor::Intel;
+		}
+		if (Name.Contains(TEXT("AMD"), ESearchCase::IgnoreCase) ||
+			Name.Contains(TEXT("Radeon"), ESearchCase::IgnoreCase))
+		{
+			return EWnbGpuVendor::Amd;
+		}
+		if (Name.Contains(TEXT("Lisuan"), ESearchCase::IgnoreCase))
+		{
+			return EWnbGpuVendor::Lisuan;
+		}
+		return EWnbGpuVendor::Unknown;
+	}
+
+	EWnbGpuVendor WnbVendorFromPciId(uint32 VendorId)
+	{
+		switch (VendorId)
+		{
+		case 0x10DE: return EWnbGpuVendor::Nvidia;
+		case 0x8086: return EWnbGpuVendor::Intel;
+		case 0x1002: return EWnbGpuVendor::Amd;
+		default:     return VendorId ? EWnbGpuVendor::Other : EWnbGpuVendor::Unknown;
+		}
+	}
+
+	/** 读 /sys/class/drm/cardN/device/vendor 作为不依赖 RHI 初始化的兜底。
+	 *  扫描全部 16 个节点，确定厂商（Nvidia/Intel/Amd/砺算）优先于 Other：
+	 *  服务器 BMC（ASPEED 等）常常是 card0，若它先返回 Other 会把后续
+	 *  真正的 NVIDIA 卡盖掉，导致 N 卡误走 DMA-BUF。 */
+	EWnbGpuVendor WnbVendorFromSysfs()
+	{
+		EWnbGpuVendor Fallback = EWnbGpuVendor::Unknown;
+		for (uint32 Index = 0; Index < 16; ++Index)
+		{
+			const FString Path = FString::Printf(TEXT("/sys/class/drm/card%u/device/vendor"), Index);
+			FILE* File = fopen(TCHAR_TO_UTF8(*Path), "r");
+			if (!File)
+			{
+				continue;
+			}
+			char Line[64] = {0};
+			const bool bRead = fgets(Line, sizeof(Line), File) != nullptr;
+			fclose(File);
+			if (!bRead)
+			{
+				continue;
+			}
+			const EWnbGpuVendor Vendor = WnbVendorFromPciId((uint32)strtoul(Line, nullptr, 16));
+			if (Vendor == EWnbGpuVendor::Unknown)
+			{
+				continue;
+			}
+			if (Vendor != EWnbGpuVendor::Other)
+			{
+				return Vendor;
+			}
+			if (Fallback == EWnbGpuVendor::Unknown)
+			{
+				Fallback = Vendor;
+			}
+		}
+		return Fallback;
+	}
+
+	/** 只有 NVIDIA 自己持有 DRM render 节点、且 nvidia_drm 已加载时，
+	 *  dma-buf 才是真的不可用。混合显卡笔记本上 CEF 实际跑在核显，
+	 *  dma-buf 仍然可用 —— 这种情况绝不能因为名字是 NVIDIA 就关掉它。 */
+	bool WnbNvidiaOwnsDrmRenderNode()
+	{
+		bool bHasNvidiaRenderNode = false;
+		for (uint32 Index = 128; Index < 140; ++Index)
+		{
+			const FString Path = FString::Printf(TEXT("/sys/class/drm/renderD%u/device/vendor"), Index);
+			FILE* File = fopen(TCHAR_TO_UTF8(*Path), "r");
+			if (!File)
+			{
+				continue;
+			}
+			char Line[64] = {0};
+			const bool bRead = fgets(Line, sizeof(Line), File) != nullptr;
+			fclose(File);
+			if (!bRead)
+			{
+				continue;
+			}
+			if ((uint32)strtoul(Line, nullptr, 16) == 0x10DE)
+			{
+				bHasNvidiaRenderNode = true;
+				break;
+			}
+		}
+		if (!bHasNvidiaRenderNode)
+		{
+			return false;
+		}
+
+		FILE* Modules = fopen("/proc/modules", "r");
+		if (!Modules)
+		{
+			return false;
+		}
+		char Line[512];
+		bool bHasDrmModule = false;
+		while (fgets(Line, sizeof(Line), Modules))
+		{
+			if (strncmp(Line, "nvidia_drm ", 11) == 0)
+			{
+				bHasDrmModule = true;
+				break;
+			}
+		}
+		fclose(Modules);
+		return bHasDrmModule;
+	}
+
+	EWnbGpuVendor WnbDetectGpuVendor(FString& OutAdapterName, const TCHAR*& OutSource, uint32& OutVendorId)
+	{
+		OutAdapterName = GRHIAdapterName;
+		OutSource      = TEXT("RHI");
+		OutVendorId    = GRHIVendorId;
+
+		EWnbGpuVendor Vendor = WnbVendorFromAdapterName(OutAdapterName);
+		if (Vendor != EWnbGpuVendor::Unknown)
+		{
+			return Vendor;
+		}
+
+		if (GRHIVendorId != 0)
+		{
+			OutSource = TEXT("VulkanId");
+			if (OutAdapterName.IsEmpty())
+			{
+				OutAdapterName = FString::Printf(TEXT("<rhi vendor 0x%04x>"), GRHIVendorId);
+			}
+			return WnbVendorFromPciId(GRHIVendorId);
+		}
+
+		OutSource = TEXT("sysfs");
+		OutVendorId = 0;
+		Vendor = WnbVendorFromSysfs();
+		if (Vendor == EWnbGpuVendor::Unknown)
+		{
+			OutSource = TEXT("none");
+		}
+		return Vendor;
+	}
+
+	/** 加速选路：N 卡独占 DRM 时跳过 DMA-BUF，改走 GPU 光栅（GPU 画 + 整帧读回）。
+	 *  其余厂商（Intel/AMD/砺算/识别不出）一律先试 DMA-BUF。
+	 *  offgpu=true 时完全不检测，保持老的纯 CPU 行为。 */
+	void WnbResolveAccelerationPlan(FWebNativeBrowserRuntimeOptions& Options)
+	{
+		const bool bExplicitGpuRaster       = Options.bGpuRasterExplicit;
+		const bool bExplicitSharedTexture   = Options.bSharedTextureExplicit;
+		const bool bConfiguredGpuRaster     = Options.bGpuRaster;
+		const bool bConfiguredSharedTexture = Options.bSharedTexture;
+
+		if (Options.bOffGpu)
+		{
+			Options.bGpuRaster     = bExplicitGpuRaster     ? bConfiguredGpuRaster     : false;
+			Options.bSharedTexture = bExplicitSharedTexture ? bConfiguredSharedTexture : true;
+			UE_LOG(LogWebNative, Display,
+				TEXT("[WNB] accel plan: offgpu=1 -> start at tier=CPU"));
+			return;
+		}
+
+		FString AdapterName;
+		const TCHAR* Source = TEXT("RHI");
+		uint32 VendorId = 0;
+		Options.GpuVendor      = WnbDetectGpuVendor(AdapterName, Source, VendorId);
+		Options.GpuAdapterName = AdapterName;
+
+		UE_LOG(LogWebNative, Display,
+			TEXT("[WNB] GPU detect: vendor=%s adapter=\"%s\" vendorId=0x%04x source=%s"),
+			WnbVendorToString(Options.GpuVendor), *Options.GpuAdapterName, VendorId, Source);
+
+		const bool bIsNvidia             = (Options.GpuVendor == EWnbGpuVendor::Nvidia);
+		const bool bNvidiaDmaBufUnusable = bIsNvidia && WnbNvidiaOwnsDrmRenderNode();
+
+		Options.bGpuRaster     = true;
+		Options.bSharedTexture = !bNvidiaDmaBufUnusable;
+
+		if (bIsNvidia && !bNvidiaDmaBufUnusable)
+		{
+			UE_LOG(LogWebNative, Display,
+				TEXT("[WNB] NVIDIA adapter without a DRM render node (hybrid GPU): keeping the DMA-BUF route"));
+		}
+
+		if (bExplicitGpuRaster)
+		{
+			Options.bGpuRaster = bConfiguredGpuRaster;
+		}
+		if (bExplicitSharedTexture)
+		{
+			Options.bSharedTexture = bConfiguredSharedTexture;
+		}
+
+		UE_LOG(LogWebNative, Display,
+			TEXT("[WNB] accel plan: offgpu=0 -> start at tier=%s (gpu_raster=%d shared_texture=%d)"),
+			Options.bSharedTexture ? TEXT("DMA-BUF") : (Options.bGpuRaster ? TEXT("GPU-Raster") : TEXT("CPU")),
+			Options.bGpuRaster ? 1 : 0,
+			Options.bSharedTexture ? 1 : 0);
+	}
+}
+#endif
 
 // Custom output device that writes only LogWebNative messages to a
 // dedicated file under Saved/Logs/cef/WebNativeBrowser.log.
@@ -408,6 +653,74 @@ public:
 		AppendCommonCommandLineSwitches(CommandLine);
 	}
 
+	// ── 现场调试用：从环境变量注入任意 Chromium 开关 ─────────────────────
+	// 格式：WNB_CEF_SWITCHES="--ozone-platform=headless --use-gl=egl"
+	// 目的：不用重编 CEF/插件，就能在服务器上逐个 A/B 试验 GPU 后端组合。
+	// 只影响 CEF 子进程启动参数，不影响 UE 渲染。
+	static void AppendEnvCommandLineSwitches(CefRefPtr<CefCommandLine> CommandLine)
+	{
+		if (!CommandLine)
+		{
+			return;
+		}
+
+		const FString Raw = FPlatformMisc::GetEnvironmentVariable(TEXT("WNB_CEF_SWITCHES"));
+		if (Raw.IsEmpty())
+		{
+			return;
+		}
+
+		TArray<FString> Tokens;
+		Raw.ParseIntoArrayWS(Tokens);
+
+		FString Applied;
+		for (FString Token : Tokens)
+		{
+			Token.TrimStartAndEndInline();
+			// 去掉前导的 '-' / '--'，CefCommandLine 只接受 switch 名
+			while (Token.StartsWith(TEXT("-")))
+			{
+				Token = Token.Mid(1);
+			}
+			if (Token.IsEmpty())
+			{
+				continue;
+			}
+
+			FString Name = Token;
+			FString Value;
+			int32 EqualsIndex = INDEX_NONE;
+			if (Token.FindChar(TEXT('='), EqualsIndex))
+			{
+				Name = Token.Left(EqualsIndex);
+				Value = Token.Mid(EqualsIndex + 1);
+			}
+			if (Name.IsEmpty())
+			{
+				continue;
+			}
+
+			if (Value.IsEmpty())
+			{
+				CommandLine->AppendSwitch(TCHAR_TO_UTF8(*Name));
+			}
+			else
+			{
+				CommandLine->AppendSwitchWithValue(TCHAR_TO_UTF8(*Name), TCHAR_TO_UTF8(*Value));
+			}
+			Applied += TEXT("--") + Token + TEXT(" ");
+		}
+
+		static bool bLoggedEnvSwitches = false;
+		if (!bLoggedEnvSwitches && !Applied.IsEmpty())
+		{
+			bLoggedEnvSwitches = true;
+			UE_LOG(LogWebNative, Warning,
+				TEXT("WebNativeBrowser: [CEF-SWITCHES] applied from WNB_CEF_SWITCHES: %s"),
+				*Applied);
+		}
+	}
+
 	// Called on the browser process *just before* CEF launches a helper
 	// process (renderer / GPU / utility). This is the supported way to
 	// inject command-line switches into a child whose binary we cannot
@@ -431,8 +744,29 @@ public:
 	// -- original AppendCommonCommandLineSwitches (unchanged) ---------------
 	void AppendCommonCommandLineSwitches(CefRefPtr<CefCommandLine> CommandLine)
 	{
+		AppendEnvCommandLineSwitches(CommandLine);
+
 		const FWebNativeBrowserRuntimeOptions& Options = FWebNativeBrowserCoreModule::Get().GetRuntimeOptions();
-		if (!Options.bOffGpu && FWebNativeBrowserRHIHelper::IsSupported())
+
+#if PLATFORM_LINUX
+		// Linux 专属：GPU 光栅化与共享纹理交付解耦。
+		// N 卡独占 DRM 时 dma-buf 内容对第三方上下文不可见，但 GPU 光栅
+		// （GPU 画 + OnPaint 整帧读回）完全可用，所以这条分支不要求共享纹理。
+		// 其他平台这段不编译，Windows 行为零变化。
+		if (Options.bGpuRaster)
+		{
+			CommandLine->AppendSwitch("enable-gpu");
+			CommandLine->AppendSwitch("enable-gpu-compositing");
+			CommandLine->AppendSwitch("enable-gpu-rasterization");
+			CommandLine->AppendSwitch("ignore-gpu-blocklist");
+		}
+		else
+#endif
+		if (!Options.bOffGpu && FWebNativeBrowserRHIHelper::IsSupported()
+#if PLATFORM_LINUX
+			&& Options.bSharedTexture          // 只有要共享纹理才开 GPU 合成
+#endif
+			)
 		{
 			CommandLine->AppendSwitch("enable-gpu");
 			CommandLine->AppendSwitch("enable-gpu-compositing");
@@ -1172,7 +1506,34 @@ void FWebNativeBrowserCoreModule::LoadRuntimeOptionsFromConfig()
 		GConfig->GetInt(Section, TEXT("debugging_port_max"), RuntimeOptions.RemoteDebuggingPortMax, GGameIni);
 		GConfig->GetString(Section, TEXT("cefcore"), RuntimeOptions.CefCoreArgs, GGameIni);
 		GConfig->GetString(Section, TEXT("cef_args"), RuntimeOptions.CefArgs, GGameIni);
+#if PLATFORM_LINUX
+		// 可选手动覆盖（默认不写进 ini）。GetBool 的返回值表示"配置里是否存在"，
+		// 用来区分"用户显式设过"和"没写、走自动选路"。
+		RuntimeOptions.bGpuRasterExplicit =
+			GConfig->GetBool(Section, TEXT("gpu_raster"), RuntimeOptions.bGpuRaster, GGameIni);
+		RuntimeOptions.bSharedTextureExplicit =
+			GConfig->GetBool(Section, TEXT("shared_texture"), RuntimeOptions.bSharedTexture, GGameIni);
+#endif
 	}
+
+	// 环境变量优先级最高（现场排障用）：WNB_GPU_RASTER=1/0、WNB_SHARED_TEXTURE=1/0
+	// 仅 Linux：这两个变量只影响 Linux 的加速选路，Windows 读到也不会改变行为。
+#if PLATFORM_LINUX
+	const FString EnvGpuRaster = FPlatformMisc::GetEnvironmentVariable(TEXT("WNB_GPU_RASTER"));
+	if (!EnvGpuRaster.IsEmpty())
+	{
+		RuntimeOptions.bGpuRaster = !EnvGpuRaster.Equals(TEXT("0"));
+		RuntimeOptions.bGpuRasterExplicit = true;
+	}
+	const FString EnvSharedTexture = FPlatformMisc::GetEnvironmentVariable(TEXT("WNB_SHARED_TEXTURE"));
+	if (!EnvSharedTexture.IsEmpty())
+	{
+		RuntimeOptions.bSharedTexture = !EnvSharedTexture.Equals(TEXT("0"));
+		RuntimeOptions.bSharedTextureExplicit = true;
+	}
+
+	WnbResolveAccelerationPlan(RuntimeOptions);
+#endif
 
 	bRuntimeOptionsLoaded = true;
 	UE_LOG(LogWebNative, Display, TEXT("WebNativeBrowser: runtime options loaded: clear_cache=%d, clear_log=%d, multi_open=%d, offgpu=%d, touch_events=%d, keyboard_f5=%d, ctrl_scale=%d, cefcore='%s', cef_args='%s'."),
