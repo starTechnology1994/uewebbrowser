@@ -255,7 +255,10 @@ BrowserEngine::BrowserEngine(const WNBBrowserCreateParams& Params, const WNBBrow
 	, CurrentPageURL(Params.InitialURL ? Params.InitialURL : "")
 	, ViewSize(Params.ViewSize)
 	, FrameRate(Params.FrameRate)
-	, bWantsAcceleratedPaint(Params.bUseGpuAcceleratedRendering)
+	// 共享纹理交付 = GPU 渲染能力 && 显式请求共享纹理。
+	// GPU-Raster 档（shared_texture=0）只让 CEF 用 GPU 渲染，不设置
+	// shared_texture_enabled，帧继续走 OnPaint 整帧读回。
+	, bWantsAcceleratedPaint(Params.bUseGpuAcceleratedRendering && Params.bWantSharedTexture)
 	, bAllowCpuRenderFallback(Params.bAllowCpuRenderFallback)
 	, bTransparentBackground(Params.bTransparentBackground)
 	, MessageDispatchBudgetPerFrame(Params.MessageDispatchBudgetPerFrame)

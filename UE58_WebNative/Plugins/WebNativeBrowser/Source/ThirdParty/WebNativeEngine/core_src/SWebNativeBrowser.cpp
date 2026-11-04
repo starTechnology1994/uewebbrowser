@@ -2247,6 +2247,17 @@ struct SWebNativeBrowser::FImpl final
 		CallbackProxy = new FCefUserDataProxy();
 		CallbackProxy->Target.store(this, std::memory_order_release);
 
+#if PLATFORM_LINUX
+		// 「请求共享纹理交付」只跟随 shared_texture 开关，不跟随 GPU 渲染开关。
+		// GPU-Raster 档（shared_texture=0 + gpu_raster=1）下 CEF 仍用 GPU 渲染，
+		// 但不请求 dma-buf：否则 CEF 永远等不到加速帧，page-load 后 2 秒触发
+		// 「降级误判」，把 GPU 浏览器重建为 CPU 浏览器（实例翻倍 + 软件渲染）。
+		if (!FWebNativeBrowserCoreModule::Get().GetRuntimeOptions().bSharedTexture)
+		{
+			bWantsAcceleratedPaint = false;
+		}
+#endif
+
 		FScopeLock Lock(&URLLock);
 		CurrentPageURL = InitialURL;
 	}
@@ -2408,6 +2419,11 @@ struct SWebNativeBrowser::FImpl final
 		Params.ViewSize.Height = ViewSize.Y;
 		Params.FrameRate = FrameRate;
 		Params.bUseGpuAcceleratedRendering = bAcceleratedPaintEnabled;
+		// 共享纹理交付意图与 GPU 渲染能力解耦：只有 UE 侧确实要走 dma-buf
+		// 加速帧路径（bWantsAcceleratedPaint，Linux 下已跟随 shared_texture）
+		// 才让 CEF 设置 windowless shared_texture_enabled=1。
+		// Windows 上 bWantsAcceleratedPaint 与旧语义完全一致，行为不变。
+		Params.bWantSharedTexture = bWantsAcceleratedPaint;
 		Params.bAllowCpuRenderFallback = bAllowCpuRenderFallback;
 		Params.bTransparentBackground = bTransparentBackground;
 		Params.MessageDispatchBudgetPerFrame = MessageDispatchBudgetPerFrame;
@@ -2418,8 +2434,9 @@ struct SWebNativeBrowser::FImpl final
 		// creates the browser without shared_texture_enabled, i.e. CEF uses
 		// its CPU OnPaint (kDefault) path.
 		UE_LOG(LogWebNative, Display,
-			TEXT("[WNB] CEF paint path: bWantsAcceleratedPaint=%d, bUseGpuAcceleratedRendering=%d (0 = CPU OnPaint)."),
-			bWantsAcceleratedPaint ? 1 : 0, bAcceleratedPaintEnabled ? 1 : 0);
+			TEXT("[WNB] CEF paint path: bWantsAcceleratedPaint=%d, bUseGpuAcceleratedRendering=%d, bWantSharedTexture=%d (0 = CPU OnPaint)."),
+			bWantsAcceleratedPaint ? 1 : 0, bAcceleratedPaintEnabled ? 1 : 0,
+			Params.bWantSharedTexture ? 1 : 0);
 #endif
 		BrowserHandle = wnb::WNBCreateBrowser(Params, MakeWNBCallbacks());
 		if (!BrowserHandle)
@@ -6889,6 +6906,12 @@ void SWebNativeBrowser::Tick(const FGeometry& AllottedGeometry, const double InC
 
 		const bool bWatchdogArmed = bUseGpuAcceleratedRendering
 			&& Impl->bAcceleratedPaintEnabled
+			// 只有"确实请求了加速帧"时才可能因为拿不到加速帧而降级。
+			// shared_texture=0 时（N 卡 GPU 光栅 + CPU 位图交付）bWantsAcceleratedPaint=0，
+			// CEF 本来就不会交付加速帧；若不排除这种情况，下面的 fast test 必然在
+			// page-load 后 2 秒触发，把 GPU 浏览器重建为 CPU 浏览器（实例数翻倍、
+			// CEF 退回软件渲染、Game 线程被整帧拷贝打满）。
+			&& Impl->bWantsAcceleratedPaint
 			&& !bAcceleratedPathCommittedToCpu.Load()
 			&& !ShouldDropPaintCallbacks();
 		if (bWatchdogArmed)
