@@ -213,7 +213,7 @@ namespace
 {
 constexpr double GWebNativeD3D12CopyTimeoutSeconds = 1.0;
 constexpr double GWebNativeD3D12AlphaTimeoutSeconds = 0.25;
-constexpr float GWebNativeD3D12WaitSleepSeconds = 0.0005f;
+constexpr float GWebNativeD3D12WaitSleepSeconds = 0.001f;
 
 struct FWebNativeD3D12CopySubmission
 {
