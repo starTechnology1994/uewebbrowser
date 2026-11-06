@@ -753,7 +753,11 @@ public:
 		// N 卡独占 DRM 时 dma-buf 内容对第三方上下文不可见，但 GPU 光栅
 		// （GPU 画 + OnPaint 整帧读回）完全可用，所以这条分支不要求共享纹理。
 		// 其他平台这段不编译，Windows 行为零变化。
-		if (Options.bGpuRaster)
+		// 必须同时要求 !bOffGpu：offgpu=true 的语义是"纯 CPU"，
+		// 若现场同时残留 gpu_raster=1（常见：先按 GPU-Raster 配过、
+		// 后来改 offgpu 忘了删 gpu_raster），本条分支会先命中并给 CEF
+		// 开 GPU，而 UE 侧仍按 offgpu 处理 → 两侧语义不一致、白占显存。
+		if (Options.bGpuRaster && !Options.bOffGpu)
 		{
 			CommandLine->AppendSwitch("enable-gpu");
 			CommandLine->AppendSwitch("enable-gpu-compositing");

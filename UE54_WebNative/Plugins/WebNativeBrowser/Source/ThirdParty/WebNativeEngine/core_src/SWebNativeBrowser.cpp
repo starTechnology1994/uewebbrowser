@@ -2437,6 +2437,26 @@ struct SWebNativeBrowser::FImpl final
 			TEXT("[WNB] CEF paint path: bWantsAcceleratedPaint=%d, bUseGpuAcceleratedRendering=%d, bWantSharedTexture=%d (0 = CPU OnPaint)."),
 			bWantsAcceleratedPaint ? 1 : 0, bAcceleratedPaintEnabled ? 1 : 0,
 			Params.bWantSharedTexture ? 1 : 0);
+		// The two facts are independent and used to be conflated: "shared texture
+		// delivered" (bAcceleratedPaintEnabled above) is NOT "CEF runs on the GPU".
+		// CEF's GPU pipeline is decided by the command line in
+		// WebNativeBrowserCoreModule::AppendCommonCommandLineSwitches, which on
+		// Linux enables GPU whenever gpu_raster is set (--enable-gpu* and no
+		// --disable-gpu), independently of shared_texture. Print that decision
+		// explicitly so a log can never again read "GPU-Raster tier" as "software".
+		{
+			const FWebNativeBrowserRuntimeOptions& GpuOptions =
+				FWebNativeBrowserCoreModule::Get().GetRuntimeOptions();
+			const bool bCefGpuCmdLine = (GpuOptions.bGpuRaster && !GpuOptions.bOffGpu)
+				|| (!GpuOptions.bOffGpu
+					&& FWebNativeBrowserRHIHelper::IsSupported()
+					&& GpuOptions.bSharedTexture);
+			UE_LOG(LogWebNative, Display,
+				TEXT("[WNB] CEF GPU rendering requested=%d (gpu_raster=%d shared_texture=%d)"),
+				bCefGpuCmdLine ? 1 : 0,
+				GpuOptions.bGpuRaster ? 1 : 0,
+				GpuOptions.bSharedTexture ? 1 : 0);
+		}
 #endif
 		BrowserHandle = wnb::WNBCreateBrowser(Params, MakeWNBCallbacks());
 		if (!BrowserHandle)
@@ -4608,6 +4628,12 @@ void SWebNativeBrowser::Construct(const FArguments& InArgs)
 		}
 	}
 
+	// Load [WebNative] empty_frame_grace (and the accel fallback thresholds) on the
+	// game thread *before* the browser exists. The dma-buf probe runs on CEF's
+	// paint thread and can see the very first frames before the first Tick, so the
+	// switch must already be resolved here; the function is idempotent.
+	LoadAcceleratedFallbackConfig();
+
 	CreateBrowserInstance(bUseGpuAcceleratedRendering);
 
 	// 注册到全局实例列表
@@ -4809,6 +4835,11 @@ void SWebNativeBrowser::CommitAcceleratedCpuFallback(const FString& ReasonText)
 		return;
 	}
 	bAcceleratedPathCommittedToCpu.Store(true);
+
+	// Grace clock belongs to the dma-buf path that just failed: do not carry it
+	// over if WNB_ALLOW_GPU_REENABLE brings the accelerated path back.
+	EmptyFrameProbeStartSeconds = 0.0;
+	LastEmptyFrameProbeLogSeconds = 0.0;
 
 	// Callers either describe the symptom ("watchdog: ...") or pass a complete
 	// "[WNB] fallback: ..." label. The latter prints "<reason> -> CPU" so the
@@ -6797,10 +6828,28 @@ void SWebNativeBrowser::LoadAcceleratedFallbackConfig()
 	AcceleratedPageLoadFallbackSeconds = FMath::Clamp(static_cast<double>(PageLoadSeconds), 0.5, 60.0);
 	AcceleratedNoFrameWatchdogTimeoutSeconds = FMath::Clamp(static_cast<double>(WatchdogSeconds), 0.5, 60.0);
 
+	// dma-buf empty-frame probe: align it with the same grace window instead of
+	// degrading on 3 consecutive empty probes (~0.1 s into CEF start-up).
+	// Reuses accel_fallback_after_pageload (no duplicate knob): the grace is the
+	// same value the fast page-load test already uses, so both exit paths agree.
+	// [WebNative] empty_frame_grace=0 restores the legacy 3-frame rule.
+	bool bGrace = true;
+	if (GConfig)
+	{
+		GConfig->GetBool(TEXT("WebNative"), TEXT("empty_frame_grace"), bGrace, GGameIni);
+	}
+	const FString EnvGrace = FPlatformMisc::GetEnvironmentVariable(TEXT("WNB_EMPTY_FRAME_GRACE"));
+	if (!EnvGrace.IsEmpty())
+	{
+		bGrace = !EnvGrace.Equals(TEXT("0"));
+	}
+	bEmptyFrameGraceEnabled.Store(bGrace);
+
 	UE_LOG(LogWebNative, Display,
-		TEXT("[WNB] accel fallback config: accel_fallback_after_pageload=%.1fs accel_watchdog_timeout=%.1fs (ini=%s)"),
+		TEXT("[WNB] accel fallback config: accel_fallback_after_pageload=%.1fs accel_watchdog_timeout=%.1fs empty_frame_grace=%d (ini=%s)"),
 		AcceleratedPageLoadFallbackSeconds,
 		AcceleratedNoFrameWatchdogTimeoutSeconds,
+		bEmptyFrameGraceEnabled.Load() ? 1 : 0,
 		GGameIni.IsEmpty() ? TEXT("<none>") : *GGameIni);
 #endif
 }
@@ -8623,22 +8672,75 @@ bool SWebNativeBrowser::CopyAcceleratedFrame(const FWebNativeLinuxDmaBufFrame& F
 	// bounded in production. The first frames decide the fallback, so they must
 	// not be skipped: waiting for a later sample would delay the browser
 	// re-creation until CEF is already busy loading the page.
-	const bool bProbeEmpty = (ThisAcceleratedFrame <= 30) || ((ThisAcceleratedFrame % 30) == 0);
+	// In grace mode an active empty streak is probed on every frame so the
+	// degrade decision lands exactly on the grace boundary (default 2.0 s)
+	// instead of waiting for the next periodic sample; the extra mmap sampling
+	// only happens while the accelerated path is already proven empty.
+	const bool bGraceMode = bEmptyFrameGraceEnabled.Load();
+	const bool bProbeEmpty = (ThisAcceleratedFrame <= 30) || ((ThisAcceleratedFrame % 30) == 0)
+		|| (bGraceMode && EmptyFrameProbeStartSeconds > 0.0);
 	bool bFrameEmpty = false;
 	if (bProbeEmpty)
 	{
 		bFrameEmpty = RHIHelper->IsDmaBufFrameEmpty(Frame, ContentSize);
 		AcceleratedEmptyFrameStreak = bFrameEmpty ? (AcceleratedEmptyFrameStreak + 1) : 0;
+		if (bFrameEmpty)
+		{
+			if (EmptyFrameProbeStartSeconds <= 0.0)
+			{
+				EmptyFrameProbeStartSeconds = NowSeconds;
+			}
+		}
+		else
+		{
+			// One non-empty probed frame proves the accelerated path delivers
+			// pixels again: the grace clock starts over.
+			EmptyFrameProbeStartSeconds = 0.0;
+		}
 	}
 
 	if (bFrameEmpty)
 	{
-		if (AcceleratedEmptyFrameStreak >= 3 && !bWarmup)
+		// Two decision rules, selected by [WebNative] empty_frame_grace:
+		//   1 (default): degrade only after the probe stayed empty for the same
+		//     grace window the fast page-load test uses (accel_fallback_after_pageload,
+		//     default 2.0 s). CEF's first dma-bufs are legitimately empty while the
+		//     compositor warms up, so ~0.1 s of empty frames must not be fatal.
+		//   0: legacy rule — 3 consecutive empty probes, no time window.
+		double EmptySeconds = 0.0;
+		bool bGraceExpired = false;
+		if (bGraceMode)
+		{
+			EmptySeconds = (EmptyFrameProbeStartSeconds > 0.0)
+				? (NowSeconds - EmptyFrameProbeStartSeconds)
+				: 0.0;
+			bGraceExpired = EmptySeconds >= AcceleratedPageLoadFallbackSeconds;
+			// Throttled probe trace: one line on the first empty probe, then at
+			// most every 0.5 s, so a field log shows the whole countdown without
+			// flooding 40 Hz of paint callbacks.
+			if (AcceleratedEmptyFrameStreak == 1
+				|| NowSeconds - LastEmptyFrameProbeLogSeconds >= 0.5)
+			{
+				LastEmptyFrameProbeLogSeconds = NowSeconds;
+				UE_LOG(LogWebNative, Warning,
+					TEXT("[WNB] dma-buf empty-frame probe: empty=%d elapsed=%.2fs grace=%.2fs"),
+					AcceleratedEmptyFrameStreak, EmptySeconds,
+					AcceleratedPageLoadFallbackSeconds);
+			}
+		}
+		else
+		{
+			bGraceExpired = AcceleratedEmptyFrameStreak >= 3;
+		}
+
+		if (bGraceExpired && !bWarmup)
 		{
 			// CEF handed us dma-bufs that hold no pixels (NVIDIA GBM frames are
 			// never populated on this driver; cloud CEF can do the same with
 			// linear buffers). Degrade for good so the page is visible through
-			// CEF's OnPaint instead of staying blank.
+			// CEF's OnPaint instead of staying blank. In grace mode this only
+			// happens after AcceleratedPageLoadFallbackSeconds of continuous
+			// empty frames, i.e. never on CEF's start-up burst.
 			CommitAcceleratedCpuFallback(TEXT("accelerated frames empty"));
 			bOutRetryLater = false;
 			return false;

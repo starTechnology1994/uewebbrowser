@@ -436,6 +436,18 @@ private:
 	int32 AcceleratedFailureStreak = 0;
 	double FirstAcceleratedFrameSeconds = 0.0;
 	TAtomic<bool> bAcceleratedPathCommittedToCpu{ false };
+	// dma-buf empty-frame probe (Linux). The old rule — "3 consecutive probed
+	// frames are empty -> degrade to CPU" — fires within ~0.1 s of CEF's first
+	// dma-buf, i.e. far inside `accel_fallback_after_pageload` (default 2.0 s),
+	// so a transient empty burst during CEF start-up permanently killed the
+	// accelerated path on 4090. With `empty_frame_grace=1` (default) the probe
+	// must stay empty for the whole grace window before degrading; one non-empty
+	// probed frame resets the clock. `empty_frame_grace=0` (or env
+	// WNB_EMPTY_FRAME_GRACE=0) restores the legacy 3-frame rule verbatim.
+	// Written from CEF's paint callback thread, configured once on the game thread.
+	double EmptyFrameProbeStartSeconds = 0.0;
+	double LastEmptyFrameProbeLogSeconds = 0.0;
+	TAtomic<bool> bEmptyFrameGraceEnabled{ true };
 	// Accelerated-path fallback timers (game thread only).
 	//
 	// Two independent exit tests, both fed by "has an *accelerated* frame ever
