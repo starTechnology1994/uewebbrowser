@@ -119,6 +119,113 @@ function Remove-EmptyDirectories
 	}
 }
 
+# ------------------------------------------------------------
+#  Build hard-fail gates (added with the alpha-SIMD library sync)
+#
+#  Gate 1 - UBT exit code: a non-zero UnrealBuildTool exit used to be only
+#  logged ("link may fail; obj is what matters"), so a compile error fell
+#  through to lib.exe / llvm-ar packaging the STALE objects of the previous
+#  build and the batch still printed [SUCCESS].
+#  Gate 2 - marker sentinel: every archive built here must contain a UTF-16
+#  build marker proving the current sources really reached the .lib/.a.
+#  Development/Editor archives carry "[WNB][ALPHA]" (UE_LOG literal); Shipping
+#  archives carry "alpha_mask_reduce" because UE_LOG compiles out under
+#  NO_LOGGING. Override with WNB_BUILD_SENTINEL / WNB_BUILD_SENTINEL_SHIPPING,
+#  disable the check with WNB_SKIP_BUILD_SENTINEL=1.
+# ------------------------------------------------------------
+function Get-BuildMarker
+{
+	param([switch]$Shipping)
+
+	if ($Shipping)
+	{
+		# UE_LOG expands to nothing under NO_LOGGING (UE_BUILD_SHIPPING), so the
+		# log-literal marker never reaches a Shipping archive. The ini key read by
+		# the very same alpha patch is a plain runtime literal and does survive.
+		if (-not [string]::IsNullOrEmpty($env:WNB_BUILD_SENTINEL_SHIPPING))
+		{
+			return $env:WNB_BUILD_SENTINEL_SHIPPING
+		}
+		return 'alpha_mask_reduce'
+	}
+	if (-not [string]::IsNullOrEmpty($env:WNB_BUILD_SENTINEL))
+	{
+		return $env:WNB_BUILD_SENTINEL
+	}
+	return '[WNB][ALPHA]'
+}
+
+function Assert-UbtSucceeded
+{
+	param(
+		[Parameter(Mandatory = $true)][int]$ExitCode,
+		[Parameter(Mandatory = $true)][string]$Stage,
+		[switch]$AllowLinkFailure
+	)
+
+	if ($ExitCode -eq 0)
+	{
+		return
+	}
+	if ($AllowLinkFailure)
+	{
+		Write-Host "         [WARN] $Stage : UBT exit $ExitCode (link-only failure tolerated; archive sentinel still has to pass)."
+		return
+	}
+	Write-Host "[FAIL] $Stage : UnrealBuildTool exited with code $ExitCode - refusing to package the stale objects of the previous build."
+	throw "UBT failed for $Stage (exit code $ExitCode)."
+}
+
+function Test-ArchiveMarker
+{
+	param(
+		[Parameter(Mandatory = $true)][string]$ArchivePath,
+		[Parameter(Mandatory = $true)][string]$Marker
+	)
+
+	$bytes = [System.IO.File]::ReadAllBytes($ArchivePath)
+	# TCHAR literals land in .rdata as UTF-16LE. Decode from both byte
+	# alignments so a marker starting on an odd file offset is still found.
+	$decoded = [System.Text.Encoding]::Unicode.GetString($bytes)
+	if ($decoded.Contains($Marker))
+	{
+		return $true
+	}
+	if ($bytes.Length -gt 2)
+	{
+		$shifted = [System.Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1)
+		return $shifted.Contains($Marker)
+	}
+	return $false
+}
+
+function Assert-ArchiveHasMarker
+{
+	param(
+		[Parameter(Mandatory = $true)][string]$ArchivePath,
+		[Parameter(Mandatory = $true)][string]$Stage,
+		[switch]$Shipping
+	)
+
+	$marker = Get-BuildMarker -Shipping:$Shipping
+	if ($env:WNB_SKIP_BUILD_SENTINEL -eq '1')
+	{
+		Write-Host "         [WARN] $Stage : sentinel check skipped (WNB_SKIP_BUILD_SENTINEL=1)."
+		return
+	}
+	if (-not (Test-Path -LiteralPath $ArchivePath -PathType Leaf))
+	{
+		Write-Host "[FAIL] $Stage : archive not found: $ArchivePath"
+		throw "Archive missing for $Stage : $ArchivePath"
+	}
+	if (-not (Test-ArchiveMarker -ArchivePath $ArchivePath -Marker $marker))
+	{
+		Write-Host "[FAIL] $Stage : sentinel '$marker' (UTF-16) not found in $ArchivePath - the archive was not built from the current sources."
+		throw "Build sentinel '$marker' missing in $ArchivePath"
+	}
+	Write-Host "         [OK] sentinel '$marker' present in $(Split-Path -Leaf $ArchivePath)"
+}
+
 function ConvertTo-VersionList
 {
 	param([Parameter(Mandatory = $true)][string]$Value)
@@ -718,7 +825,9 @@ function Invoke-WebNativeCoreUeWindowsBuild
 			'-NoPCH', '-NoHotReloadFromIDE')
 		Write-Host '  [Win64] Compiling WebNativeCoreUe.lib (-NoPCH, Editor target) ...'
 		& $buildBat @editorArgs
-		Write-Host "         UBT exit: $LASTEXITCODE (link may fail; obj is what matters)"
+		$ubtExit = $LASTEXITCODE
+		Write-Host "         UBT exit: $ubtExit (link may fail; obj is what matters)"
+		Assert-UbtSucceeded -ExitCode $ubtExit -Stage "$ProjectName/Win64 Development (WebNativeCoreUe)"
 
 		# 3. 打包 Editor 库（obj 落在插件的 Intermediate；UE5.1 无 x64 层，UE5.2+ 有）。
 		#    必须按引擎版本确定目录，不能用 -First 1 猜：历史遗留的无 x64 旧目录
@@ -743,6 +852,7 @@ function Invoke-WebNativeCoreUeWindowsBuild
 			throw "WebNativeCoreUe.lib packaging failed (exit code $LASTEXITCODE)."
 		}
 		Write-Host "  [Win64] Built $libDir\WebNativeCoreUe.lib"
+		Assert-ArchiveHasMarker -ArchivePath "$libDir\WebNativeCoreUe.lib" -Stage "$ProjectName/Win64 WebNativeCoreUe.lib"
 
 		# 4. UBT -NoPCH 编译 Game 目标
 		$gameArgs = @(
@@ -752,7 +862,9 @@ function Invoke-WebNativeCoreUeWindowsBuild
 			'-NoPCH', '-NoHotReloadFromIDE')
 		Write-Host '  [Win64] Compiling WebNativeCoreUeGame.lib (-NoPCH, Game target) ...'
 		& $buildBat @gameArgs
-		Write-Host "         UBT exit: $LASTEXITCODE (link may fail; obj is what matters)"
+		$ubtExit = $LASTEXITCODE
+		Write-Host "         UBT exit: $ubtExit (link may fail; obj is what matters)"
+		Assert-UbtSucceeded -ExitCode $ubtExit -Stage "$ProjectName/Win64 Development (WebNativeCoreUeGame)"
 
 		# 5. 打包 Game 库（obj 落在插件的 Intermediate；UE5.1 无 x64 层，UE5.2+ 有）
 		$archSub = if ([version]$EngineVersion -ge [version]'5.2') { 'x64\' } else { '' }
@@ -774,6 +886,7 @@ function Invoke-WebNativeCoreUeWindowsBuild
 			throw "WebNativeCoreUeGame.lib packaging failed (exit code $LASTEXITCODE)."
 		}
 		Write-Host "  [Win64] Built $libDir\WebNativeCoreUeGame.lib"
+		Assert-ArchiveHasMarker -ArchivePath "$libDir\WebNativeCoreUeGame.lib" -Stage "$ProjectName/Win64 WebNativeCoreUeGame.lib"
 
 		# 4b. UBT -NoPCH 编译 Game Shipping 目标（打包发布用；Shipping 下引擎
 		#     不提供 ensure/check/LLM/Trace 辅助符号，Game 库必须用 Shipping
@@ -785,7 +898,9 @@ function Invoke-WebNativeCoreUeWindowsBuild
 			'-NoPCH', '-NoHotReloadFromIDE')
 		Write-Host '  [Win64] Compiling WebNativeCoreUeShipping.lib (-NoPCH, Game Shipping) ...'
 		& $buildBat @gameShippingArgs
-		Write-Host "         UBT exit: $LASTEXITCODE (link may fail; obj is what matters)"
+		$ubtExit = $LASTEXITCODE
+		Write-Host "         UBT exit: $ubtExit (link may fail; obj is what matters)"
+		Assert-UbtSucceeded -ExitCode $ubtExit -Stage "$ProjectName/Win64 Shipping (WebNativeCoreUeShipping)"
 
 		# 5b. 打包 Game Shipping 库（obj 落在插件的 Intermediate；UE5.1 无 x64 层，UE5.2+ 有）
 		$archSub = if ([version]$EngineVersion -ge [version]'5.2') { 'x64\' } else { '' }
@@ -807,6 +922,7 @@ function Invoke-WebNativeCoreUeWindowsBuild
 			throw "WebNativeCoreUeShipping.lib packaging failed (exit code $LASTEXITCODE)."
 		}
 		Write-Host "  [Win64] Built $libDir\WebNativeCoreUeShipping.lib"
+		Assert-ArchiveHasMarker -ArchivePath "$libDir\WebNativeCoreUeShipping.lib" -Stage "$ProjectName/Win64 WebNativeCoreUeShipping.lib" -Shipping
 	}
 	finally
 	{
@@ -930,7 +1046,9 @@ function Invoke-WebNativeCoreUeLinuxBuild
 					'-NoPCH', '-NoHotReloadFromIDE')
 				Write-Host "  [$arch/$config] Compiling UE-layer core (-NoPCH) ..."
 				& $buildBat @ubtArgs
-				Write-Host "         UBT exit: $LASTEXITCODE (link may fail; obj is what matters)"
+				$ubtExit = $LASTEXITCODE
+				Write-Host "         UBT exit: $ubtExit (link may fail; obj is what matters)"
+				Assert-UbtSucceeded -ExitCode $ubtExit -Stage "$ProjectName/$arch/$config"
 
 				# 2. 定位 obj：<Plugin>\Intermediate\Build\<plat>\<arch>\UnrealGame\<config>\WebNativeBrowserCore。
 				#    UE5.2+ 的输出带架构层（Linux\x64、LinuxArm64\arm64），UE5.1 无架构层
@@ -974,6 +1092,7 @@ function Invoke-WebNativeCoreUeLinuxBuild
 					throw "llvm-ar failed for $outLib (exit code $LASTEXITCODE)."
 				}
 				Write-Host "  [$arch/$config] Built $outLib"
+				Assert-ArchiveHasMarker -ArchivePath $outLib -Stage "$ProjectName/$arch/$config $libName" -Shipping:($config -eq 'Shipping')
 			}
 		}
 	}
@@ -1183,7 +1302,9 @@ function Invoke-WebNativeCoreUeLinuxEditorBuild
 				'-NoPCH', '-NoHotReloadFromIDE')
 			Write-Host "  [$arch/Editor] Compiling UE-layer core (-NoPCH) ..."
 			& $buildBat @ubtArgs
-			Write-Host "         UBT exit: $LASTEXITCODE (link may fail; obj is what matters)"
+			$ubtExit = $LASTEXITCODE
+			Write-Host "         UBT exit: $ubtExit (link may fail; obj is what matters)"
+			Assert-UbtSucceeded -ExitCode $ubtExit -Stage "$ProjectName/$arch/Editor" -AllowLinkFailure
 
 			# 5. 定位 obj：<Plugin>\Intermediate\Build\<plat>\<arch>\UnrealEditor\Development\WebNativeBrowserCore。
 			#    UE5.2+ 带架构层（Linux\x64、LinuxArm64\arm64），UE5.1 无架构层（<hash>\...）；
@@ -1224,6 +1345,7 @@ function Invoke-WebNativeCoreUeLinuxEditorBuild
 				throw "llvm-ar failed for $outLib (exit code $LASTEXITCODE)."
 			}
 			Write-Host "  [$arch/Editor] Built $outLib"
+			Assert-ArchiveHasMarker -ArchivePath $outLib -Stage "$ProjectName/$arch/Editor libWebNativeCoreUeEditor.a"
 		}
 	}
 	finally

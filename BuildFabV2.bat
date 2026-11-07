@@ -3,6 +3,12 @@ setlocal EnableExtensions
 chcp 65001 >nul
 title WebNativeBrowser Fab V2 Package Builder (Closed Static-Library)
 
+:: HARDENING (two gates, so a failed compile can no longer print [SUCCESS]):
+::   1) doc\buildfab\Build-FabV2Packages.ps1 now checks the UnrealBuildTool exit
+::      code and aborts with [FAIL] on a non-zero result instead of packing the
+::      previous build's stale objects; the exit code propagates back here.
+::   2) after linking, every WebNativeCoreUe*.lib/.a must contain the UTF-16
+::      marker [WNB][ALPHA] (override: WNB_BUILD_SENTINEL, skip: WNB_SKIP_BUILD_SENTINEL=1).
 :: ============================================================
 ::  BuildFabV2.bat - Fab V2 source-compliant package builder
 ::  (closed static-library mode: Win64 .lib / Linux .a, no UE
@@ -89,6 +95,6 @@ echo.
 if "%RESULT%"=="0" (
     echo [SUCCESS] Fab V2 packages generated under e:\WebNativeBrowser\FabV2Release
 ) else (
-    echo [FAILED] Builder returned errors. Check the log above.
+    echo [FAIL] Builder returned errors - exit code %RESULT%. Check the log above.
 )
 exit /b %RESULT%

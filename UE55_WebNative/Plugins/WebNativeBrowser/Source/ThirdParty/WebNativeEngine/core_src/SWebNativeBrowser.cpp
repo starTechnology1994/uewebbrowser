@@ -6,6 +6,13 @@
 
 #include <atomic>
 
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#include <emmintrin.h>
+#define WNB_HAVE_SSE2 1
+#else
+#define WNB_HAVE_SSE2 0
+#endif
+
 #include "RHI.h"
 #include "RHICommandList.h"
 #include "DynamicRHI.h"
@@ -32,6 +39,7 @@
 #include "GenericPlatform/GenericPlatformInput.h"
 #include "Misc/ScopeExit.h"
 #include "Misc/ConfigCacheIni.h"
+#include "Misc/CString.h"
 #include "GenericPlatform/ITextInputMethodSystem.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
@@ -4605,6 +4613,8 @@ void SWebNativeBrowser::Construct(const FArguments& InArgs)
 	bShowDownloadNotification = InArgs._ShowDownloadNotification;
 	MouseTransparencyAlphaThreshold = FMath::Clamp(InArgs._MouseTransparencyAlphaThreshold, 0, 255);
 	HitTestAlphaBlockSize = FMath::Clamp(InArgs._MouseTransparencyMaskBlockSize, 1, 16);
+	// Resolve [WebNative] alpha-mask scan controls before CEF can deliver frames.
+	LoadAlphaMaskConfig();
 	EnsureInputPreProcessorRegistered();
 
 	SetCanTick(true);
@@ -8949,6 +8959,114 @@ void SWebNativeBrowser::InvalidateAcceleratedHitTestAlpha(const TArray<FIntRect>
 	}
 }
 
+void SWebNativeBrowser::LoadAlphaMaskConfig()
+{
+	if (bAlphaMaskConfigLoaded)
+	{
+		return;
+	}
+	bAlphaMaskConfigLoaded = true;
+
+	int32 SampleCount = 4;
+	bool bSkipEmpty = true;
+	bool bConfirm = true;
+	FString ReduceMode = TEXT("simd");
+	if (GConfig)
+	{
+		GConfig->GetInt(TEXT("WebNative"), TEXT("alpha_mask_sample"), SampleCount, GGameIni);
+		GConfig->GetBool(TEXT("WebNative"), TEXT("alpha_mask_skip_empty"), bSkipEmpty, GGameIni);
+		GConfig->GetBool(TEXT("WebNative"), TEXT("alpha_mask_confirm"), bConfirm, GGameIni);
+		GConfig->GetString(TEXT("WebNative"), TEXT("alpha_mask_reduce"), ReduceMode, GGameIni);
+	}
+
+	// Environment overrides win over the ini so a shipped package can be A/B
+	// tested without editing Game.ini on the target machine.
+	const FString EnvSample = FPlatformMisc::GetEnvironmentVariable(TEXT("WNB_ALPHA_MASK_SAMPLE"));
+	if (!EnvSample.IsEmpty())
+	{
+		SampleCount = FCString::Atoi(*EnvSample);
+	}
+	const FString EnvSkipEmpty = FPlatformMisc::GetEnvironmentVariable(TEXT("WNB_ALPHA_MASK_SKIP_EMPTY"));
+	if (!EnvSkipEmpty.IsEmpty())
+	{
+		bSkipEmpty = !EnvSkipEmpty.Equals(TEXT("0"));
+	}
+	const FString EnvConfirm = FPlatformMisc::GetEnvironmentVariable(TEXT("WNB_ALPHA_MASK_CONFIRM"));
+	if (!EnvConfirm.IsEmpty())
+	{
+		bConfirm = !EnvConfirm.Equals(TEXT("0"));
+	}
+	const FString EnvReduce = FPlatformMisc::GetEnvironmentVariable(TEXT("WNB_ALPHA_MASK_REDUCE"));
+	if (!EnvReduce.IsEmpty())
+	{
+		ReduceMode = EnvReduce;
+	}
+
+	// Only the documented modes exist (0 legacy / 1 centre / 4 corners / 16
+	// stride-2 grid); a malformed value must not silently introduce an
+	// unvalidated pattern.
+	if (SampleCount != 0 && SampleCount != 1 && SampleCount != 4 && SampleCount != 16)
+	{
+		SampleCount = 4;
+	}
+	if (ReduceMode.Equals(TEXT("sample"), ESearchCase::IgnoreCase))
+	{
+		AlphaMaskReduceMode = EAlphaMaskReduceMode::Sample;
+	}
+	else if (ReduceMode.Equals(TEXT("full"), ESearchCase::IgnoreCase))
+	{
+		AlphaMaskReduceMode = EAlphaMaskReduceMode::Full;
+	}
+	else
+	{
+		// "simd" (default) and any unknown value use the exact SSE2 path.
+		AlphaMaskReduceMode = EAlphaMaskReduceMode::Simd;
+	}
+	AlphaMaskSampleCount = SampleCount;
+	bAlphaMaskSkipEmpty = bSkipEmpty;
+	bAlphaMaskConfirm = bConfirm;
+}
+
+void SWebNativeBrowser::LogAlphaMaskStatsLocked()
+{
+	const double NowSeconds = FPlatformTime::Seconds();
+	if (AlphaMaskLogWindowStart <= 0.0)
+	{
+		AlphaMaskLogWindowStart = NowSeconds;
+		return;
+	}
+	if (NowSeconds - AlphaMaskLogWindowStart < 5.0)
+	{
+		return;
+	}
+
+	const double AverageCostMs = AlphaMaskLogRebuilds > 0
+		? AlphaMaskLogCostMs / static_cast<double>(AlphaMaskLogRebuilds)
+		: 0.0;
+	const TCHAR* ModeName = TEXT("simd");
+	if (AlphaMaskReduceMode == EAlphaMaskReduceMode::Sample)
+	{
+		ModeName = TEXT("sample");
+	}
+	else if (AlphaMaskReduceMode == EAlphaMaskReduceMode::Full)
+	{
+		ModeName = TEXT("full");
+	}
+	UE_LOG(LogWebNative, Display,
+		TEXT("[WNB][ALPHA] rebuild=%d rects=%d mode=%s skip=%d cost=%.3fms"),
+		AlphaMaskLogRebuilds,
+		AlphaMaskLogRects,
+		ModeName,
+		AlphaMaskLogSkips,
+		AverageCostMs);
+
+	AlphaMaskLogRebuilds = 0;
+	AlphaMaskLogRects = 0;
+	AlphaMaskLogSkips = 0;
+	AlphaMaskLogCostMs = 0.0;
+	AlphaMaskLogWindowStart = NowSeconds;
+}
+
 void SWebNativeBrowser::StoreHitTestAlpha(const TArray<uint8>& FrameData, int32 InWidth, int32 InHeight, const TArray<FIntRect>& DirtyRects)
 {
 	if (FrameData.Num() != InWidth * InHeight * 4)
@@ -8970,17 +9088,32 @@ void SWebNativeBrowser::StoreHitTestAlpha(const TArray<uint8>& FrameData, int32 
 	}
 	bHitTestAlphaUsesGpu = false;
 
+	const double RebuildStartSeconds = FPlatformTime::Seconds();
 	const int32 BlockSize = FMath::Clamp(HitTestAlphaBlockSize, 1, 16);
 	const FIntPoint NewAlphaSize(
 		FMath::DivideAndRoundUp(InWidth, BlockSize),
 		FMath::DivideAndRoundUp(InHeight, BlockSize));
 
-	const bool bFullRebuild = DirtyRects.Num() == 0
-		|| HitTestAlphaSourceSize != FIntPoint(InWidth, InHeight)
-		|| HitTestAlphaSize != NewAlphaSize
-		|| CachedHitTestAlphaBlockSize != BlockSize
-		|| HitTestAlpha.Num() != NewAlphaSize.X * NewAlphaSize.Y;
+	// The cached mask is reusable only while it still describes exactly this
+	// frame geometry, block size and element count - the same predicate the
+	// legacy bFullRebuild test used for everything except the dirty list.
+	const bool bMaskMatchesFrame =
+		HitTestAlphaSourceSize == FIntPoint(InWidth, InHeight)
+		&& HitTestAlphaSize == NewAlphaSize
+		&& CachedHitTestAlphaBlockSize == BlockSize
+		&& HitTestAlpha.Num() == NewAlphaSize.X * NewAlphaSize.Y;
 
+	// CEF can deliver a frame whose dirty list is empty even though the mask is
+	// still valid. Rebuilding then would rescan the whole frame and produce the
+	// exact same bytes, which is where the periodic full-frame spike came from.
+	if (DirtyRects.Num() == 0 && bAlphaMaskSkipEmpty && bMaskMatchesFrame)
+	{
+		++AlphaMaskLogSkips;
+		LogAlphaMaskStatsLocked();
+		return;
+	}
+
+	const bool bFullRebuild = DirtyRects.Num() == 0 || !bMaskMatchesFrame;
 	if (bFullRebuild)
 	{
 		HitTestAlpha.SetNumZeroed(NewAlphaSize.X * NewAlphaSize.Y);
@@ -8989,7 +9122,63 @@ void SWebNativeBrowser::StoreHitTestAlpha(const TArray<uint8>& FrameData, int32 
 		CachedHitTestAlphaBlockSize = BlockSize;
 	}
 
-	auto UpdateMaskRect = [this, &FrameData, InWidth, InHeight, BlockSize](const FIntRect& SourceRect)
+	const int32 SampleCount = AlphaMaskSampleCount;
+	// reduce=simd stores the exact block max, so it is equivalent to full at any
+	// threshold. sample mode remains available for A/B; full is the baseline.
+	const bool bUseSampleMode = (AlphaMaskReduceMode == EAlphaMaskReduceMode::Sample);
+	const bool bUseSimd = (AlphaMaskReduceMode == EAlphaMaskReduceMode::Simd);
+	auto ReadAlphaAt = [&FrameData, InWidth](int32 SourceX, int32 SourceY) -> uint8
+	{
+		return FrameData[(SourceY * InWidth + SourceX) * 4 + 3];
+	};
+	// Exact per-pixel max over one block. Used by full mode, by simd's edge-block
+	// fallback, and by the conservative sample-confirm pass.
+	auto FullScanBlock = [&FrameData, InWidth](int32 MinX, int32 MinY, int32 MaxX, int32 MaxY) -> uint8
+	{
+		uint8 Alpha = 0;
+		for (int32 SourceY = MinY; SourceY < MaxY; ++SourceY)
+		{
+			const uint8* Row = FrameData.GetData() + (SourceY * InWidth + MinX) * 4 + 3;
+			for (int32 SourceX = MinX; SourceX < MaxX; ++SourceX)
+			{
+				Alpha = FMath::Max(Alpha, *Row);
+				Row += 4;
+			}
+		}
+		return Alpha;
+	};
+	// simd: SSE2 pmaxub over a full 8x8 block. BGRA stride 4, alpha byte 3.
+	// Each row is 32 bytes = 2 unaligned 16-byte loads; mask each 32-bit lane's
+	// RGB bytes to 0 (keeping alpha in byte 3), max-accumulate all 8 rows, then
+	// horizontally fold the 16 byte lanes. The result is the true block max, so
+	// the mask is byte-identical to full for any threshold.
+	// Edge blocks (width/height < 8) and non-SSE2 builds take FullScanBlock.
+	auto SimdMaxBlock = [&FrameData, InWidth, &FullScanBlock](int32 MinX, int32 MinY, int32 MaxX, int32 MaxY) -> uint8
+	{
+#if defined(WNB_HAVE_SSE2) && WNB_HAVE_SSE2
+		const __m128i AlphaMask = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+		__m128i Acc = _mm_setzero_si128();
+		for (int32 Row = 0; Row < 8; ++Row)
+		{
+			const uint8* Pixels = FrameData.GetData() + ((MinY + Row) * InWidth + MinX) * 4;
+			__m128i A = _mm_loadu_si128(reinterpret_cast<const __m128i*>(Pixels));
+			__m128i B = _mm_loadu_si128(reinterpret_cast<const __m128i*>(Pixels + 16));
+			A = _mm_and_si128(A, AlphaMask);
+			B = _mm_and_si128(B, AlphaMask);
+			Acc = _mm_max_epu8(Acc, _mm_max_epu8(A, B));
+		}
+		Acc = _mm_max_epu8(Acc, _mm_srli_si128(Acc, 8));
+		Acc = _mm_max_epu8(Acc, _mm_srli_si128(Acc, 4));
+		Acc = _mm_max_epu8(Acc, _mm_srli_si128(Acc, 2));
+		Acc = _mm_max_epu8(Acc, _mm_srli_si128(Acc, 1));
+		return static_cast<uint8>(_mm_cvtsi128_si32(Acc) & 0xFF);
+#else
+		return FullScanBlock(MinX, MinY, MaxX, MaxY);
+#endif
+	};
+
+	auto UpdateMaskRect = [this, &FrameData, InWidth, InHeight, BlockSize, SampleCount,
+		bUseSampleMode, bUseSimd, &ReadAlphaAt, &FullScanBlock, &SimdMaxBlock](const FIntRect& SourceRect)
 	{
 		const int32 MinX = FMath::Clamp(SourceRect.Min.X, 0, InWidth);
 		const int32 MinY = FMath::Clamp(SourceRect.Min.Y, 0, InHeight);
@@ -9015,14 +9204,73 @@ void SWebNativeBrowser::StoreHitTestAlpha(const TArray<uint8>& FrameData, int32 
 				const int32 SourceMaxY = FMath::Min(SourceMinY + BlockSize, InHeight);
 
 				uint8 MaxAlpha = 0;
-				for (int32 SourceY = SourceMinY; SourceY < SourceMaxY; ++SourceY)
+				const bool bSimdBlock = bUseSimd
+					&& BlockSize == 8
+					&& (SourceMaxX - SourceMinX) == 8
+					&& (SourceMaxY - SourceMinY) == 8;
+				if (bSimdBlock)
 				{
-					const uint8* Row = FrameData.GetData() + (SourceY * InWidth + SourceMinX) * 4 + 3;
-					for (int32 SourceX = SourceMinX; SourceX < SourceMaxX; ++SourceX)
+					// Exact block max via SSE2 pmaxub (byte-identical to full).
+					MaxAlpha = SimdMaxBlock(SourceMinX, SourceMinY, SourceMaxX, SourceMaxY);
+				}
+				else if (!bUseSampleMode)
+				{
+					// full mode, or the exact fallback for simd edge blocks
+					// (width/height < 8) and non-SSE2 builds.
+					MaxAlpha = FullScanBlock(SourceMinX, SourceMinY, SourceMaxX, SourceMaxY);
+				}
+				else if (SampleCount <= 0)
+				{
+					// sample mode with sample=0: exact per-pixel max.
+					MaxAlpha = FullScanBlock(SourceMinX, SourceMinY, SourceMaxX, SourceMaxY);
+				}
+				else if (SampleCount == 1)
+				{
+					// Single centre sample: cheapest possible probe.
+					const int32 CenterX = SourceMinX + (SourceMaxX - SourceMinX - 1) / 2;
+					const int32 CenterY = SourceMinY + (SourceMaxY - SourceMinY - 1) / 2;
+					MaxAlpha = ReadAlphaAt(CenterX, CenterY);
+				}
+				else if (SampleCount >= 16)
+				{
+					// sample=16: 4x4 grid over the block. Step 2 on the production
+					// 8x8 block (offsets 0,2,4,6 on both axes), so 1px strokes and
+					// anti-aliased diagonals are much more likely to be sampled than
+					// by the four-corner probe. Step scales for other block sizes.
+					const int32 LastX = SourceMaxX - 1;
+					const int32 LastY = SourceMaxY - 1;
+					const int32 StepX = FMath::Max(1, (SourceMaxX - SourceMinX) / 4);
+					const int32 StepY = FMath::Max(1, (SourceMaxY - SourceMinY) / 4);
+					for (int32 SampleY = 0; SampleY < 4; ++SampleY)
 					{
-						MaxAlpha = FMath::Max(MaxAlpha, *Row);
-						Row += 4;
+						const int32 Y = FMath::Min(SourceMinY + SampleY * StepY, LastY);
+						for (int32 SampleX = 0; SampleX < 4; ++SampleX)
+						{
+							const int32 X = FMath::Min(SourceMinX + SampleX * StepX, LastX);
+							MaxAlpha = FMath::Max(MaxAlpha, ReadAlphaAt(X, Y));
+						}
 					}
+				}
+				else
+				{
+					// sample=4: four block corners. Taking the max (not an average)
+					// keeps translucent content classified as opaque, so a block is
+					// never reported MORE transparent than the legacy max scan when
+					// any of the four probes is non-transparent.
+					const int32 LastX = SourceMaxX - 1;
+					const int32 LastY = SourceMaxY - 1;
+					MaxAlpha = FMath::Max(
+						FMath::Max(ReadAlphaAt(SourceMinX, SourceMinY), ReadAlphaAt(LastX, SourceMinY)),
+						FMath::Max(ReadAlphaAt(SourceMinX, LastY), ReadAlphaAt(LastX, LastY)));
+				}
+
+				// Conservative confirm pass (sample mode only): sampling can only
+				// UNDER-estimate the block max, so a candidate-transparent block
+				// (sampled max <= threshold) is re-scanned exactly.
+				if (bUseSampleMode && SampleCount > 0 && bAlphaMaskConfirm
+					&& MaxAlpha <= MouseTransparencyAlphaThreshold)
+				{
+					MaxAlpha = FullScanBlock(SourceMinX, SourceMinY, SourceMaxX, SourceMaxY);
 				}
 
 				HitTestAlpha[MaskY * HitTestAlphaSize.X + MaskX] = MaxAlpha;
@@ -9033,13 +9281,20 @@ void SWebNativeBrowser::StoreHitTestAlpha(const TArray<uint8>& FrameData, int32 
 	if (bFullRebuild)
 	{
 		UpdateMaskRect(FIntRect(0, 0, InWidth, InHeight));
-		return;
+	}
+	else
+	{
+		for (const FIntRect& DirtyRect : DirtyRects)
+		{
+			UpdateMaskRect(DirtyRect);
+		}
 	}
 
-	for (const FIntRect& DirtyRect : DirtyRects)
-	{
-		UpdateMaskRect(DirtyRect);
-	}
+	// Debug-only mask dump removed from the final package.
+	++AlphaMaskLogRebuilds;
+	AlphaMaskLogRects += DirtyRects.Num();
+	AlphaMaskLogCostMs += (FPlatformTime::Seconds() - RebuildStartSeconds) * 1000.0;
+	LogAlphaMaskStatsLocked();
 }
 
 void SWebNativeBrowser::ConsumeCompletedGpuAlphaTile(const FWebNativeAlphaTileResult& Result) const

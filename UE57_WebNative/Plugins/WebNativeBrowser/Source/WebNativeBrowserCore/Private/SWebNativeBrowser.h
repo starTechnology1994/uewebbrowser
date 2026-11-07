@@ -237,6 +237,8 @@ private:
 	void ResetHitTestAlphaCache();
 	void ResetHitTestAlphaCacheLocked();
 	void InvalidateAcceleratedHitTestAlpha(const TArray<FIntRect>& DirtyRects, const FIntPoint& SourceSize) const;
+	void LoadAlphaMaskConfig();
+	void LogAlphaMaskStatsLocked();
 	void StoreHitTestAlpha(const TArray<uint8>& FrameData, int32 InWidth, int32 InHeight, const TArray<FIntRect>& DirtyRects);
 	bool ReadAcceleratedHitTestAlpha(const FIntPoint& BrowserPoint, uint8& OutAlpha, bool bAllowReadbackRequest, bool bBlockingReadback = false) const;
 	void ConsumeCompletedGpuAlphaTile(const FWebNativeAlphaTileResult& Result) const;
@@ -315,6 +317,31 @@ private:
 	mutable FIntPoint HitTestAlphaSourceSize = FIntPoint::ZeroValue;
 	int32 HitTestAlphaBlockSize = 1;
 	mutable int32 CachedHitTestAlphaBlockSize = 0;
+	// Alpha-mask scan controls ([WebNative] alpha_mask_reduce / alpha_mask_sample /
+	// alpha_mask_skip_empty / alpha_mask_confirm, overridable with the matching
+	// WNB_ALPHA_MASK_* env vars).
+	// reduce=simd (default): SSE2 pmaxub byte-wise max over the block, exact at any
+	// threshold (stores the true block max, same as full).
+	// reduce=sample: legacy 1/4/16-point sampling (+ optional exact confirm).
+	// reduce=full: legacy per-pixel max scan (byte-identical baseline).
+	// skip_empty reuses the mask when CEF reports no dirty rects and the cached mask
+	// still matches the frame. confirm=1 re-scans sampled-transparent blocks exactly.
+	enum class EAlphaMaskReduceMode : uint8
+	{
+		Simd,
+		Sample,
+		Full
+	};
+	EAlphaMaskReduceMode AlphaMaskReduceMode = EAlphaMaskReduceMode::Simd;
+	int32 AlphaMaskSampleCount = 4;
+	bool bAlphaMaskSkipEmpty = true;
+	bool bAlphaMaskConfirm = true;
+	bool bAlphaMaskConfigLoaded = false;
+	int32 AlphaMaskLogRebuilds = 0;
+	int32 AlphaMaskLogRects = 0;
+	int32 AlphaMaskLogSkips = 0;
+	double AlphaMaskLogCostMs = 0.0;
+	double AlphaMaskLogWindowStart = 0.0;
 	mutable bool bHitTestAlphaUsesGpu = false;
 	mutable TArray<FGpuAlphaTile, TInlineAllocator<GpuAlphaTileCapacity>> GpuAlphaTiles;
 	mutable FPendingGpuAlphaTile PendingGpuAlphaTile;
