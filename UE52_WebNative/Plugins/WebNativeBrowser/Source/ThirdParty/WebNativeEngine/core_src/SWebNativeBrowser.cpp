@@ -9029,13 +9029,17 @@ void SWebNativeBrowser::LoadAlphaMaskConfig()
 
 void SWebNativeBrowser::LogAlphaMaskStatsLocked()
 {
+	// 汇总日志输出间隔：60 秒一条（约 60 条/小时、每条约 110B，长期运行也不会
+	// 撑大日志；需要更密的样本时用 alpha_mask_reduce=full|sample 对照即可）。
+	static constexpr double AlphaMaskLogIntervalSeconds = 60.0;
+
 	const double NowSeconds = FPlatformTime::Seconds();
 	if (AlphaMaskLogWindowStart <= 0.0)
 	{
 		AlphaMaskLogWindowStart = NowSeconds;
 		return;
 	}
-	if (NowSeconds - AlphaMaskLogWindowStart < 5.0)
+	if (NowSeconds - AlphaMaskLogWindowStart < AlphaMaskLogIntervalSeconds)
 	{
 		return;
 	}
