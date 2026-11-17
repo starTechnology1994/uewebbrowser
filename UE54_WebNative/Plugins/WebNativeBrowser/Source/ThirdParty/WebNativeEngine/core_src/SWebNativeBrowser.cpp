@@ -7245,6 +7245,67 @@ void SWebNativeBrowser::Tick(const FGeometry& AllottedGeometry, const double InC
 	}
 	if (bEnableTransparentScenePrimitiveEvents)
 	{
+		// ---- 关卡切换自愈 ----
+		// OpenLevel 会销毁旧 PlayerController，而桥接里保存的是旧 PC 的弱指针，
+		// 且控件侧只在 RebuildWidget/SynchronizeProperties 时才会把新 PC 推进来。
+		// 结果是切关卡后桥接永远"无法激活"，模型的 BeginCursorOver/EndCursorOver/
+		// Clicked/Released 全部不再触发。这里在"绑定的 PC 已失效"时，从当前活动
+		// 世界找回唯一的本地 PC 并重绑（重绑本身幂等：SetTransparentScenePrimitiveEvents
+		// 内部按 bPlayerChanged 判断，见其实现）。
+		if (!bUse3DWidgetComponentMode && !IsValid(TransparentScenePrimitivePlayer.Get()))
+		{
+			// 节流：没有 PC 的过渡关卡不每帧枚举世界。
+			static constexpr uint64 RebindAttemptIntervalFrames = 30;
+			if (GFrameCounter - LastTransparentSceneRebindFrame >= RebindAttemptIntervalFrames)
+			{
+				LastTransparentSceneRebindFrame = GFrameCounter;
+
+				APlayerController* UniqueLocalPC = nullptr;
+				int32 LocalPCCount = 0;
+				if (GEngine)
+				{
+					for (const FWorldContext& WorldContext : GEngine->GetWorldContexts())
+					{
+						if (WorldContext.WorldType != EWorldType::Game && WorldContext.WorldType != EWorldType::PIE)
+						{
+							continue;
+						}
+						UWorld* CandidateWorld = WorldContext.World();
+						if (!CandidateWorld || CandidateWorld->bIsTearingDown)
+						{
+							continue;
+						}
+						for (FConstPlayerControllerIterator It = CandidateWorld->GetPlayerControllerIterator(); It; ++It)
+						{
+							APlayerController* Candidate = It->Get();
+							if (!IsValid(Candidate) || !Candidate->IsLocalController())
+							{
+								continue;
+							}
+							++LocalPCCount;
+							if (LocalPCCount == 1)
+							{
+								UniqueLocalPC = Candidate;
+							}
+						}
+					}
+				}
+
+				// 只在"唯一本地玩家"时重绑：分屏 / 多 PIE 窗口下不猜，保持旧行为。
+				if (LocalPCCount == 1 && IsValid(UniqueLocalPC))
+				{
+					SetTransparentScenePrimitiveEvents(true, UniqueLocalPC);
+					if (LastTransparentSceneRebindLoggedPlayer.Get() != UniqueLocalPC)
+					{
+						LastTransparentSceneRebindLoggedPlayer = UniqueLocalPC;
+						UE_LOG(LogWebNative, Display,
+							TEXT("WebNativeBrowser: transparent scene Primitive bridge rebound to %s after level change."),
+							*GetNameSafe(UniqueLocalPC));
+					}
+				}
+			}
+		}
+
 		TryActivateTransparentScenePrimitiveEventBridge();
 		ReleaseCompletedTransparentScenePrimitiveButtons();
 		// Freeze ownership for the complete Down-Move-Up sequence. In particular,
