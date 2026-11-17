@@ -1179,6 +1179,54 @@ function Invoke-WebNativeCoreUeLinuxEditorBuild
 	$prevLinuxMultiarchRoot = $env:LINUX_MULTIARCH_ROOT
 	$env:LINUX_MULTIARCH_ROOT = $toolchainBase
 
+	# 0. 编译 Linux Editor 目标时临时在 .uproject 禁用 TextureFormatOodle。
+	#    Epic Launcher 安装的引擎只带 Win64 版 Oodle redist，而该插件 Build.cs
+	#    会为 Linux/LinuxArm64 强制校验 Sdks\<ver>\redist\<Platform>\liboo2texlinux*.so
+	#    （5.1~5.7 分别要求 4~10 个 SDK 版本），缺任意一个即抛 BuildException，
+	#    导致 Linux Editor 目标无法实例化模块。禁用后 UBT 不再实例化该模块；
+	#    finally 中按 SHA256 校验还原，不影响随后的打包与 Windows 构建。
+	#    5.8 起引擎无此插件目录，跳过。
+	$oodlerModuleDir = Join-Path $EngineBase 'Engine\Plugins\Developer\TextureFormatOodle'
+	$uprojectBackup = $uproject + '.wnb_bak'
+	$uprojectHashBefore = (Get-FileHash -LiteralPath $uproject -Algorithm SHA256).Hash
+	$uprojectPatched = $false
+	if (Test-Path -LiteralPath $oodlerModuleDir -PathType Container)
+	{
+		$uprojectLines = @(Get-Content -LiteralPath $uproject)
+		if (-not ($uprojectLines -match 'TextureFormatOodle'))
+		{
+			$pluginsIdx = -1
+			for ($i = 0; $i -lt $uprojectLines.Count; $i++)
+			{
+				if ($uprojectLines[$i] -match '"Plugins"\s*:\s*\[')
+				{
+					$pluginsIdx = $i
+					break
+				}
+			}
+			if ($pluginsIdx -ge 0)
+			{
+				Copy-Item -LiteralPath $uproject -Destination $uprojectBackup -Force
+				$patchedLines = [System.Collections.Generic.List[string]]::new()
+				for ($i = 0; $i -lt $uprojectLines.Count; $i++)
+				{
+					$patchedLines.Add($uprojectLines[$i])
+					if ($i -eq $pluginsIdx)
+					{
+						$patchedLines.Add("`t`t{ `"Name`": `"TextureFormatOodle`", `"Enabled`": false },")
+					}
+				}
+				[System.IO.File]::WriteAllLines($uproject, $patchedLines, [System.Text.Encoding]::UTF8)
+				$uprojectPatched = $true
+				Write-Host '  [Project] .uproject 已临时禁用 TextureFormatOodle'
+			}
+			else
+			{
+				Write-Host '  [Project] 警告：.uproject 无 Plugins 段，无法临时禁用 TextureFormatOodle'
+			}
+		}
+	}
+
 	# 1. 临时复制核心源码到模块目录（供 UBT 编译）
 	$staged = @()
 	foreach ($file in $coreFiles)
@@ -1191,11 +1239,24 @@ function Invoke-WebNativeCoreUeLinuxEditorBuild
 	# 2. 备份并修改 BaseEngine.ini（追加 Linux/LinuxArm64 Editor 平台条目）
 	$backupPath = $baseEngineIni + '.wnb_bak'
 	$iniLines = @(Get-Content -LiteralPath $baseEngineIni)
-	$editorEntries = @(
-		'+InstalledPlatformConfigurations=(PlatformName="Linux", Configuration="Development", PlatformType="Editor", bCanBeDisplayed=False)',
-		'+InstalledPlatformConfigurations=(PlatformName="Linux", Configuration="DebugGame", PlatformType="Editor", bCanBeDisplayed=False)',
-		'+InstalledPlatformConfigurations=(PlatformName="LinuxArm64", Configuration="Development", PlatformType="Editor", bCanBeDisplayed=False)',
-		'+InstalledPlatformConfigurations=(PlatformName="LinuxArm64", Configuration="DebugGame", PlatformType="Editor", bCanBeDisplayed=False)')
+	# UE5.2+ 的 InstalledPlatformConfigurations 必须带 Architecture 字段（5.1 没有），
+	# 缺失时 UBT 会抛 "The Architecture name  is not a valid Architecture name"。
+	$editorEntries = if ([version]$EngineVersion -ge [version]'5.2')
+	{
+		@(
+			'+InstalledPlatformConfigurations=(PlatformName="Linux", Configuration="Development", PlatformType="Editor", Architecture="x64", bCanBeDisplayed=False)',
+			'+InstalledPlatformConfigurations=(PlatformName="Linux", Configuration="DebugGame", PlatformType="Editor", Architecture="x64", bCanBeDisplayed=False)',
+			'+InstalledPlatformConfigurations=(PlatformName="LinuxArm64", Configuration="Development", PlatformType="Editor", Architecture="arm64", bCanBeDisplayed=False)',
+			'+InstalledPlatformConfigurations=(PlatformName="LinuxArm64", Configuration="DebugGame", PlatformType="Editor", Architecture="arm64", bCanBeDisplayed=False)')
+	}
+	else
+	{
+		@(
+			'+InstalledPlatformConfigurations=(PlatformName="Linux", Configuration="Development", PlatformType="Editor", bCanBeDisplayed=False)',
+			'+InstalledPlatformConfigurations=(PlatformName="Linux", Configuration="DebugGame", PlatformType="Editor", bCanBeDisplayed=False)',
+			'+InstalledPlatformConfigurations=(PlatformName="LinuxArm64", Configuration="Development", PlatformType="Editor", bCanBeDisplayed=False)',
+			'+InstalledPlatformConfigurations=(PlatformName="LinuxArm64", Configuration="DebugGame", PlatformType="Editor", bCanBeDisplayed=False)')
+	}
 	$needIniPatch = -not ($iniLines -match 'PlatformName="Linux", Configuration="Development", PlatformType="Editor"')
 	if ($needIniPatch)
 	{
@@ -1270,7 +1331,10 @@ function Invoke-WebNativeCoreUeLinuxEditorBuild
 					Select-Object -First 1 -ExpandProperty FullName
 				$hashDir = $null
 			}
-			if (-not $editorInc)
+			# 5.2+ 的 $editorInc 是确定性路径字符串（恒非空），必须用 Test-Path 判断
+			# 目录是否存在；5.1 是 Get-ChildItem 结果（缺失时为 $null）。
+			$needEditorInc = if ($editorInc) { -not (Test-Path -LiteralPath $editorInc -PathType Container) } else { $true }
+			if ($needEditorInc)
 			{
 				if (-not (Test-Path -LiteralPath $winEditorInc -PathType Container))
 				{
@@ -1350,7 +1414,20 @@ function Invoke-WebNativeCoreUeLinuxEditorBuild
 	}
 	finally
 	{
-		# 7. 恢复模块目录
+		# 7. 恢复 .uproject（移除 TextureFormatOodle 临时禁用条目）
+		if ($uprojectPatched -and (Test-Path -LiteralPath $uprojectBackup))
+		{
+			Copy-Item -LiteralPath $uprojectBackup -Destination $uproject -Force
+			Remove-Item -LiteralPath $uprojectBackup -Force
+			$uprojectHashAfter = (Get-FileHash -LiteralPath $uproject -Algorithm SHA256).Hash
+			if ($uprojectHashAfter -ne $uprojectHashBefore)
+			{
+				throw ".uproject 还原校验失败！SHA256 不一致"
+			}
+			Write-Host '  [Project] .uproject 已还原（SHA256 校验通过）'
+		}
+
+		# 7.1 恢复模块目录
 		foreach ($file in $staged)
 		{
 			Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
