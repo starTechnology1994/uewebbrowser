@@ -3561,7 +3561,10 @@ struct SWebNativeBrowser::FImpl final
 			return;
 		}
 
-		wnb::WNBForwardMouseWheel(BrowserHandle, Position.X, Position.Y, 0, FMath::RoundToInt(WheelDelta * 120.0f), Modifiers);
+		// WheelDelta 是 UE 的"格数"（一格 = 1.0）。CEF 的 SendMouseWheelEvent 期望
+		// Windows 的 120 单位制，所以只能在 CEF 侧乘 120 —— 这里再乘一次会让页面
+		// 收到 14400（120 倍），表现为"滚一格地图缩放到底"。
+		wnb::WNBForwardMouseWheel(BrowserHandle, Position.X, Position.Y, 0, WheelDelta, Modifiers);
 	}
 
 	void SendTouchEvent(const FIntPoint& Position, int32 Id, float Pressure, cef_touch_event_type_t Type, int32 Modifiers)
