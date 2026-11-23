@@ -1,0 +1,22 @@
+{
+	"FileVersion": 3,
+	"EngineAssociation": "{A3AD5951-4EAA-8AA3-B1FD-ECB476537853}",
+	"Category": "",
+	"Description": "",
+	"Modules": [
+		{
+			"Name": "UE59_WebNative",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "ModelingToolsEditorMode",
+			"Enabled": true,
+			"TargetAllowList": [
+				"Editor"
+			]
+		}
+	]
+}

@@ -56,10 +56,10 @@ for %%O in ("%~3") do (
 if not defined VER set "VER=All"
 if not defined PLAT set "PLAT=All"
 
-echo %VER%| findstr /r /i "^all$ ^5[1-8]$ ^ue5[1-8]$ ^5\.[1-8]$" >nul
+echo %VER%| findstr /r /i "^all$ ^5[1-9]$ ^ue5[1-9]$ ^5\.[1-9]$" >nul
 if errorlevel 1 (
     echo [ERROR] Invalid UE version: %VER%
-    echo   Valid: UE51-UE58, 51-58, 5.1-5.8, or All
+    echo   Valid: UE51-UE59, 51-59, 5.1-5.9, or All
     exit /b 1
 )
 

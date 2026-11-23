@@ -233,19 +233,19 @@ function ConvertTo-VersionList
 	$normalized = $Value.Trim().ToLowerInvariant()
 	if ([string]::IsNullOrWhiteSpace($normalized) -or $normalized -eq 'all')
 	{
-		return @(1..8 | ForEach-Object { "5.$_" })
+		return @(1..9 | ForEach-Object { "5.$_" })
 	}
 
-	if ($normalized -match '^(?:ue)?(5[1-8])$')
+	if ($normalized -match '^(?:ue)?(5[1-9])$')
 	{
 		return @("5.$($Matches[1].Substring(1))")
 	}
-	if ($normalized -match '^5\.([1-8])$')
+	if ($normalized -match '^5\.([1-9])$')
 	{
 		return @("5.$($Matches[1])")
 	}
 
-	throw "Invalid UE version '$Value'. Allowed values: UE51-UE58, 51-58, 5.1-5.8 or All."
+	throw "Invalid UE version '$Value'. Allowed values: UE51-UE59, 51-59, 5.1-5.9 or All."
 }
 
 function ConvertTo-PlatformList
@@ -485,7 +485,7 @@ function Set-InstalledDescriptor
 	# 与旧版 FabRelease 一致采用完整版本号 "5.1.0"（带 .0），
 	# 避免某些工具按字符串精确匹配时与 "5.1" 不一致。
 	# 注意：源 .uplugin 现已包含 EngineVersion/FabURL 字段（本仓库
-	# UE51~UE58_WebNative 的插件描述文件均已手工维护），此处的
+	# UE51~UE59_WebNative 的插件描述文件均已手工维护），此处的
 	# Add-Member -Force 仅为幂等兜底：即使源里缺失或写错，产物也
 	# 一定携带正确的值；脚本开了 Set-StrictMode，对不存在的属性
 	# 直接赋值会抛异常，因此必须用 Add-Member -Force。
@@ -597,14 +597,14 @@ function Get-MsvcToolsetForEngine
 	# 各引擎 UBT 启动时会打印 "Using Visual Studio ... toolchain ..."，
 	# 以下映射是实测各版本本机输出得到的：
 	#   5.1 -> 14.29, 5.2 -> 14.34, 5.3 -> 14.36,
-	#   5.4/5.5/5.6 -> 14.38, 5.7/5.8 -> 14.44
+	#   5.4/5.5/5.6 -> 14.38, 5.7/5.8/5.9 -> 14.44
 	# 闭源库必须用与目标引擎 UBT 相同的工具集编译：用更新的 MSVC 编译的
 	# 库会引用旧工具链 STL 不存在的辅助符号（__std_find_trivial_4、
 	# __std_remove_4、__std_search_1 等），旧工具链链接时报 LNK2019。
 	$maxMinor = @{
 		'5.1' = 29; '5.2' = 34; '5.3' = 36;
 		'5.4' = 38; '5.5' = 38; '5.6' = 38;
-		'5.7' = 44; '5.8' = 44
+		'5.7' = 44; '5.8' = 44; '5.9' = 44
 	}[$EngineVersion]
 	if ($null -eq $maxMinor)
 	{
@@ -978,6 +978,7 @@ function Invoke-WebNativeCoreUeLinuxBuild
 	$toolchainVersions = @{
 		'5.1' = 20; '5.2' = 21; '5.3' = 22; '5.4' = 22
 		'5.5' = 23; '5.6' = 25; '5.7' = 26; '5.8' = 26
+		'5.9' = 26
 	}
 	$toolchainVersion = $toolchainVersions[$EngineVersion]
 	if (-not $toolchainVersion)
@@ -1160,6 +1161,7 @@ function Invoke-WebNativeCoreUeLinuxEditorBuild
 	$toolchainVersions = @{
 		'5.1' = 20; '5.2' = 21; '5.3' = 22; '5.4' = 22
 		'5.5' = 23; '5.6' = 25; '5.7' = 26; '5.8' = 26
+		'5.9' = 26
 	}
 	$toolchainVersion = $toolchainVersions[$EngineVersion]
 	if (-not $toolchainVersion)
@@ -1470,6 +1472,7 @@ function Invoke-WebNativeEngineLinuxBuild
 	$toolchainVersions = @{
 		'5.1' = 20; '5.2' = 21; '5.3' = 22; '5.4' = 22
 		'5.5' = 23; '5.6' = 25; '5.7' = 26; '5.8' = 26
+		'5.9' = 26
 	}
 	$toolchainVersion = $toolchainVersions[$EngineVersion]
 	if (-not $toolchainVersion)
