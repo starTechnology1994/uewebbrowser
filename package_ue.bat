@@ -19,14 +19,14 @@ if "%VER%"=="" (
     echo   package_ue.bat 58 Win64      Windows only
     echo   package_ue.bat 58 Linux      Linux only
     echo.
-    echo   Versions: 51 52 53 54 55 56 57 58
+    echo   Versions: 51 52 53 54 55 56 57 58 59
     exit /b 1
 )
 
-echo %VER%| findstr /r "^5[1-8]$" >nul
+echo %VER%| findstr /r "^5[1-9]$" >nul
 if %errorlevel% neq 0 (
     echo [ERROR] Invalid version: %VER%
-    echo Valid: 51 52 53 54 55 56 57 58
+    echo Valid: 51 52 53 54 55 56 57 58 59
     exit /b 1
 )
 
@@ -47,6 +47,7 @@ if "%VER%"=="55" set "UE_DIR=D:\Program Files\Epic Games\UE_5.5"
 if "%VER%"=="56" set "UE_DIR=D:\Program Files\Epic Games\UE_5.6"
 if "%VER%"=="57" set "UE_DIR=D:\Program Files\Epic Games\UE_5.7"
 if "%VER%"=="58" set "UE_DIR=C:\Program Files\Epic Games\UE_5.8"
+if "%VER%"=="59" set "UE_DIR=E:\Program Files\Epic Games\UE_5.9"
 set "PROJ_DIR=e:\WebNativeBrowser\UE%VER%_WebNative"
 set "PROJ=%PROJ_DIR%\UE%VER%_WebNative.uproject"
 set "ARCHIVE=%PROJ_DIR%\Release"
@@ -60,6 +61,7 @@ if "%VER%"=="55" set "TOOLCHAIN=v23_clang-18.1.0-rockylinux8"
 if "%VER%"=="56" set "TOOLCHAIN=v25_clang-18.1.0-rockylinux8"
 if "%VER%"=="57" set "TOOLCHAIN=v26_clang-20.1.8-rockylinux8"
 if "%VER%"=="58" set "TOOLCHAIN=v26_clang-20.1.8-rockylinux8"
+if "%VER%"=="59" set "TOOLCHAIN=v26_clang-20.1.8-rockylinux8"
 
 set "LINUX_TOOLCHAIN=C:\UnrealToolchains\%TOOLCHAIN%"
 

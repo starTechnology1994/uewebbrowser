@@ -1,6 +1,6 @@
 ---
 name: "ue-compile"
-description: "Compiles WebNativeBrowser plugin for UE5.1-5.8 on Windows and Linux cross-compile. Invoke when user asks to build, compile, package, or deploy the plugin."
+description: "Compiles WebNativeBrowser plugin for UE5.1-5.9 on Windows and Linux cross-compile. Invoke when user asks to build, compile, package, or deploy the plugin."
 ---
 
 # UE Compile Skill — WebNativeBrowser
@@ -152,7 +152,7 @@ The toolchain switcher sets the `LINUX_MULTIARCH_ROOT` environment variable. Thi
 # For UE 5.6:
 [System.Environment]::SetEnvironmentVariable('LINUX_MULTIARCH_ROOT', 'C:\UnrealToolchains\v25_clang-18.1.0-rockylinux8', 'User')
 
-# For UE 5.7 or 5.8:
+# For UE 5.7, 5.8 or 5.9:
 [System.Environment]::SetEnvironmentVariable('LINUX_MULTIARCH_ROOT', 'C:\UnrealToolchains\v26_clang-20.1.8-rockylinux8', 'User')
 ```
 
@@ -299,7 +299,7 @@ $env:LINUX_MULTIARCH_ROOT = "C:\UnrealToolchains\v20_clang-13.0.1-centos7"  # UE
 # For UE 5.3/5.4: "C:\UnrealToolchains\v22_clang-16.0.6-centos7"
 # For UE 5.5: "C:\UnrealToolchains\v23_clang-18.1.0-rockylinux8"
 # For UE 5.6: "C:\UnrealToolchains\v25_clang-18.1.0-rockylinux8"
-# For UE 5.7/5.8: "C:\UnrealToolchains\v26_clang-20.1.8-rockylinux8"
+# For UE 5.7/5.8/5.9: "C:\UnrealToolchains\v26_clang-20.1.8-rockylinux8"
 
 # Step 3: Cook and package for Linux (cross-compile from Windows)
 & "$UERoot\Build\BatchFiles\RunUAT.bat" `
