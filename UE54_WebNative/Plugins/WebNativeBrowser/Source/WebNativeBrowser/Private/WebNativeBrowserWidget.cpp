@@ -8,6 +8,8 @@
 #include "IWebNativeBrowserCore.h"
 #include "Kismet/GameplayStatics.h"
 #include "Misc/Paths.h"
+#include "Policies/CondensedJsonPrintPolicy.h"
+#include "Serialization/JsonWriter.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/SViewport.h"
 
@@ -57,6 +59,49 @@ void UWebNativeBrowserWidget::ExecuteJavaScript(const FString& Script)
 	{
 		WebView->ExecuteJavaScript(Script);
 	}
+}
+
+void UWebNativeBrowserWidget::PasteText(const FString& Text)
+{
+	if (Text.IsEmpty() || !WebView.IsValid())
+	{
+		return;
+	}
+
+	// 把文本转成合法的 JSON 字符串字面量（含引号），交给注入脚本直接当 JS 字符串用。
+	FString Literal;
+	const TSharedRef<TJsonWriter<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>> JsonWriter =
+		TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Literal);
+	JsonWriter->WriteValue(Text);
+	JsonWriter->Close();
+
+	// 注入逻辑：
+	//   1) 从 document.activeElement 出发，穿透同源 iframe 找到真正有焦点的元素；
+	//   2) contentEditable / designMode 用 execCommand('insertText')，保留撤销栈；
+	//   3) input / textarea 用原型上的原生 value setter，绕过 React/Vue 的 value 拦截，
+	//      再补发 input / change 事件，让受控组件同步状态；
+	//   4) 访问 selectionStart 在 number/email 等类型上会抛异常，这里单独兜底。
+	const FString Script = FString::Printf(TEXT(
+		"(function(){var t=%s;if(typeof t!=='string'||!t)return;try{"
+		"var el=document.activeElement;"
+		"while(el&&el.contentDocument&&el.contentDocument.activeElement&&el!==el.contentDocument.activeElement){el=el.contentDocument.activeElement}"
+		"if(!el)return;"
+		"var w=el.ownerDocument.defaultView||window,d=el.ownerDocument||document;"
+		"if(el.isContentEditable||d.designMode==='on'){el.focus();if(d.execCommand('insertText',false,t))return}"
+		"var p=null;"
+		"if(el instanceof w.HTMLTextAreaElement){p=w.HTMLTextAreaElement.prototype}"
+		"else if(el instanceof w.HTMLInputElement){p=w.HTMLInputElement.prototype}"
+		"if(p){el.focus();var s,e;"
+		"try{s=el.selectionStart==null?el.value.length:el.selectionStart;e=el.selectionEnd==null?s:el.selectionEnd}"
+		"catch(x){s=el.value.length;e=s}"
+		"Object.getOwnPropertyDescriptor(p,'value').set.call(el,el.value.slice(0,s)+t+el.value.slice(e));"
+		"try{el.selectionStart=el.selectionEnd=s+t.length}catch(x){}"
+		"el.dispatchEvent(new Event('input',{bubbles:true}));"
+		"el.dispatchEvent(new Event('change',{bubbles:true}));return}"
+		"if(d.designMode==='on'){d.execCommand('insertText',false,t)}"
+		"}catch(err){console.error('pasteText failed',err)}})();"), *Literal);
+
+	WebView->ExecuteJavaScript(Script);
 }
 
 void UWebNativeBrowserWidget::SendMessageToJavaScript(const FString& FunctionName, const FString& MessageBody)

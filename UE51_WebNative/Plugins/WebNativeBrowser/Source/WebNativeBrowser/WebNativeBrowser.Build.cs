@@ -22,6 +22,7 @@ public class WebNativeBrowser : ModuleRules
 		PrivateDependencyModuleNames.AddRange(new[]
 		{
 			"ApplicationCore",
+			"Json",
 			"WebNativeBrowserCore"
 		});
 	}
