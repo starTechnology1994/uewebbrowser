@@ -155,7 +155,7 @@ git clone -b UE51_WebNative https://github.com/starTechnology1994/uewebbrowser.g
 git lfs pull
 ```
 
-> 分支对应关系：UE5.1 → `UE51_WebNative`，UE5.2 → `UE52_WebNative`，……，UE5.8 → `UE58_WebNative`，`main` 对应 UE5.8。
+> 分支对应关系：UE5.1 → `UE51_WebNative`，UE5.2 → `UE52_WebNative`，……，UE5.8 → `UE58_WebNative`，UE5.9 → `UE59_WebNative`，`main` 对应 UE5.9。
 
 ### 安装
 
@@ -864,7 +864,7 @@ cef_args=
 
 | 项目     | 说明                                        |
 | ------ | ----------------------------------------- |
-| 引擎版本   | Unreal Engine 5.1-UE5.8                   |
+| 引擎版本   | Unreal Engine 5.1-UE5.9                   |
 | CEF 版本 | Chromium 144 (CEF 131)                    |
 | 支持平台   | Windows 10+, Linux (Vulkan, GLIBC ≥ 2.17) |
 | 渲染后端   | D3D11/D3D12 (Windows), Vulkan (Linux)     |

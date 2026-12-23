@@ -412,6 +412,10 @@ private:
 	bool bSavedEnableMouseOverEvents = false;
 	bool bSavedEnableClickEvents = false;
 	uint64 TransparentScenePrimitiveActivationFrame = 0;
+	/** 关卡切换自愈：上次尝试重绑的帧号（节流，避免无 PC 时每帧枚举世界） */
+	uint64 LastTransparentSceneRebindFrame = 0;
+	/** 关卡切换自愈：上次记录重绑日志的 PC（日志只在变化时打，避免多 WebView 刷屏） */
+	TWeakObjectPtr<APlayerController> LastTransparentSceneRebindLoggedPlayer;
 	uint64 TransparentScenePrimitiveConfigurationSerial = 0;
 	int32 TransparentScenePrimitiveDispatchDepth = 0;
 	int32 TransparentScenePrimitiveViewportRouteDepth = 0;
