@@ -4,6 +4,11 @@
 
 ### 新增
 
+**引擎支持**
+
+- 新增 Unreal Engine 5.9 支持，插件引擎覆盖范围扩展至 UE5.1–5.9；新增 `UE59_WebNative` 分支，`main` 对应 UE5.9
+- 三平台闭源库（Win64 / Linux x86_64 / Linux arm64）均按 UE 5.9 工具链重新编译：Windows 使用 MSVC 14.44，Linux 使用 Clang 20.1.8（rockylinux8）
+
 **Linux GPU 加速选路**
 
 - 新增三档加速路径：DMA-BUF（零拷贝共享纹理）、GPU-Raster（GPU 绘制 + 整帧读回）、CPU（软件渲染），按显卡能力自动选路，失败只降不升

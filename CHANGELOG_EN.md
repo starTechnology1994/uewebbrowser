@@ -4,6 +4,11 @@
 
 ### Added
 
+**Engine support**
+
+- Added Unreal Engine 5.9 support; the plugin now covers UE5.1–5.9, with a new `UE59_WebNative` branch and `main` tracking UE5.9
+- Closed-source libraries for all three platforms (Win64 / Linux x86_64 / Linux arm64) rebuilt with the UE 5.9 toolchain: MSVC 14.44 on Windows, Clang 20.1.8 (rockylinux8) on Linux
+
 **Linux GPU acceleration selection**
 
 - New three-tier acceleration path: DMA-BUF (zero-copy shared texture), GPU-Raster (GPU rendering + full-frame readback), CPU (software). Selected automatically by GPU capability; failures only downgrade

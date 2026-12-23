@@ -108,6 +108,12 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "WebNative|Script")
 	void ExecuteJavaScript(const FString& Script);
 
+	/** 把文本粘贴进网页当前焦点元素（input / textarea / contentEditable）。
+	 *  用于云渲染等场景：宿主收到剪贴板文本后，无需页面配合即可注入到 WebNative。
+	 *  文本会自动做 JSON 转义；若网页内没有焦点元素则不做任何事。 */
+	UFUNCTION(BlueprintCallable, Category = "WebNative|Script")
+	void PasteText(const FString& Text);
+
 	UFUNCTION(BlueprintCallable, Category = "WebNative|Message")
 	void SendMessageToJS(const FString& FunctionName, const FString& MessageBody);
 

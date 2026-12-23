@@ -151,7 +151,7 @@ git clone -b UE51_WebNative https://github.com/starTechnology1994/uewebbrowser.g
 git lfs pull
 ```
 
-> Branch mapping: UE5.1 → `UE51_WebNative`, UE5.2 → `UE52_WebNative`, …, UE5.8 → `UE58_WebNative`, `main` corresponds to UE5.8.
+> Branch mapping: UE5.1 → `UE51_WebNative`, UE5.2 → `UE52_WebNative`, …, UE5.8 → `UE58_WebNative`, UE5.9 → `UE59_WebNative`, `main` corresponds to UE5.9.
 
 ### Installation
 
@@ -848,7 +848,7 @@ cef_args=
 
 | Item       | Description                                  |
 | ---------- | -------------------------------------------- |
-| Engine     | Unreal Engine 5.1 - UE5.8                    |
+| Engine     | Unreal Engine 5.1 - UE5.9                    |
 | CEF        | Chromium 144 (CEF 131)                       |
 | Platforms  | Windows 10+, Linux (Vulkan, GLIBC ≥ 2.17)    |
 | Rendering  | D3D11/D3D12 (Windows), Vulkan (Linux)        |

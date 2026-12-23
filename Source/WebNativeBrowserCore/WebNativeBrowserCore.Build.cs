@@ -307,8 +307,8 @@ public class WebNativeBrowserCore : ModuleRules
 			}
 
 			// Architecture detection: UnrealArch.bIsArm64 (UE5.1-5.7) vs
-			// UnrealArch.bIsX64 (UE5.8). Use ToString() string matching for
-			// compatibility across UE5.1-5.8.
+			// UnrealArch.bIsX64 (UE5.8+). Use ToString() string matching for
+			// compatibility across UE5.1-5.9.
 			string ArchStr = Target.Architecture.ToString().ToLowerInvariant();
 			string CefArch = ArchStr.Contains("arm") || ArchStr.Contains("aarch")
 				? "Linux/arm64" : "Linux/x86_64";

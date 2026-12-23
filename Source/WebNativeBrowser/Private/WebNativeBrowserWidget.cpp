@@ -8,6 +8,8 @@
 #include "IWebNativeBrowserCore.h"
 #include "Kismet/GameplayStatics.h"
 #include "Misc/Paths.h"
+#include "Policies/CondensedJsonPrintPolicy.h"
+#include "Serialization/JsonWriter.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/SViewport.h"
 
@@ -58,6 +60,54 @@ void UWebNativeBrowserWidget::ExecuteJavaScript(const FString& Script)
 		WebView->ExecuteJavaScript(Script);
 	}
 }
+
+void UWebNativeBrowserWidget::PasteText(const FString& Text)
+{
+	if (Text.IsEmpty() || !WebView.IsValid())
+	{
+		return;
+	}
+
+	// 1) 构造 JSON 对象 {"t":"..."}
+	//    等价于蓝图：CreateEmptyJsonObject -> SetJsonStringField("t", Text) -> JsonObjectToString
+	FString Json;
+	{
+		const TSharedRef<TJsonWriter<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>> Writer =
+			TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Json);
+		Writer->WriteObjectStart();
+		Writer->WriteIdentifierPrefix(TEXT("t"));
+		Writer->WriteValue(Text);
+		Writer->WriteObjectEnd();
+		Writer->Close();
+
+		Json = Json.Replace(TEXT("\u2028"), TEXT("\\u2028"));
+		Json = Json.Replace(TEXT("\u2029"), TEXT("\\u2029"));
+	}
+
+	// 2) 固定模板，@@ 替换为上面的 JSON（等价于蓝图 Replace("@@", JsonString)）
+	//    取值用鸭子类型 'value' in el：标准 input/textarea、iframe、Shadow DOM、
+	//    框架包装的自定义输入控件都能命中；instanceof 判断在跨 realm 时会静默失配。
+	FString Script = TEXT(
+		"(function(){var o=@@,t=o&&o.t;if(typeof t!=='string'||!t)return;try{"
+		"var el=document.activeElement;"
+		"while(el&&el.contentDocument&&el.contentDocument.activeElement&&el!==el.contentDocument.activeElement)"
+		"el=el.contentDocument.activeElement;"
+		"if(!el)return;"
+		"var d=el.ownerDocument||document;"
+		"if(el.isContentEditable){d.execCommand('insertText',false,t);return}"
+		"if('value' in el){var s=el.selectionStart==null?el.value.length:el.selectionStart,"
+		"e=el.selectionEnd==null?s:el.selectionEnd;"
+		"el.value=el.value.slice(0,s)+t+el.value.slice(e);"
+		"el.selectionStart=el.selectionEnd=s+t.length;"
+		"el.dispatchEvent(new Event('input',{bubbles:true}));"
+		"el.dispatchEvent(new Event('change',{bubbles:true}))}"
+		"}catch(err){console.error('pasteText failed',err)}})();");
+	Script = Script.Replace(TEXT("@@"), *Json);
+
+	// 3) 执行
+	WebView->ExecuteJavaScript(Script);
+}
+
 
 void UWebNativeBrowserWidget::SendMessageToJavaScript(const FString& FunctionName, const FString& MessageBody)
 {
